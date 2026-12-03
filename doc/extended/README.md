@@ -23,6 +23,7 @@ repository and are available from the author on request.
 | [exact_skygrid.md](exact_skygrid.md) | Exact Kingman posterior with a Skygrid curve | as above, with Skygrid |
 | [exact_free_topology.md](exact_free_topology.md) | Exact Kingman correction with a free topology | as above, without `--v0-fix-topology` |
 | [geometric_grid.md](geometric_grid.md) | Coalescent grid whose cells widen into the past | `--v0-coal-prior-cell-growth` |
+| [reweight_exact.md](reweight_exact.md) | Importance reweighting to the exact coalescent posterior, and its acceptance gate | `tools/py/reweight_exact.py` |
 | [threshold_partition.md](threshold_partition.md) | Several tree partition parts with the exact correction | `--v0-threshold-partition` |
 | [site_partitions.md](site_partitions.md) | Site partitions with relative rates | `--v0-site-partition-*` |
 | [substitution_models.md](substitution_models.md) | Reversible nucleotide models (JC69 to GTR), site-rate heterogeneity | `--v0-subst-*` |
