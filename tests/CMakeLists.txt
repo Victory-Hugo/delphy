@@ -39,6 +39,7 @@ add_executable(tests
   pop_moves_prior_recovery_tests.cpp
   posterior_stats_tests.cpp
   ref_site_stats_tests.cpp
+  run_diagnostics_tests.cpp
   safe_gamma_math_tests.cpp
   scalable_coalescent_tests.cpp
   scratch_space_tests.cpp

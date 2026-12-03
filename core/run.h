@@ -32,6 +32,23 @@ namespace delphy {
 // population has no free parameter, so it is covered too.
 auto pop_model_supports_exact_correction(const Pop_model& pop_model) -> bool;
 
+// Wall time of the stages of `Run::do_mcmc_steps`, collected only while `Run::set_timing_enabled(true)`.
+// `local_moves` is the wall time of the (possibly parallel) local batches; `moves` sums the time every part
+// spent in each move type, so with several parts it is CPU time rather than wall time.
+struct Run_timing {
+  int64_t batches = 0;
+  int64_t local_moves_nanos = 0;
+  int64_t reassemble_nanos = 0;
+  int64_t repartition_calls = 0;
+  int64_t repartition_nanos = 0;
+  int64_t push_global_params_nanos = 0;
+  int64_t global_steps = 0;
+  int64_t global_moves_nanos = 0;
+  int64_t recalc_derived_calls = 0;
+  int64_t recalc_derived_nanos = 0;
+  Local_move_timing moves{};
+};
+
 class Run {
  public:
   // `init_coal_prior_t_step` is the cell width, in days, of the coalescent prior's first grid.  The
@@ -497,6 +514,17 @@ class Run {
   auto set_topology_moves_enabled(bool topology_moves_enabled) -> void;
   // Cumulative local-move diagnostics since this Run object was created (not serialized)
   auto move_counts() const -> const std::array<Move_counts, k_num_move_kinds>& { return move_counts_; }
+  // Wall-time diagnostics, collected only while enabled (off by default; not serialized).  Enabling them
+  // draws no random numbers and changes no state that the chain depends on.
+  auto timing_enabled() const -> bool { return timing_enabled_; }
+  auto set_timing_enabled(bool enabled) -> void { timing_enabled_ = enabled; }
+  auto timing() const -> const Run_timing& { return timing_; }
+
+  // log P_exact - log P_cell of the current genealogy: the exact Kingman density minus the cell prior on the
+  // current coalescent grid, whether or not the exact correction is on.  A diagnostic only; it changes no state
+  // that the chain depends on.
+  auto log_coal_exact_delta() const -> double {
+    return validate_derived_quantities(), calc_cur_log_coalescent_exact() - log_coalescent_prior_; }
 
   // The single-site mutational-history Gibbs updates, for data divergent enough that the all-sites
   // history proposal has stopped being accepted.  All three are off by default and none of them
@@ -741,6 +769,8 @@ class Run {
   double global_scale_max_abs_residual_ = 0.0;
   int64_t exact_batches_proposed_ = 0;
   int64_t exact_batches_accepted_ = 0;
+  bool timing_enabled_ = false;
+  mutable Run_timing timing_{};
   mutable double log_other_priors_ = std::numeric_limits<double>::quiet_NaN();
   mutable double log_calibration_prior_ = 0.0;
   mutable Seq_matrix<int> num_muts_ab_ = {};
@@ -828,6 +858,7 @@ class Run {
   auto derive_evo() const -> void;
 
   auto run_local_moves(int count) -> void;
+  auto run_local_moves_untimed(int count) -> void;
   auto run_corrected_local_batch(int count) -> void;
   auto calc_cur_log_coalescent_exact() const -> double;
   // The exact Kingman density's population moves need the genealogy reduced to its event intervals,

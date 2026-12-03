@@ -52,6 +52,8 @@ struct Processed_cmd_line {
   std::optional<std::string> delphy_output_metadata;
   int64_t delphy_snapshot_every;
   std::string beast_version;
+  // Append the diagnostic column coalExactDelta to the .log file
+  bool log_coal_exact_delta = false;
 };
 auto process_args(int argc, char** argv) -> Processed_cmd_line;
 

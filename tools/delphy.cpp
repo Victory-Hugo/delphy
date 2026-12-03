@@ -1,3 +1,4 @@
+#include <chrono>
 #include <numeric>
 #include <iostream>
 
@@ -125,6 +126,50 @@ static auto print_stats_line(const Run& run) -> void {
             << std::endl;
 }
 
+// Where the wall time of the MCMC loop went.  Shares of the local moves are of the time summed over the parts
+// (CPU time with several parts); the other stages are wall time and shares of the whole loop.
+static auto print_timing_report(const Run& run, int64_t total_nanos, const char* const* move_names) -> void {
+  const auto& t = run.timing();
+  auto secs = [](int64_t nanos) { return 1e-9 * static_cast<double>(nanos); };
+  auto pct = [](int64_t part, int64_t whole) { return whole > 0 ? 100.0 * part / whole : 0.0; };
+  auto per_batch_ms = [&](int64_t nanos) { return t.batches > 0 ? 1e3 * secs(nanos) / t.batches : 0.0; };
+  std::cerr << absl::StreamFormat("\nTiming diagnostics (MCMC loop %.3f s, %d local batches, %d global steps):\n",
+                                  secs(total_nanos), t.batches, t.global_steps);
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch\n",
+                                  "local batches (wall)", secs(t.local_moves_nanos),
+                                  pct(t.local_moves_nanos, total_nanos), per_batch_ms(t.local_moves_nanos));
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch\n",
+                                  "reassemble", secs(t.reassemble_nanos),
+                                  pct(t.reassemble_nanos, total_nanos), per_batch_ms(t.reassemble_nanos));
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch, %d calls\n",
+                                  "repartition", secs(t.repartition_nanos),
+                                  pct(t.repartition_nanos, total_nanos), per_batch_ms(t.repartition_nanos),
+                                  t.repartition_calls);
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch\n",
+                                  "push global params", secs(t.push_global_params_nanos),
+                                  pct(t.push_global_params_nanos, total_nanos), per_batch_ms(t.push_global_params_nanos));
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch\n",
+                                  "global moves", secs(t.global_moves_nanos),
+                                  pct(t.global_moves_nanos, total_nanos), per_batch_ms(t.global_moves_nanos));
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls (overlaps the rows above)\n",
+                                  "recompute derived quantities", secs(t.recalc_derived_nanos),
+                                  pct(t.recalc_derived_nanos, total_nanos), t.recalc_derived_calls);
+  auto move_total = int64_t{0};
+  for (auto k = 0; k != k_num_move_kinds; ++k) { move_total += t.moves.move_nanos[k]; }
+  std::cerr << absl::StreamFormat("  local moves, summed over parts: %.3f s\n", secs(move_total));
+  for (auto k = 0; k != k_num_move_kinds; ++k) {
+    if (t.moves.move_nanos[k] == 0) { continue; }
+    std::cerr << absl::StreamFormat("    %-26s %12.3f s (%6.2f%% of local move time)\n",
+                                    move_names[k], secs(t.moves.move_nanos[k]), pct(t.moves.move_nanos[k], move_total));
+  }
+  std::cerr << absl::StreamFormat(
+      "    %-26s %12.3f s (%6.2f%% of local move time), %d calls, %.3f us per call\n",
+      "calibration target search", secs(t.moves.calibration_target_nanos),
+      pct(t.moves.calibration_target_nanos, move_total), t.moves.calibration_target_calls,
+      t.moves.calibration_target_calls > 0
+          ? 1e6 * secs(t.moves.calibration_target_nanos) / t.moves.calibration_target_calls : 0.0);
+}
+
 auto cli_main_loop(Processed_cmd_line& c) -> int {
 
   auto parallelism = c.thread_pool->size();
@@ -139,6 +184,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     }
     beasty_log_output = std::make_unique<Beasty_log_output>(os_ptr.get(), c.beast_version, true);
     os_ptr.release();
+    beasty_log_output->set_log_coal_exact_delta(c.log_coal_exact_delta);
     beasty_log_output->output_headers(*c.run);
   }
   auto beasty_trees_output = std::unique_ptr<Beasty_trees_output>{};
@@ -167,6 +213,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     delphy_output->output_preamble(*c.run, c.delphy_snapshot_every);
   }
 
+  auto mcmc_start = std::chrono::steady_clock::now();
   auto step_granularity = std::gcd(std::gcd(std::gcd(c.steps, c.log_every), c.tree_every), c.delphy_snapshot_every);
   while (true) {
     auto log_now = (c.run->step() % c.log_every) == 0;
@@ -271,6 +318,10 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
                                         k_move_names[k], counts.blocked_by_partition,
                                         100.0 * counts.blocked_by_partition / counts.proposed);
       }
+    }
+
+    if (c.run->timing_enabled()) {
+      print_timing_report(*c.run, nanos_since(mcmc_start), k_move_names);
     }
 
     // With the exact coalescent correction on, a whole batch of local moves is accepted or rolled

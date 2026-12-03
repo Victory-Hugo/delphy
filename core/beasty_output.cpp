@@ -31,6 +31,17 @@ class Beasty_log_output_version_impl {
   virtual auto output_headers(std::ostream& /*os*/, const Run& /*run*/) -> void {};
   virtual auto output_log(std::ostream& /*os*/, const Run& /*run*/) -> void {};
   virtual auto output_footers(std::ostream& /*os*/, const Run& /*run*/) -> void {};
+
+  // Optional diagnostic columns, appended after every standard column; off by default
+  bool log_coal_exact_delta = false;
+
+ protected:
+  auto output_extra_headers(std::ostream& os) const -> void {
+    if (log_coal_exact_delta) { os << "coalExactDelta\t"; }
+  }
+  auto output_extra_values(std::ostream& os, const Run& run) const -> void {
+    if (log_coal_exact_delta) { os << absl::StreamFormat("%.9g\t", run.log_coal_exact_delta()); }
+  }
 };
 
 // The name of a free exchangeability class: its members joined by an underscore, e.g. "AG_CT".
@@ -157,6 +168,7 @@ class Beasty_log_output_2_x_x : public Beasty_log_output_version_impl {
           os << absl::StreamFormat("calAge(%s)\t", c.name);
         }
       }
+      output_extra_headers(os);
       os << "\n";
     } else {
       os << "state\t"
@@ -279,6 +291,7 @@ class Beasty_log_output_2_x_x : public Beasty_log_output_version_impl {
         }
       }
 
+      output_extra_values(os, run);
       os << "\n";
   
     } else {  // mpox_hack_enabled == true
@@ -412,6 +425,7 @@ class Beasty_log_output_X_10_5_0 : public Beasty_log_output_version_impl {
       std::cerr << "ERROR (output_headers): Unrecognized population model type " << typeid(pop_model).name() << '\n';
     }
 
+    output_extra_headers(os);
     os << "\n";
   }
     
@@ -530,6 +544,7 @@ class Beasty_log_output_X_10_5_0 : public Beasty_log_output_version_impl {
       std::cerr << "ERROR (output_log): Unrecognized population model type " << typeid(pop_model).name() << '\n';
     }
       
+    output_extra_values(os, run);
     os << "\n";
   }
   
@@ -556,6 +571,10 @@ Beasty_log_output::~Beasty_log_output() {
   if (own_stream_) {
     delete os_;
   }
+}
+
+auto Beasty_log_output::set_log_coal_exact_delta(bool enabled) -> void {
+  impl_->log_coal_exact_delta = enabled;
 }
 
 auto Beasty_log_output::output_headers(const Run& run) -> void {

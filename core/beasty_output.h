@@ -31,6 +31,10 @@ class Beasty_log_output {
 
   auto os() -> std::ostream* { return os_; }
   
+  // Appends the column `coalExactDelta` = log P_exact - log P_cell of the current genealogy (see
+  // `Run::log_coal_exact_delta`).  Off by default, so existing logs are unchanged.  Call before `output_headers`.
+  auto set_log_coal_exact_delta(bool enabled) -> void;
+
   auto output_headers(const Run& run) -> void;
   auto output_log(const Run& run) -> void;
   auto output_footers(const Run& run) -> void;

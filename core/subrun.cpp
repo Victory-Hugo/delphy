@@ -1,6 +1,7 @@
 #include "subrun.h"
 
 #include <algorithm>
+#include <chrono>
 
 #include "distributions.h"
 #include "phylo_tree_calc.h"
@@ -193,7 +194,12 @@ auto Subrun::find_calibration_targets(std::vector<Node_index>& nodes) const -> b
 
 auto Subrun::rebind_calibrations() -> bool {
   auto nodes = std::vector<Node_index>{};
+  auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto ok = find_calibration_targets(nodes);
+  if (timing_enabled_) {
+    ++timing_.calibration_target_calls;
+    timing_.calibration_target_nanos += nanos_since(start);
+  }
   if (ok) { restore_calibration_nodes(nodes); }
   return ok;
 }
@@ -231,7 +237,13 @@ auto Subrun::mcmc_sub_iteration() -> void {
     move_accepted_ = false;
     move_blocked_ = false;
     move_blocked_by_partition_ = false;
-    move();
+    if (timing_enabled_) {
+      auto start = std::chrono::steady_clock::now();
+      move();
+      timing_.move_nanos[static_cast<int>(kind)] += nanos_since(start);
+    } else {
+      move();
+    }
     auto& counts = move_counts_[static_cast<int>(kind)];
     ++counts.proposed;
     if (move_accepted_) { ++counts.accepted; }

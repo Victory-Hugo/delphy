@@ -1,6 +1,7 @@
 #include "run.h"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -204,6 +205,7 @@ auto Run::check_threshold_partition_kept() const -> void {
 }
 
 auto Run::repartition() -> void {
+  auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (threshold_partitioning_active()) {
     tree_partition_ = partition_tree(tree_, draw_threshold_partition_stencil());
     threshold_partition_parts_drawn_ += std::ssize(tree_partition_.parts());
@@ -300,6 +302,10 @@ auto Run::repartition() -> void {
   assign_calibrations_to_subruns();
 
   force_repartition_ = false;
+  if (timing_enabled_) {
+    ++timing_.repartition_calls;
+    timing_.repartition_nanos += nanos_since(start);
+  }
 }
 
 // exp(gamma) overflows above gamma ~ 710 and underflows to zero below gamma ~ -745, and a cell or an
@@ -495,6 +501,7 @@ auto Run::assign_calibrations_to_subruns() -> void {
 }
 
 auto Run::reassemble() -> void {
+  auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   CHECK_EQ(subruns_.size(), tree_partition_.parts().size());
   auto num_partitions = std::ssize(tree_partition_.parts());
 
@@ -509,6 +516,8 @@ auto Run::reassemble() -> void {
       move_counts_[k].blocked_by_partition += subrun.move_counts()[k].blocked_by_partition;
     }
     subrun.reset_move_counts();
+    timing_.moves += subrun.timing();
+    subrun.reset_timing();
     history_gibbs_stats_ += subrun.history_gibbs_stats();
     subrun.reset_history_gibbs_stats();
 
@@ -572,6 +581,7 @@ auto Run::reassemble() -> void {
   invalidate_derived_quantities_same_reference();  // the parts never write the reference sequence of `tree_`
   check_threshold_partition_kept();
   check_global_and_local_totals_match();
+  if (timing_enabled_) { timing_.reassemble_nanos += nanos_since(start); }
 }
 
 auto Run::normalize_root() -> void {
@@ -598,6 +608,7 @@ auto Run::normalize_root() -> void {
 }
 
 auto Run::push_global_params_to_subruns() -> void {
+  auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // Drop the parts' references first, so that a changed model or table can be rewritten in place instead of copied
   for (auto& subrun : subruns_) { subrun.set_evo(std::shared_ptr<const Global_evo_model>{}); }
   auto shared_evo = cur_shared_evo();
@@ -616,8 +627,10 @@ auto Run::push_global_params_to_subruns() -> void {
     subrun.set_topology_moves_enabled(topology_moves_enabled_);
     subrun.set_skip_fixed_tip_moves(skip_fixed_tip_moves_);
     subrun.set_root_displace_scale_factor(root_displace_scale_factor_);
+    subrun.set_timing_enabled(timing_enabled_);
   }
   reset_very_scalable_coalescent_parts();  // TODO: Should only push kbars and k(t)?
+  if (timing_enabled_) { timing_.push_global_params_nanos += nanos_since(start); }
 }
 
 auto Run::reset_very_scalable_coalescent_parts() -> void {
@@ -682,6 +695,7 @@ auto Run::retarget_coal_prior_grid() -> Coalescent_grid_excess {
 }
 
 auto Run::recalc_derived_quantities() const -> void {
+  auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // Derived quantities.  The statistics of the reference sequence that need a pass over every site come from
   // `ref_site_stats_`, which recomputes them only when one of their inputs has changed (see run.h).
   derive_evo();
@@ -701,6 +715,10 @@ auto Run::recalc_derived_quantities() const -> void {
   state_frequencies_of_ref_sequence_ = sum_over_partitions(state_frequencies_per_partition);
   t_max_tip_ = calc_max_tip_time(tree_);
   last_revalidation_step_ = step_;
+  if (timing_enabled_) {
+    ++timing_.recalc_derived_calls;
+    timing_.recalc_derived_nanos += nanos_since(start);
+  }
 }
 
 auto Run::check_derived_quantities() const -> void {
@@ -1234,7 +1252,12 @@ auto Run::do_mcmc_steps(int substeps) -> void {
     if (step_ >= next_global_move_step_) {
       auto should_repartition = force_repartition_ || repartitioning_enabled_;
       if (should_repartition) { repartition(); }
+      auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       run_global_moves();
+      if (timing_enabled_) {
+        ++timing_.global_steps;
+        timing_.global_moves_nanos += nanos_since(start);
+      }
       next_global_move_step_ = step_ + local_moves_per_global_move_;
     }
 
@@ -1342,6 +1365,15 @@ auto Run::run_threshold_partition_local_moves(int count) -> void {
 }
 
 auto Run::run_local_moves(int count) -> void {
+  auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  run_local_moves_untimed(count);
+  if (timing_enabled_) {
+    ++timing_.batches;
+    timing_.local_moves_nanos += nanos_since(start);
+  }
+}
+
+auto Run::run_local_moves_untimed(int count) -> void {
   if (threshold_partitioning_active()) {
     run_threshold_partition_local_moves(count);
     return;

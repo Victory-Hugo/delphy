@@ -2,6 +2,7 @@
 #define DELPHY_SUBRUN_H_
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -62,6 +63,25 @@ struct Move_counts {
   int64_t blocked_by_fixed_topology = 0;
   int64_t blocked_by_partition = 0;
 };
+
+// Wall time spent in each local move type, and in re-identifying the calibration targets of a proposed
+// topology, collected only while timing is enabled (`Subrun::set_timing_enabled`).
+struct Local_move_timing {
+  std::array<int64_t, k_num_move_kinds> move_nanos{};
+  int64_t calibration_target_calls = 0;
+  int64_t calibration_target_nanos = 0;
+
+  auto operator+=(const Local_move_timing& that) -> Local_move_timing& {
+    for (auto k = 0; k != k_num_move_kinds; ++k) { move_nanos[k] += that.move_nanos[k]; }
+    calibration_target_calls += that.calibration_target_calls;
+    calibration_target_nanos += that.calibration_target_nanos;
+    return *this;
+  }
+};
+
+inline auto nanos_since(std::chrono::steady_clock::time_point start) -> int64_t {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
 
 // Keeps a threshold partition (`threshold_partition_stencil` in tree_partitioning.h) unchanged across the topology moves
 // of its root part.  After a proposal, every node of the part must still be a cut point exactly when it was one: a cut
@@ -176,6 +196,10 @@ class Subrun {
   // Move diagnostics
   auto move_counts() const -> const std::array<Move_counts, k_num_move_kinds>& { return move_counts_; }
   auto reset_move_counts() -> void { move_counts_ = {}; }
+  auto timing_enabled() const -> bool { return timing_enabled_; }
+  auto set_timing_enabled(bool enabled) -> void { timing_enabled_ = enabled; }
+  auto timing() const -> const Local_move_timing& { return timing_; }
+  auto reset_timing() -> void { timing_ = {}; }
 
   // Efficiency diagnostics of the history Gibbs updates: an acceptance rate says nothing about a
   // Gibbs step, so what is counted instead is how much history actually moved.
@@ -253,6 +277,8 @@ class Subrun {
   std::optional<Site_history_sampler> history_sampler_;
   mutable int has_movable_tip_ = -1;  // -1 unknown, 0 no, 1 yes; tip bounds never change in a Subrun
   std::array<Move_counts, k_num_move_kinds> move_counts_{};
+  bool timing_enabled_ = false;
+  Local_move_timing timing_{};
   std::vector<Local_calibration> calibrations_;
   std::optional<Threshold_partition_constraint> threshold_constraint_;
   Node_vector<int> clade_tips_;  // With a threshold constraint: tips of the whole tree below every node

@@ -366,6 +366,18 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "(the cell prior on that grid) instead of a target that depends on the current tree span.  "
        "Incompatible with --v0-coal-prior-grid-tolerance.  The default of 0 keeps the retargeting rules.",
        cxxopts::value<double>()->default_value("0.0"))
+      ("v0-log-coal-exact-delta",
+       "Append the diagnostic column coalExactDelta to the .log file: log P_exact - log P_cells of the logged "
+       "genealogy, the exact Kingman density minus the cell prior on the current coalescent grid, whether or not "
+       "--v0-exact-coalescent-correction is on.  With a pinned grid its posterior standard deviation bounds the bias "
+       "of the cell prior and predicts the whole-batch acceptance of the correction.  It changes nothing else.  "
+       "Not available with --v0-mpox-hack.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-report-timing",
+       "At the end of the run, report where the wall time went: the share of each local move type, the time spent "
+       "re-identifying calibration targets after topology proposals, and the time per batch of repartitioning, "
+       "reassembly, global moves and recomputing derived quantities.  It changes no sampled value.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-exact-coalescent-correction",
        "[--v0-human-mode only, experimental] Target the exact Kingman coalescent prior instead of the cell prior "
        "on the coalescent grid: every batch of local moves is accepted with probability "
@@ -2333,6 +2345,13 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
           "single-part probability %g)\n", threads, a, b, r, p);
     }
 
+    auto log_coal_exact_delta = opts["v0-log-coal-exact-delta"].as<bool>();
+    if (log_coal_exact_delta && run->mpox_hack_enabled()) {
+      std::cerr << "ERROR: --v0-log-coal-exact-delta cannot be combined with --v0-mpox-hack\n";
+      std::exit(EXIT_FAILURE);
+    }
+    run->set_timing_enabled(opts["v0-report-timing"].as<bool>());
+
     if (opts["v0-exact-coalescent-correction"].as<bool>()) {
       if (run->topology_moves_enabled() && threads != 1 && not threshold_partition) {
         std::cerr << "ERROR: --v0-exact-coalescent-correction with a free topology needs --v0-threads 1 or "
@@ -2454,7 +2473,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       .delphy_output_filename = std::move(delphy_output_filename),
       .delphy_output_metadata = std::move(delphy_output_metadata),
       .delphy_snapshot_every = delphy_snapshot_every,
-      .beast_version = std::move(beast_version)
+      .beast_version = std::move(beast_version),
+      .log_coal_exact_delta = log_coal_exact_delta
     };
     
   } catch (cxxopts::exceptions::exception& x) {
