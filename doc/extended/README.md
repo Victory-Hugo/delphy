@@ -27,6 +27,7 @@ repository and are available from the author on request.
 | [substitution_models.md](substitution_models.md) | Reversible nucleotide models (JC69 to GTR), site-rate heterogeneity | `--v0-subst-*` |
 | [history_gibbs.md](history_gibbs.md) | Single-site mutational-history Gibbs updates | `--v0-history-gibbs*`, `--v0-site-history-refreshes` |
 | [global_scale_move.md](global_scale_move.md) | Joint time-scale move (experimental) | `--v0-global-scale-*` |
+| [schedule.md](schedule.md) | Step schedule of the command line, timing and coalescent-error diagnostics | `--v0-batch-aligned-output`, `--v0-skip-redundant-repartition`, `--v0-report-timing`, `--v0-log-coal-exact-delta` |
 
 Release notes and a review summary: [RELEASE_NOTES_v0.1.0-alpha.1.md](RELEASE_NOTES_v0.1.0-alpha.1.md).
 

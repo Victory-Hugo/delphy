@@ -54,6 +54,8 @@ struct Processed_cmd_line {
   std::string beast_version;
   // Append the diagnostic column coalExactDelta to the .log file
   bool log_coal_exact_delta = false;
+  // Advance whole batches and write output at the first batch boundary at or after each interval
+  bool batch_aligned_output = false;
 };
 auto process_args(int argc, char** argv) -> Processed_cmd_line;
 

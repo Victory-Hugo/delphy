@@ -378,6 +378,19 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "re-identifying calibration targets after topology proposals, and the time per batch of repartitioning, "
        "reassembly, global moves and recomputing derived quantities.  It changes no sampled value.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-batch-aligned-output",
+       "Advance the chain one whole batch of local moves (one global move step) at a time and write the .log, "
+       ".trees and .dphy entries at the first batch boundary at or after each multiple of their intervals.  "
+       "Without it the chain advances by the greatest common divisor of --v0-steps and the three intervals, and a "
+       "batch is cut into sub-batches at every such point, each with its own repartition and reassembly (with "
+       "--v0-exact-coalescent-correction, its own accept/reject step).  The sampled target is the same; only the "
+       "schedule changes.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-skip-redundant-repartition",
+       "Skip the repartition at the start of each block of steps when the global move step that follows "
+       "repartitions anyway before any local move.  The skipped repartition only draws a partition stencil that "
+       "is never used.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-exact-coalescent-correction",
        "[--v0-human-mode only, experimental] Target the exact Kingman coalescent prior instead of the cell prior "
        "on the coalescent grid: every batch of local moves is accepted with probability "
@@ -2351,6 +2364,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::exit(EXIT_FAILURE);
     }
     run->set_timing_enabled(opts["v0-report-timing"].as<bool>());
+    run->set_skip_redundant_repartition(opts["v0-skip-redundant-repartition"].as<bool>());
+    auto batch_aligned_output = opts["v0-batch-aligned-output"].as<bool>();
 
     if (opts["v0-exact-coalescent-correction"].as<bool>()) {
       if (run->topology_moves_enabled() && threads != 1 && not threshold_partition) {
@@ -2474,7 +2489,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       .delphy_output_metadata = std::move(delphy_output_metadata),
       .delphy_snapshot_every = delphy_snapshot_every,
       .beast_version = std::move(beast_version),
-      .log_coal_exact_delta = log_coal_exact_delta
+      .log_coal_exact_delta = log_coal_exact_delta,
+      .batch_aligned_output = batch_aligned_output
     };
     
   } catch (cxxopts::exceptions::exception& x) {

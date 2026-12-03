@@ -1239,7 +1239,7 @@ auto Run::do_mcmc_steps(int substeps) -> void {
   // that is about to happen before any local move makes this one redundant; skipping it only leaves out one draw of
   // the state-independent auxiliary variable.
   auto repartition_due = step_ >= next_global_move_step_ && (force_repartition_ || repartitioning_enabled_);
-  if (not (threshold_partitioning_active() && repartition_due)) { repartition(); }
+  if (not ((threshold_partitioning_active() || skip_redundant_repartition_) && repartition_due)) { repartition(); }
   
   while (step_ < target_step) {
     

@@ -551,6 +551,11 @@ class Run {
   // Cumulative diagnostics of all three updates (not serialized)
   auto history_gibbs_stats() const -> const History_gibbs_stats& { return history_gibbs_stats_; }
 
+  // Skip the repartition at the start of `do_mcmc_steps` when the global move step that follows repartitions
+  // before any local move.  Off by default: the skipped repartition draws a stencil, so skipping it changes the
+  // random number stream.
+  auto skip_redundant_repartition() const -> bool { return skip_redundant_repartition_; }
+  auto set_skip_redundant_repartition(bool skip) -> void { skip_redundant_repartition_ = skip; }
   auto repartitioning_enabled() const -> bool { return repartitioning_enabled_; }
   auto set_repartitioning_enabled(bool repartitioning_enabled) -> void {
     repartitioning_enabled_ = repartitioning_enabled; }
@@ -683,6 +688,7 @@ class Run {
   bool only_displacing_inner_nodes_ = false;
   bool topology_moves_enabled_ = true;
   bool repartitioning_enabled_ = true;
+  bool skip_redundant_repartition_ = false;
   bool alpha_move_enabled_ = false;
   bool site_partition_rate_move_enabled_ = true;
   double site_partition_rate_prior_concentration_ = 1.0;

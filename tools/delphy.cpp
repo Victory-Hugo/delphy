@@ -215,8 +215,31 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
 
   auto mcmc_start = std::chrono::steady_clock::now();
   auto step_granularity = std::gcd(std::gcd(std::gcd(c.steps, c.log_every), c.tree_every), c.delphy_snapshot_every);
+  // With batch-aligned output, the chain advances one whole batch at a time and each output is written at the first
+  // batch boundary at or after a multiple of its interval
+  auto batch_length = int64_t{c.run->local_moves_per_global_move()};
+  if (c.batch_aligned_output) {
+    step_granularity = batch_length;
+  } else if (step_granularity < std::min(batch_length, int64_t{std::ssize(c.run->tree())})) {
+    // Fewer local moves per sub-batch than tree nodes: the repartition and reassembly of every sub-batch dominate
+    std::cerr << absl::StreamFormat(
+        "# NOTE: the chain advances %d steps at a time (the greatest common divisor of --v0-steps and the log, tree "
+        "and .dphy snapshot intervals), so each batch of %d local moves is cut into %d sub-batches.  Choose intervals "
+        "that are multiples of %d, or add --v0-batch-aligned-output, to keep whole batches.\n",
+        step_granularity, batch_length, (batch_length + step_granularity - 1) / step_granularity, batch_length);
+  }
+  auto due = [&](int64_t every, int64_t& next) {
+    auto step = c.run->step();
+    if (not c.batch_aligned_output) { return (step % every) == 0; }
+    if (step < next) { return false; }
+    next = (step / every + 1) * every;
+    return true;
+  };
+  auto next_log = c.run->step();
+  auto next_tree = c.run->step();
+  auto next_snapshot = c.run->step();
   while (true) {
-    auto log_now = (c.run->step() % c.log_every) == 0;
+    auto log_now = due(c.log_every, next_log);
     if (log_now) {
       print_stats_line(*c.run);
       if (beasty_log_output) {
@@ -225,7 +248,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
       }
     }
 
-    auto tree_now = (c.run->step() % c.tree_every) == 0;
+    auto tree_now = due(c.tree_every, next_tree);
     if (tree_now) {
       if (beasty_trees_output) {
         beasty_trees_output->output_tree(*c.run);
@@ -233,7 +256,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
       }
     }
 
-    auto delphy_output_now = (c.run->step() % c.delphy_snapshot_every) == 0;
+    auto delphy_output_now = due(c.delphy_snapshot_every, next_snapshot);
     if (delphy_output_now) {
       if (delphy_output) {
         delphy_output->output_state(*c.run);
