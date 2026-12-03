@@ -63,6 +63,15 @@ expect_ok "free-topology calibrations (one age-only set) with the correction run
 expect_error "free-topology calibrations with the correction on several threads are refused" "v0-threads 1" \
     --v0-exact-coalescent-correction=true --v0-allow-free-topology-calibration --v0-threads 2 \
     --v0-coal-prior-fixed-t-step 10 --v0-calibration-file "$WORK/free.cal"
+expect_ok "free-topology calibrations without the correction run on several threads" \
+    --v0-allow-free-topology-calibration --v0-threads 2 --v0-coal-prior-fixed-t-step 10 \
+    --v0-calibration-file "$WORK/free.cal" --v0-out-log-file "$WORK/freecal2.log" --v0-out-trees-file "$WORK/freecal2.trees"
+expect_ok "free-topology calibrations with the correction run on threshold partitions" \
+    --v0-exact-coalescent-correction=true --v0-allow-free-topology-calibration --v0-threads 2 --v0-threshold-partition \
+    --v0-coal-prior-fixed-t-step 10 --v0-calibration-file "$WORK/free.cal" --v0-out-log-file "$WORK/freecalt.log" \
+    --v0-out-trees-file "$WORK/freecalt.trees"
+grep -q "logP(calibrations)" "$WORK/freecalt.log" && echo "PASS: the threshold-partitioned calibrated run logs the calibration column" \
+    || { echo "FAIL: calibration column on threshold partitions"; fail=$((fail+1)); }
 expect_ok "the supported configuration runs" --v0-exact-coalescent-correction=true --v0-fix-topology --v0-coal-prior-fixed-t-step 10 \
     --v0-out-log-file "$WORK/on.log" --v0-out-trees-file "$WORK/on.trees"
 grep -q "Exact coalescent correction: ON" "$WORK/err.txt" && echo "PASS: diagnostics report the correction" || { echo "FAIL: diagnostics"; fail=$((fail+1)); }

@@ -254,8 +254,9 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "other than 'taxa all' is constrained to stay monophyletic (trees where it is not have posterior density "
        "zero) unless its calibration says 'monophyly not_required', its MRCA is re-identified after every topology "
        "proposal, and its age prior enters every Metropolis-Hastings ratio.  Without --v0-in-tree, the starting "
-       "tree is built from the alignment to satisfy every monophyly constraint and hard age bound.  Needs "
-       "--v0-threads 1; not combinable with --v0-fix-topology.  Combinable with --v0-exact-coalescent-correction.  "
+       "tree is built from the alignment to satisfy every monophyly constraint and hard age bound.  Runs on any number "
+       "of --v0-threads; not combinable with --v0-fix-topology.  Combinable with --v0-exact-coalescent-correction "
+       "(on several threads only with --v0-threshold-partition).  "
        "See doc/extended/calibration_free_topology.md and exact_free_topology.md.",
        cxxopts::value<bool>()->default_value("false"))
       ("v0-steps", "Total number of steps to run (default: ~100,000 per tip)",
@@ -403,7 +404,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "min(1, exp(delta' - delta)), delta = log P_exact - log P_cells of the genealogy, and rolled back "
        "otherwise, and the population moves use the exact density.  Requires "
        "--v0-coal-prior-fixed-t-step, the exponential, Skygrid or constant population model and samples with exact "
-       "dates; a free topology (with or without --v0-allow-free-topology-calibration) needs --v0-threads 1; "
+       "dates; a free topology (with or without --v0-allow-free-topology-calibration) needs --v0-threads 1 or "
+       "--v0-threshold-partition; "
        "anything else is refused.  With the Skygrid model the "
        "smoothness, zero-mode and HMC moves all target the exact density, which is evaluated on the genealogy's own "
        "event intervals rather than on the grid.  See doc/extended/exact_coalescent.md and "
@@ -415,8 +417,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "p) or an integer m uniform on [a, b] x tips / threads is drawn, and the cut points are the clades of "
        "ceil(m / r) to m tips whose parent has more than m tips.  The root part is kept from changing the "
        "partition, so the batch kernel sees the same partition at both ends; this is what makes "
-       "--v0-exact-coalescent-correction valid with a free topology on several threads.  Not combinable with age "
-       "calibrations on a free topology.  See doc/extended/threshold_partition.md.  Default: off.",
+       "--v0-exact-coalescent-correction valid with a free topology on several threads, with or without age "
+       "calibrations.  See doc/extended/threshold_partition.md.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
       ("v0-threshold-partition-params",
        "[with --v0-threshold-partition] a,b,r,p as above.  Default: 0.5,1.0,4,0.02",
@@ -1112,10 +1114,6 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       if (opts.count("v0-calibration-file") == 0) { refuse("requires --v0-calibration-file."); }
       if (opts["v0-fix-topology"].as<bool>()) {
         refuse("cannot be combined with --v0-fix-topology: it is the mode in which the topology is sampled.");
-      }
-      if (threads != 1) {
-        refuse("needs --v0-threads 1: the monophyly constraints are only implemented for a single tree "
-               "partition part.");
       }
     }
     auto calibration_set = Calibration_set{};
@@ -2346,10 +2344,6 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                     << text << "'\n";
           std::exit(EXIT_FAILURE);
         }
-      }
-      if (run->topology_moves_enabled() && not run->calibrations().calibrations.empty()) {
-        std::cerr << "ERROR: --v0-threshold-partition cannot be combined with age calibrations on a free topology\n";
-        std::exit(EXIT_FAILURE);
       }
       try {
         run->set_threshold_partition_params(a, b, r, p);

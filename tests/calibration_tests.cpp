@@ -849,7 +849,7 @@ TEST(Calibration_posterior_test, log_posterior_includes_the_calibration_term) {
   EXPECT_NEAR(run->log_calibration_prior_from_parts(), expected, 1e-10);
 }
 
-TEST(Calibration_posterior_test, calibrations_with_a_free_topology_need_a_single_part) {
+TEST(Calibration_posterior_test, calibrations_with_a_free_topology_run_on_one_or_several_parts) {
   auto pool = ctpl::thread_pool{2};
   auto sim = simulate(20, 22, 1.0, 0.0, k_mu_site_day);
   auto tree = sim_tree(sim);
@@ -868,11 +868,13 @@ TEST(Calibration_posterior_test, calibrations_with_a_free_topology_need_a_single
   fixed_run->set_calibrations(set);
   EXPECT_NO_THROW(fixed_run->set_topology_moves_enabled(true));
 
-  // ... but only on a single tree partition part
+  // ... on several tree partition parts too, where the parts keep the calibration term of the whole tree
   auto multi_run = make_run(pool, tree, 32, 2, -1);
   multi_run->set_topology_moves_enabled(true);
   multi_run->set_calibrations(set);
-  EXPECT_THROW(multi_run->do_mcmc_steps(1000), std::invalid_argument);
+  EXPECT_NO_THROW(multi_run->do_mcmc_steps(1000));
+  auto expected = set.calibrations[0].log_density_at(multi_run->tree().at_root().t);
+  EXPECT_NEAR(multi_run->log_calibration_prior(), expected, 1e-8);
   multi_run->set_topology_moves_enabled(false);
   EXPECT_NO_THROW(multi_run->do_mcmc_steps(1000));
 }

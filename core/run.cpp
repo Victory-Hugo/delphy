@@ -125,10 +125,6 @@ auto Run::refresh_partition_stencils() -> void {
 }
 
 auto Run::set_threshold_partitioning(bool enabled) -> void {
-  if (enabled && topology_moves_enabled_ && not calibrations_.empty()) {
-    throw std::invalid_argument(
-        "Threshold partitioning cannot be combined with age calibrations while the topology is sampled");
-  }
   threshold_partitioning_ = enabled;
   force_repartition_ = true;
 }
@@ -388,10 +384,6 @@ auto Run::set_topology_moves_enabled(bool topology_moves_enabled) -> void {
           "Topology-changing moves cannot be enabled while the exact coalescent correction is on: " + why);
     }
   }
-  if (topology_moves_enabled && threshold_partitioning_ && not calibrations_.empty()) {
-    throw std::invalid_argument(
-        "Topology-changing moves cannot be enabled with age calibrations while threshold partitioning is on");
-  }
   topology_moves_enabled_ = topology_moves_enabled;
   // The subruns' calibrations carry the sample sets only while topology moves are enabled
   if (topology_moves_enabled && not calibrations_.empty()) { force_repartition_ = true; }
@@ -399,13 +391,8 @@ auto Run::set_topology_moves_enabled(bool topology_moves_enabled) -> void {
 
 // With topology moves enabled, a calibration's target is re-identified from its sample set after every topology
 // proposal, the sample set is constrained to stay monophyletic unless the calibration opts out (MRCA-age semantics),
-// and the calibration term enters the MH ratio of every local move.  That is only implemented for a single tree
-// partition part; see check_free_topology_calibrations.
+// and the calibration term enters the MH ratio of every local move; see assign_free_topology_calibrations_to_subruns.
 auto Run::set_calibrations(Calibration_set calibrations) -> void {
-  if (threshold_partitioning_ && topology_moves_enabled_ && not calibrations.empty()) {
-    throw std::invalid_argument(
-        "Age calibrations cannot be combined with threshold partitioning while the topology is sampled");
-  }
   auto nodes = calibrations.empty()
       ? std::vector<Node_index>{}
       : bind_calibrations(calibrations, tree_);
@@ -415,10 +402,7 @@ auto Run::set_calibrations(Calibration_set calibrations) -> void {
   invalidate_derived_quantities();
 }
 
-// Gives every calibrated node to the one part that can move it, and sums the contribution of the
-// calibrated nodes that no part can move during a local batch.  See
-// doc/extended/calibration.md, section 6, for why this is exact.
-// Both checks use the configured number of parts, not the number the current stencil happened to cut, so that an
+// The check uses the configured number of parts, not the number the current stencil happened to cut, so that an
 // unsupported configuration is refused at the first repartition whatever the tree shape and the random stencils.
 auto Run::check_free_topology_calibrations() const -> void {
   if (topology_moves_enabled_ && exact_coalescent_correction_ && num_parts_ != 1
@@ -429,16 +413,11 @@ auto Run::check_free_topology_calibrations() const -> void {
         "topology, which the correction does not cover.",
         num_parts_));
   }
-  if (not topology_moves_enabled_ || calibrations_.empty()) { return; }
-  if (num_parts_ != 1) {
-    throw std::invalid_argument(absl::StrFormat(
-        "Age calibrations with a free topology are only supported with a single tree partition part (got %d; "
-        "run with --v0-threads 1).  With several parts a topology move inside one part could take a cut-point "
-        "subtree into or out of a calibrated clade, which the parts cannot see.",
-        num_parts_));
-  }
 }
 
+// With a fixed topology, gives every calibrated node to the one part that can move it, and sums the contribution of the
+// calibrated nodes that no part can move during a local batch.  See doc/extended/calibration.md, section 6, for why
+// this is exact.
 auto Run::assign_calibrations_to_subruns() -> void {
   if (calibrations_.empty()) {
     frozen_calibration_log_prior_ = 0.0;
@@ -449,6 +428,11 @@ auto Run::assign_calibrations_to_subruns() -> void {
   // Re-resolve the taxon sets against the current tree: the binding is defined by sample names, and a
   // silent drift of the target node must never pass unnoticed.
   calibration_nodes_ = bind_calibrations_ignoring_times(calibrations_, tree_);
+
+  if (topology_moves_enabled_) {
+    assign_free_topology_calibrations_to_subruns();
+    return;
+  }
 
   auto num_parts = std::ssize(tree_partition_.parts());
   auto local = std::vector<std::vector<Local_calibration>>(num_parts);
@@ -476,15 +460,6 @@ auto Run::assign_calibrations_to_subruns() -> void {
       auto lc = Local_calibration{local_node, c.reference_t, c.prior};
       lc.all_tips = c.all_tips;
       lc.require_monophyly = c.require_monophyly;
-      if (topology_moves_enabled_ && num_parts == 1 && not c.all_tips) {
-        auto names = absl::flat_hash_set<std::string>(c.taxa.begin(), c.taxa.end());
-        for (const auto& subnode : index_order_traversal(subtree)) {
-          if (subtree.at(subnode).is_tip() && names.contains(tree_.at(partition_part.at(subnode).orig_tree_index()).name)) {
-            lc.tips.push_back(subnode);
-          }
-        }
-        CHECK_EQ(std::ssize(lc.tips), std::ssize(c.taxa));
-      }
       local[p].push_back(std::move(lc));
     }
   }
@@ -499,6 +474,94 @@ auto Run::assign_calibrations_to_subruns() -> void {
   for (auto p = 0; p != num_parts; ++p) {
     subruns_[p].set_calibrations(std::move(local[p]));
   }
+}
+
+// With a free topology every calibration goes to the part that holds the MRCA of its sample set as one of its own
+// nodes (an inner node, or the part's subroot), not as a leaf.  Each part sees the leaves it shares with other parts
+// as weighted samples: for every leaf, the samples of the whole tree below it and the calibrated samples among them.
+// During a batch these counts are constant, because no part can move a node below one of its leaves, and so the
+// part that holds the MRCA at the start of the batch holds it at the end, whatever the other parts do: the
+// calibration term of the tree is the sum of the terms that each part sees.  See
+// doc/extended/calibration_free_topology.md, section 3.
+auto Run::assign_free_topology_calibrations_to_subruns() -> void {
+  const auto& cals = calibrations_.calibrations;
+  auto num_cals = std::ssize(cals);
+  auto n = std::ssize(tree_);
+
+  auto samples_below = Node_vector<int>(n, 0);
+  auto calibrated_below = std::vector<Node_vector<int>>(num_cals);
+  auto tip_of_name = absl::flat_hash_map<std::string, Node_index>{};
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (tree_.at(node).is_tip()) { tip_of_name.emplace(tree_.at(node).name, node); }
+  }
+  for (auto i = 0; i != num_cals; ++i) {
+    if (cals[i].all_tips) { continue; }
+    calibrated_below[i].assign(n, 0);
+    for (const auto& name : cals[i].taxa) {
+      auto it = tip_of_name.find(name);
+      CHECK(it != tip_of_name.end()) << "Calibration '" << cals[i].name << "' names unknown sample " << name;
+      calibrated_below[i][it->second] = 1;
+    }
+  }
+  for (auto node : post_order_traversal(tree_)) {
+    if (tree_.at(node).is_tip()) { samples_below[node] = 1; continue; }
+    auto l = tree_.at(node).left_child();
+    auto r = tree_.at(node).right_child();
+    samples_below[node] = samples_below[l] + samples_below[r];
+    for (auto& below : calibrated_below) {
+      if (not below.empty()) { below[node] = below[l] + below[r]; }
+    }
+  }
+
+  auto num_parts = std::ssize(tree_partition_.parts());
+  auto assigned = std::vector<bool>(num_cals, false);
+  for (auto p = 0; p != num_parts; ++p) {
+    const auto& partition_part = tree_partition_.parts()[p];
+    const auto& subtree = subruns_[p].tree();
+    auto global_to_local = absl::flat_hash_map<Node_index, Node_index>{};
+    for (const auto& subnode : index_order_traversal(subtree)) {
+      global_to_local.emplace(partition_part.at(subnode).orig_tree_index(), subnode);
+    }
+    auto local = std::vector<Local_calibration>{};
+    for (auto i = 0; i != num_cals; ++i) {
+      auto it = global_to_local.find(calibration_nodes_[i]);
+      if (it == global_to_local.end() || not subtree.at(it->second).is_inner_node()) { continue; }
+      CHECK(not assigned[i]) << "Calibration '" << cals[i].name << "' has its MRCA in more than one partition part";
+      assigned[i] = true;
+      const auto& c = cals[i];
+      auto lc = Local_calibration{it->second, c.reference_t, c.prior};
+      lc.all_tips = c.all_tips;
+      lc.require_monophyly = c.require_monophyly;
+      if (not c.all_tips) {
+        auto weighted = false;
+        for (const auto& subnode : index_order_traversal(subtree)) {
+          if (not subtree.at(subnode).is_tip()) { continue; }
+          auto count = calibrated_below[i][partition_part.at(subnode).orig_tree_index()];
+          if (count == 0) { continue; }
+          lc.tips.push_back(subnode);
+          lc.tip_weights.push_back(count);
+          weighted = weighted || count != 1;
+        }
+        if (not weighted) { lc.tip_weights.clear(); }
+        CHECK_EQ(lc.set_size(), std::ssize(c.taxa));
+      }
+      local.push_back(std::move(lc));
+    }
+    auto leaf_sample_counts = Node_vector<int>{};
+    if (num_parts != 1 && not local.empty()) {
+      leaf_sample_counts.assign(std::ssize(subtree), 0);
+      for (const auto& subnode : index_order_traversal(subtree)) {
+        if (subtree.at(subnode).is_tip()) {
+          leaf_sample_counts[subnode] = samples_below[partition_part.at(subnode).orig_tree_index()];
+        }
+      }
+    }
+    subruns_[p].set_calibrations(std::move(local), std::move(leaf_sample_counts));
+  }
+  for (auto i = 0; i != num_cals; ++i) {
+    CHECK(assigned[i]) << "Calibration '" << cals[i].name << "' has its MRCA in no partition part";
+  }
+  frozen_calibration_log_prior_ = 0.0;
 }
 
 auto Run::reassemble() -> void {

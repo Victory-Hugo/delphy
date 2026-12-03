@@ -4,8 +4,9 @@ This extends the exact coalescent correction of `exact_coalescent.md` and `exact
 which required a fixed topology, to runs that sample the topology (stage A), and combines it with the
 age calibrations of `calibration_free_topology.md` (stage B).  Both remain opt-in:
 `--v0-exact-coalescent-correction` together with a free topology, and optionally
-`--v0-allow-free-topology-calibration`.  Only a single tree partition part is supported
-(`--v0-threads 1`); see section 5.
+`--v0-allow-free-topology-calibration`.  It runs on a single tree partition part (`--v0-threads 1`) or, with
+`--v0-threshold-partition`, on several (`threshold_partition.md`; with calibrations,
+`calibration_free_topology.md`, section 3.2); see section 5.
 
 ## 1. Targets
 

@@ -66,23 +66,53 @@ then the incremental delta on P).
 
 ## 3. Partitioning
 
-Only a single tree partition part is supported (`--v0-threads 1`).  With several parts, a topology move
-inside one part could move a cut-point subtree into or out of a calibrated clade (or change an MRCA), which
-that part cannot see.  `Run::repartition` throws `std::invalid_argument` if there is more than one part, and the CLI
-refuses the option without `--v0-threads 1`.
+### 3.1 Target identification inside a part
 
-After `Run::reassemble`, the Run's own bindings are re-derived with `bind_calibrations_ignoring_times`,
-which also re-checks that every set is still a clade.
-
-Target identification inside the part: the part keeps, for every node, the number of samples below it and,
-for every calibration, the number of calibrated samples below it.  After a regraft only the counts on two
-ancestor paths change: from the moved node P to the root, and from the parent of the node P was taken from to
-the root.  They are recomputed from the children, bottom-up, and the MRCA of a set is found by climbing from
+Every part keeps, for every node of its own subtree, the number of samples of the whole tree below it and, for every
+calibration it owns, the number of calibrated samples below it.  A leaf of a part is either a sample (one sample) or
+a cut point, the subroot of another part, which stands for the whole clade below it.  After a regraft only the
+counts on two ancestor paths change: from the moved node P to the root, and from the parent of the node P was taken
+from to the root.  They are recomputed from the children, bottom-up, and the MRCA of a set is found by climbing from
 the previous target until a node holds the whole set and descending along the path of nodes that hold it, in
-O(depth) per calibration instead of O(nodes).  A rejected proposal restores the topology and recomputes the
-same two paths.  `--v0-full-calibration-target-search` uses the full traversal instead; both give the same
-targets, hence the same chain (tested bit for bit), and Debug builds compare the counts and targets with a
-full recomputation after every local move.
+O(depth) per calibration instead of O(nodes).  A rejected proposal restores the topology and recomputes the same two
+paths.  `--v0-full-calibration-target-search` uses the full traversal instead; both give the same targets, hence the
+same chain (tested bit for bit), and Debug builds compare the counts and targets with a full recomputation after
+every local move.
+
+### 3.2 Several parts
+
+During a local batch the cut points are frozen: no part moves a node below one of its leaves.  Let `T(l)` be the
+samples of the whole tree below a leaf `l` of part `p`.
+
+1. `T(l)` is constant during the batch, because the moves of part `p` only rearrange the nodes of `p`, and the part
+   below `l` keeps its own leaves.
+2. For a sample set `A`, let `p*` be the part that holds `MRCA(A)` as one of its own nodes (an inner node or its
+   subroot) at the start of the batch.  Within `p*`, `MRCA(A)` is the deepest node whose leaves hold all of `A`,
+   computed from the leaf weights `|T(l) intersect A|`.  `A` lies below the subroot of `p*` and is not held by a
+   single leaf of `p*` (else the MRCA would be in the part below it).  Both facts depend only on the leaf sets, so
+   `MRCA(A)` stays in `p*` for the whole batch, whatever any part does.
+3. `A` is a clade exactly when the samples below `MRCA(A)`, summed from the leaf sample counts `|T(l)|`, number `|A|`.
+   No other part can put a sample below a node of `p*` or take one away.
+
+So the calibration term of the tree is the sum of the terms each part computes from its own nodes and constant leaf
+weights, and every local move of `p*` sees the full change of the calibration term.  `Run::repartition` gives each
+calibration to its part `p*` with the leaf weights (`Run::assign_free_topology_calibrations_to_subruns`), and after
+reassembly the targets are re-resolved on the whole tree.  `MRCA(A)` can be the subroot of `p*`, whose time is frozen
+for the batch; a move of `p*` that makes a lower node the MRCA changes the term, and the part sees it.
+
+Which partitions are used is the separate question of the batch kernel:
+
+- With `--v0-threshold-partition` the partition is drawn independently of the state and the root part is kept from
+  changing it (`threshold_partition.md`, section 2).  With the calibration term local as above, the batch kernel is
+  reversible with respect to the calibrated target, and `--v0-exact-coalescent-correction` stays valid.  This is the
+  configuration with a proof.
+- With the default stencils (several `--v0-threads` without threshold partitioning) the partition is taken from a
+  pool of stencils that is rebuilt from the current tree every 200 batches.  This is upstream Delphy's "slowly
+  changing" approximation for free topologies on several threads; calibrations neither add to nor remove from it.
+  The exact correction stays refused in this configuration.
+
+`Run::reassemble` re-derives the Run's own bindings with `bind_calibrations_ignoring_times`, which also re-checks that
+every set is still a clade.
 
 ## 4. Starting tree
 
@@ -111,7 +141,7 @@ target inside its hard support, as in the fixed-topology mode.
 
 ## 5. Supported and unsupported combinations
 
-Supported: one tree partition part; the existing strict clock (fixed or sampled rate); the existing
+Supported: any number of tree partition parts (section 3.2); the existing strict clock (fixed or sampled rate); the existing
 Normal / Lognormal / Uniform calibrations and hard bounds; `taxa all` plus any laminar family of
 monophyletic sets; the existing coalescent cell prior with the exponential, constant or Skygrid
 population model; resuming from a saved state (the topology flag and the calibrations are stored).
@@ -122,8 +152,8 @@ calibration term stays in the local moves and the correction depends on node tim
 without counting any factor twice (see `exact_free_topology.md`, section 3).  The joint
 time-scale move needs a fixed topology and is refused.
 
-Not supported and refused: several tree partition parts; `--v0-fix-topology` together with the option;
-crossing sample sets that both require monophyly.
+Not supported and refused: `--v0-fix-topology` together with the option; crossing sample sets that both require
+monophyly; `--v0-exact-coalescent-correction` on several parts without `--v0-threshold-partition`.
 
 ## 6. Validation (Release and Debug builds)
 
@@ -143,6 +173,13 @@ crossing sample sets that both require monophyly.
 - a checkpoint round trip that resumes sampling;
 - the incremental and the full target search give the same chain, bit for bit, on 8 samples (nested clades, a root
   calibration and a set that need not be a clade) and on 40 samples.
+
+`tests/exact_free_topology_tests.cpp` (threshold partitioning with calibrations): chains started from exact draws of
+the calibrated exact-Kingman target, on 12 samples at several dates with 3 parts and on 16 samples with 4 parts,
+compared with independent exact draws after 30 batches (root split, cherries, root age, first coalescence, tree length
+and every calibrated MRCA age), with the calibration term checked against an independent recomputation after every
+batch, and the requirement that some part saw a calibrated set through a cut-point leaf; and a control in which the
+chains run with a shifted age prior and are detected.
 
 In Debug builds `Subrun::check_derived_quantities` also verifies, after every local move, that the
 bindings equal a fresh re-identification and that every set is a clade.

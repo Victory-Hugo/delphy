@@ -1150,7 +1150,7 @@ TEST(Exact_threshold_partition_test, free_topologies_on_several_parts_are_accept
     stencil.threshold = false;
     EXPECT_THROW(make_run(pool, tree, 7, stencil), std::invalid_argument);
   }
-  {  // age calibrations on a free topology are refused, in any order
+  {  // age calibrations on a free topology are accepted, in any order
     auto config = std::string{
         "version 1\n\ncalibration root\n  taxa all\n  age_units years_bp\n  age_reference_year 2020\n"
         "  distribution uniform\n  youngest 0.1\n  oldest 100\nend\n"};
@@ -1158,17 +1158,19 @@ TEST(Exact_threshold_partition_test, free_topologies_on_several_parts_are_accept
     auto calibrations = read_calibration_config(is);
     auto with = c;
     with.calibrations = calibrations;
-    EXPECT_THROW(make_run(pool, tree, 7, with), std::invalid_argument);
+    EXPECT_NO_THROW(make_run(pool, tree, 7, with)->do_mcmc_steps(300));
 
     auto run = make_run(pool, tree, 7, c);
-    EXPECT_THROW(run->set_calibrations(calibrations), std::invalid_argument);
+    EXPECT_NO_THROW(run->set_calibrations(calibrations));
+    EXPECT_NO_THROW(run->do_mcmc_steps(300));
 
     auto fixed = c;
     fixed.topology = false;
     fixed.calibrations = calibrations;
-    auto run2 = make_run(pool, tree, 7, fixed);  // a fixed topology is fine
+    auto run2 = make_run(pool, tree, 7, fixed);
     EXPECT_NO_THROW(run2->do_mcmc_steps(300));
-    EXPECT_THROW(run2->set_topology_moves_enabled(true), std::invalid_argument);
+    EXPECT_NO_THROW(run2->set_topology_moves_enabled(true));
+    EXPECT_NO_THROW(run2->do_mcmc_steps(300));
   }
   {  // invalid parameters
     auto run = make_run(pool, tree, 7, c);
@@ -1350,6 +1352,174 @@ TEST(Exact_threshold_partition_test, twelve_tips_skygrid_with_the_curve_sampled_
           s);
     expect_stationary(s);
   }
+}
+
+// Calibrations with a free topology on several parts
+// ==================================================
+
+namespace {
+
+struct Calibrated_shape_stationarity {
+  Shape_stationarity shape;
+  std::vector<double> z_calibrated_age;
+  std::vector<int64_t> not_a_clade;
+  int64_t states = 0;
+  int64_t weighted_leaves = 0;  // batches in which some part saw a calibrated set through a cut-point leaf
+};
+
+// As run_shape_stationarity, for a target with calibrations: every chain starts from an exact draw of the calibrated
+// target, and its state after `iterations` batches is compared with independent exact draws.  After every batch the
+// calibration term of the Run is checked against the production densities at independently found MRCAs, and every set
+// that requires monophyly against the tree.
+auto run_calibrated_shape_stationarity(int chains, int iterations, const std::vector<double>& tip_times, Chain_config c,
+                                       const std::vector<Ref_calibration>& cals, uint64_t seed, int threads)
+    -> Calibrated_shape_stationarity {
+  c.calibrations = parse_ref_calibrations(cals);
+  auto pool = ctpl::thread_pool{threads};
+  auto g = std::mt19937_64{seed};
+  auto num_cals = std::ssize(cals);
+  auto ref_split = std::map<std::string, int>{}, mcmc_split = std::map<std::string, int>{};
+  auto ref_cherries = std::map<std::string, int>{}, mcmc_cherries = std::map<std::string, int>{};
+  auto ref_pair = std::map<std::string, int>{}, mcmc_pair = std::map<std::string, int>{};
+  auto ref_root = std::vector<double>{}, mcmc_root = std::vector<double>{};
+  auto ref_first = std::vector<double>{}, mcmc_first = std::vector<double>{};
+  auto ref_length = std::vector<double>{}, mcmc_length = std::vector<double>{};
+  auto ref_age = std::vector<std::vector<double>>(num_cals), mcmc_age = std::vector<std::vector<double>>(num_cals);
+  auto result = Calibrated_shape_stationarity{};
+  result.not_a_clade.assign(num_cals, 0);
+  auto changes = int64_t{0}, proposed = int64_t{0}, accepted = int64_t{0};
+  auto drawn = int64_t{0}, parts = int64_t{0}, blocked = int64_t{0};
+  auto record = [&](const Phylo_tree& tree, std::map<std::string, int>& split, std::map<std::string, int>& cherries,
+                    std::map<std::string, int>& pair, std::vector<double>& root, std::vector<double>& first,
+                    std::vector<double>& length, std::vector<std::vector<double>>& age) {
+    auto s = summarize_shape(tree);
+    ++split[s.root_split];
+    ++cherries[s.cherries];
+    ++pair[s.clade_01];
+    root.push_back(s.root_age);
+    first.push_back(s.first_age);
+    length.push_back(s.length);
+    for (auto i = 0; i != num_cals; ++i) { age[i].push_back(-tree.at(ref_mrca(tree, cals[i].taxa).first).t); }
+  };
+  for (auto chain = 0; chain != chains; ++chain) {
+    record(ref_calibrated_draw(tip_times, c, cals, g).first, ref_split, ref_cherries, ref_pair, ref_root, ref_first,
+           ref_length, ref_age);
+    auto run = make_run(pool, ref_calibrated_draw(tip_times, c, cals, g).first, static_cast<uint32_t>(g()), c);
+    auto last = topology_signature(run->tree());
+    for (auto it = 0; it != iterations; ++it) {
+      run->do_mcmc_steps(c.batch);
+      const auto& tree = run->tree();
+      auto now = topology_signature(tree);
+      if (now != last) { ++changes; last = now; }
+      auto expected = 0.0;
+      for (auto i = 0; i != num_cals; ++i) {
+        auto [mrca, clade] = ref_mrca(tree, cals[i].taxa);
+        if (cals[i].require_monophyly) { CHECK(clade) << "calibration " << cals[i].name << " left its clade in " << now; }
+        if (not clade) { ++result.not_a_clade[i]; }
+        expected += c.calibrations.calibrations[i].log_density_at(tree.at(mrca).t);
+      }
+      ++result.states;
+      CHECK(std::abs(run->log_calibration_prior() - expected) < 1e-8)
+          << run->log_calibration_prior() << " != " << expected << " in " << now;
+      for (const auto& subrun : run->subruns()) {
+        for (const auto& lc : subrun.calibrations()) {
+          if (not lc.tip_weights.empty()) { ++result.weighted_leaves; break; }
+        }
+      }
+    }
+    record(run->tree(), mcmc_split, mcmc_cherries, mcmc_pair, mcmc_root, mcmc_first, mcmc_length, mcmc_age);
+    proposed += run->exact_coalescent_batches_proposed();
+    accepted += run->exact_coalescent_batches_accepted();
+    drawn += run->threshold_partitions_drawn();
+    parts += run->threshold_partition_parts_drawn();
+    for (const auto& counts : run->move_counts()) { blocked += counts.blocked_by_partition; }
+  }
+  result.shape = {two_sample_chi2(mcmc_split, ref_split), two_sample_chi2(mcmc_cherries, ref_cherries),
+                  two_sample_chi2(mcmc_pair, ref_pair), z_of_means(mcmc_root, ref_root),
+                  z_of_means(mcmc_first, ref_first), z_of_means(mcmc_length, ref_length), changes,
+                  proposed > 0 ? static_cast<double>(accepted) / proposed : 1.0,
+                  drawn > 0 ? static_cast<double>(parts) / drawn : 1.0, blocked};
+  for (auto i = 0; i != num_cals; ++i) { result.z_calibrated_age.push_back(z_of_means(mcmc_age[i], ref_age[i])); }
+  return result;
+}
+
+auto print(const std::string& label, const Calibrated_shape_stationarity& s) -> void {
+  print(label, s.shape);
+  auto zs = std::vector<std::string>{};
+  for (auto z : s.z_calibrated_age) { zs.push_back(absl::StrFormat("%+.2f", z)); }
+  std::cerr << absl::StreamFormat("EXACT-THRESHOLD %s: z(calibrated MRCA ages) %s, states where the set is not a clade "
+                                  "%s of %d, states with a cut-point leaf in a calibrated set %d\n", label,
+                                  absl::StrJoin(zs, " "), absl::StrJoin(s.not_a_clade, " "), s.states,
+                                  s.weighted_leaves);
+}
+
+auto twelve_tip_calibrations() -> std::vector<Ref_calibration> {
+  return {
+    {.name = "clade", .taxa = {"S0", "S1", "S2"}, .density = Ref_density::uniform, .a = 0.2, .b = 4.0},
+    {.name = "loose", .taxa = {"S3", "S7"}, .require_monophyly = false, .density = Ref_density::normal,
+     .a = 3.0, .b = 1.0},
+    {.name = "root", .density = Ref_density::uniform, .a = 2.0, .b = 12.0}};
+}
+
+}  // namespace
+
+TEST(Exact_threshold_partition_calibration_test, twelve_tips_three_parts_keep_the_calibrated_target) {
+  auto chains = estd::is_debug_enabled ? 150 : 1500;
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 1.5 * k_n0, .parts = 3,
+                        .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto s = run_calibrated_shape_stationarity(chains, 30, tips, c, twelve_tip_calibrations(), 301, 3);
+  print("12 tips, clade + age-only set + root, 3 parts", s);
+  expect_stationary(s.shape);
+  for (auto z : s.z_calibrated_age) { EXPECT_LT(std::abs(z), 4.0); }
+  EXPECT_GT(s.shape.mean_parts, 1.5) << "the batches did not run on several parts";
+  EXPECT_GT(s.weighted_leaves, s.states / 20) << "no part saw a calibrated set through a cut-point leaf";
+  EXPECT_GT(s.not_a_clade[1], 0);
+  EXPECT_LT(s.shape.batch_acceptance, 1.0);
+}
+
+TEST(Exact_threshold_partition_calibration_test, sixteen_tips_four_parts_nested_clades) {
+  auto chains = estd::is_debug_enabled ? 150 : 1500;
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 1.5 * k_n0, .parts = 4,
+                        .batch = 40, .threshold = true};
+  auto tips = std::vector<double>(16, 0.0);
+  auto cals = std::vector<Ref_calibration>{
+    {.name = "inner", .taxa = {"S0", "S1"}, .density = Ref_density::uniform, .a = 0.05, .b = 3.0},
+    {.name = "outer", .taxa = {"S0", "S1", "S2", "S3"}, .density = Ref_density::lognormal, .a = 1.5, .b = 0.6},
+    {.name = "loose", .taxa = {"S4", "S9", "S12"}, .require_monophyly = false, .density = Ref_density::normal,
+     .a = 3.5, .b = 1.2}};
+  auto s = run_calibrated_shape_stationarity(chains, 30, tips, c, cals, 302, 4);
+  print("16 tips, nested clades + age-only set, 4 parts", s);
+  expect_stationary(s.shape);
+  for (auto z : s.z_calibrated_age) { EXPECT_LT(std::abs(z), 4.0); }
+  EXPECT_GT(s.shape.mean_parts, 1.5);
+  EXPECT_GT(s.weighted_leaves, s.states / 20);
+}
+
+// Control for the two tests above: the same chains without the age prior of the clade are detected
+TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_are_detected) {
+  if (estd::is_debug_enabled) { GTEST_SKIP() << "statistical control, Release only"; }
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 1.5 * k_n0, .parts = 3,
+                        .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  // The chains run with the loose set's prior shifted; the reference keeps it
+  auto chain_c = c;
+  auto shifted = cals;
+  shifted[1].a = 6.0;
+  chain_c.calibrations = parse_ref_calibrations(shifted);
+  auto pool = ctpl::thread_pool{3};
+  auto g = std::mt19937_64{303};
+  auto ref_age = std::vector<double>{}, mcmc_age = std::vector<double>{};
+  for (auto chain = 0; chain != 1000; ++chain) {
+    auto ref = ref_calibrated_draw(tips, c, cals, g).first;
+    ref_age.push_back(-ref.at(ref_mrca(ref, cals[1].taxa).first).t);
+    auto start = ref_calibrated_draw(tips, c, cals, g).first;
+    auto run = make_run(pool, start, static_cast<uint32_t>(g()), chain_c);
+    for (auto it = 0; it != 30; ++it) { run->do_mcmc_steps(c.batch); }
+    mcmc_age.push_back(-run->tree().at(ref_mrca(run->tree(), cals[1].taxa).first).t);
+  }
+  EXPECT_GT(std::abs(z_of_means(mcmc_age, ref_age)), 6.0);
 }
 
 }  // namespace delphy
