@@ -15,6 +15,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
@@ -53,7 +54,10 @@ auto integrate_hazard_back(const Pop_model& pop, double t, double t_stop, double
 }
 
 // A Kingman genealogy for tips sampled at `tip_times` under the curve `pop`, no mutations (one invariant site)
-auto ref_kingman_tree(const std::vector<double>& tip_times, const Pop_model& pop, std::mt19937_64& g) -> Phylo_tree {
+// `merges`, if given, fixes the topology: the pairs of nodes (tips 0..n-1, then inner nodes n, n+1, ... in the order
+// they are made) that coalesce, in order; only the times are drawn then
+auto ref_kingman_tree(const std::vector<double>& tip_times, const Pop_model& pop, std::mt19937_64& g,
+                      const std::vector<std::pair<Node_index, Node_index>>* merges = nullptr) -> Phylo_tree {
   auto num_tips = std::ssize(tip_times);
   auto tree = Phylo_tree{static_cast<int>(2 * num_tips - 1)};
   tree.ref_sequence = Real_sequence(1, Real_seq_letter::A);
@@ -82,8 +86,15 @@ auto ref_kingman_tree(const std::vector<double>& tip_times, const Pop_model& pop
       }
       while (next_tip != num_tips && tip_times[order[next_tip]] == t) { active.push_back(order[next_tip++]); }
     }
-    auto i = g() % active.size(); auto x = active[i]; active[i] = active.back(); active.pop_back();
-    auto j = g() % active.size(); auto y = active[j]; active[j] = active.back(); active.pop_back();
+    auto x = Node_index{}, y = Node_index{};
+    if (merges == nullptr) {
+      auto i = g() % active.size(); x = active[i]; active[i] = active.back(); active.pop_back();
+      auto j = g() % active.size(); y = active[j]; active[j] = active.back(); active.pop_back();
+    } else {
+      std::tie(x, y) = merges->at(next - num_tips);
+      std::erase(active, x);
+      std::erase(active, y);
+    }
     auto& node = tree.at(next);
     node.t = t;
     node.t_min = -std::numeric_limits<float>::max();
@@ -372,6 +383,7 @@ TEST(Exact_free_topology_test, several_configured_parts_are_refused_even_when_th
     auto is = std::istringstream{config};
     auto run = make_run(pool, tree, 7, c);
     run->set_calibrations(read_calibration_config(is));
+    run->set_exact_coalescent_correction(true);
     run->set_num_parts(2);
     EXPECT_THROW(run->do_mcmc_steps(50), std::invalid_argument);
   }
@@ -582,9 +594,38 @@ auto ref_calibrated_draw(const std::vector<double>& tip_times, const Chain_confi
                          const std::vector<Ref_calibration>& cals, std::mt19937_64& g,
                          const std::vector<double>& skygrid_x = {}, Type type = Type::k_staircase)
     -> std::pair<Phylo_tree, std::shared_ptr<Pop_model>> {
+  // With every sample at one time, the order of the coalescences is independent of their times, so the sets that
+  // must be clades can be checked on the merge order alone, before any time is drawn or any tree built.  The
+  // accepted draws have the same distribution; it only spares the trees that the monophyly test would reject.
+  auto num_tips = std::ssize(tip_times);
+  auto same_time = num_tips <= 64 && std::ranges::all_of(tip_times, [&](double t) { return t == tip_times[0]; });
+  auto clade_masks = std::vector<uint64_t>{};
+  for (const auto& cal : cals) {
+    if (not cal.require_monophyly || std::ssize(cal.taxa) < 2) { continue; }   // empty: the root, always a clade
+    auto mask = uint64_t{0};
+    for (const auto& name : cal.taxa) { mask |= uint64_t{1} << std::stoi(name.substr(1)); }
+    clade_masks.push_back(mask);
+  }
+  auto topology_first = same_time && skygrid_x.empty() && not clade_masks.empty();
+  auto merges = std::vector<std::pair<Node_index, Node_index>>{};
+  auto draw_merges = [&]() {
+    auto active = std::vector<std::pair<Node_index, uint64_t>>{};
+    for (auto i = 0; i != num_tips; ++i) { active.emplace_back(i, uint64_t{1} << i); }
+    auto formed = std::vector<uint64_t>{};
+    merges.clear();
+    for (auto next = static_cast<Node_index>(num_tips); std::ssize(active) > 1; ++next) {
+      auto i = g() % active.size(); auto x = active[i]; active[i] = active.back(); active.pop_back();
+      auto j = g() % active.size(); auto y = active[j]; active[j] = active.back(); active.pop_back();
+      merges.emplace_back(x.first, y.first);
+      formed.push_back(x.second | y.second);
+      active.emplace_back(next, x.second | y.second);
+    }
+    return std::ranges::all_of(clade_masks, [&](uint64_t m) { return std::ranges::find(formed, m) != formed.end(); });
+  };
   for (auto attempt = 0; attempt != 10'000'000; ++attempt) {
+    if (topology_first && not draw_merges()) { continue; }
     auto pop = skygrid_x.empty() ? c.pop : ref_skygrid_draw(skygrid_x, type, c, g);
-    auto tree = ref_kingman_tree(tip_times, *pop, g);
+    auto tree = ref_kingman_tree(tip_times, *pop, g, topology_first ? &merges : nullptr);
     if (std::log(std::uniform_real_distribution<double>{0.0, 1.0}(g)) < ref_log_weight(tree, cals)) {
       return {std::move(tree), pop};
     }
@@ -1081,9 +1122,10 @@ auto print(const std::string& label, const Shape_stationarity& s) -> void {
 }
 
 auto expect_stationary(const Shape_stationarity& s) -> void {
-  EXPECT_LT(s.root_split_chi2.first, chi2_gate(s.root_split_chi2.second));
-  EXPECT_LT(s.cherries_chi2.first, chi2_gate(s.cherries_chi2.second));
-  EXPECT_LT(s.clade_01_chi2.first, chi2_gate(s.clade_01_chi2.second));
+  // A summary that one value takes in every state (S0S1 a cherry when a calibration requires it) has no test
+  for (const auto& [chi2, df] : {s.root_split_chi2, s.cherries_chi2, s.clade_01_chi2}) {
+    if (df > 0) { EXPECT_LT(chi2, chi2_gate(df)); }
+  }
   EXPECT_LT(std::abs(s.z_root_age), 4.0);
   EXPECT_LT(std::abs(s.z_first_age), 4.0);
   EXPECT_LT(std::abs(s.z_length), 4.0);
