@@ -127,5 +127,7 @@ Unit tests (`tests/coalescent_grid_tests.cpp`, `tests/very_scalable_coalescent_t
 Command line (`tests/cli/run_geometric_grid_cli_tests.sh`): refusals, runs on one and three threads and with the
 correction on threshold partitions, the grid report, R = 1 byte-identical to the default, and R > 1 a different chain.
 
-Not yet measured: posterior bias and ESS per hour against the uniform grid and the exact correction on real-size data
-(see the Phase 2 report).
+Posterior bias against the exact correction (100 and 1,000 simulated samples): the geometric grid is within 0.13
+posterior standard deviations on every data set whose chains converged, and passes the reweighting gate of
+`reweight_exact.md` on all five data sets tested; the uniform grid of 3n cells fails it on all five
+(`plans/2026-12-04-02-phase3-4.md`).  No chain above 1,000 samples was run.
