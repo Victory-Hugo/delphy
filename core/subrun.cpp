@@ -51,6 +51,13 @@ auto Subrun::check_derived_quantities() const -> void {
       CHECK(find_calibration_targets(nodes)) << "A calibrated sample set is not monophyletic";
       CHECK(save_calibration_nodes() == nodes) << "A calibration target no longer is the MRCA of its sample set";
       CHECK(std::isfinite(log_calibration_prior_)) << "A calibration target is outside its hard support";
+      if (not samples_below_.empty()) {
+        auto samples_below = Node_vector<int>{};
+        auto calibrated_below = std::vector<Node_vector<int>>{};
+        calc_cur_calibration_counts(samples_below, calibrated_below);
+        CHECK(samples_below == samples_below_) << "The incremental sample counts are out of date";
+        CHECK(calibrated_below == calibrated_below_) << "The incremental calibrated-sample counts are out of date";
+      }
     }
     if (threshold_constraint_) {
       auto tips = Node_vector<int>(std::ssize(tree_), 0);
@@ -159,6 +166,111 @@ auto Subrun::calibration_t_bounds(Node_index node) const -> std::pair<double, do
   return {t_lo, t_hi};
 }
 
+auto Subrun::set_calibrations(std::vector<Local_calibration> calibrations, Node_vector<int> leaf_sample_counts) -> void {
+  calibrations_ = std::move(calibrations);
+  leaf_sample_counts_ = std::move(leaf_sample_counts);
+  CHECK(leaf_sample_counts_.empty() || std::ssize(leaf_sample_counts_) == std::ssize(tree_));
+  log_calibration_prior_ = calc_cur_log_calibration_prior();
+  init_calibration_counts();
+}
+
+auto Subrun::set_incremental_calibration_targets(bool incremental) -> void {
+  if (incremental == incremental_calibration_targets_) { return; }
+  incremental_calibration_targets_ = incremental;
+  init_calibration_counts();
+}
+
+auto Subrun::init_calibration_counts() -> void {
+  // The counts are needed only when some calibration names a sample set, which `Run` provides only while the
+  // targets follow the topology
+  auto needed = incremental_calibration_targets_
+      && std::ranges::any_of(calibrations_, [](const auto& c) { return not c.all_tips; });
+  if (not needed) {
+    samples_below_.clear();
+    calibrated_below_.clear();
+    return;
+  }
+  calc_cur_calibration_counts(samples_below_, calibrated_below_);
+}
+
+auto Subrun::calc_cur_calibration_counts(
+    Node_vector<int>& samples_below,
+    std::vector<Node_vector<int>>& calibrated_below) const
+    -> void {
+  auto n = std::ssize(tree_);
+  samples_below.assign(n, 0);
+  calibrated_below.assign(std::ssize(calibrations_), Node_vector<int>{});
+  for (auto i = 0; i != std::ssize(calibrations_); ++i) {
+    const auto& c = calibrations_[i];
+    if (c.all_tips) { continue; }
+    calibrated_below[i].assign(n, 0);
+    for (auto k = 0; k != std::ssize(c.tips); ++k) { calibrated_below[i][c.tips[k]] = c.tip_weight(k); }
+  }
+  for (auto node : post_order_traversal(tree_)) {
+    if (tree_.at(node).is_tip()) {
+      samples_below[node] = leaf_samples(node);
+      continue;
+    }
+    auto l = tree_.at(node).left_child();
+    auto r = tree_.at(node).right_child();
+    samples_below[node] = samples_below[l] + samples_below[r];
+    for (auto& below : calibrated_below) {
+      if (not below.empty()) { below[node] = below[l] + below[r]; }
+    }
+  }
+}
+
+auto Subrun::refresh_calibration_counts_after_regraft(Node_index P, Node_index S) -> void {
+  if (samples_below_.empty()) { return; }
+  auto refresh_above = [this](Node_index node) {
+    for (; node != k_no_node; node = tree_.at(node).parent) {
+      if (tree_.at(node).is_tip()) { continue; }
+      auto l = tree_.at(node).left_child();
+      auto r = tree_.at(node).right_child();
+      samples_below_[node] = samples_below_[l] + samples_below_[r];
+      for (auto& below : calibrated_below_) {
+        if (not below.empty()) { below[node] = below[l] + below[r]; }
+      }
+    }
+  };
+  // The second walk recomputes, from both up-to-date children, every node that the first walk computed from a
+  // stale child
+  refresh_above(P);
+  refresh_above(tree_.at(S).parent);
+}
+
+// The nodes with every calibrated sample below them form the path from the root down to the MRCA.  From the previous
+// target, climb until that path is reached, then descend along it.
+auto Subrun::find_calibration_targets_incrementally(std::vector<Node_index>& nodes) const -> bool {
+  nodes.assign(std::ssize(calibrations_), k_no_node);
+  for (auto i = 0; i != std::ssize(calibrations_); ++i) {
+    const auto& c = calibrations_[i];
+    if (c.all_tips) { nodes[i] = tree_.root; continue; }
+    const auto& below = calibrated_below_[i];
+    auto size = c.set_size();
+    auto node = c.node;
+    CHECK_NE(node, k_no_node);
+    while (below[node] < size) {
+      node = tree_.at(node).parent;
+      CHECK_NE(node, k_no_node) << "The calibrated samples are not all in this partition part";
+    }
+    while (tree_.at(node).is_inner_node()) {
+      auto l = tree_.at(node).left_child();
+      auto r = tree_.at(node).right_child();
+      if (below[l] == size) {
+        node = l;
+      } else if (below[r] == size) {
+        node = r;
+      } else {
+        break;
+      }
+    }
+    nodes[i] = node;
+    if (c.require_monophyly && samples_below_[node] != size) { return false; }
+  }
+  return true;
+}
+
 auto Subrun::find_calibration_targets(std::vector<Node_index>& nodes) const -> bool {
   nodes.assign(std::ssize(calibrations_), k_no_node);
   auto tips_below = Scratch_vector<int>(tree_.size(), 0);
@@ -167,7 +279,7 @@ auto Subrun::find_calibration_targets(std::vector<Node_index>& nodes) const -> b
   for (const auto& node : post_order_traversal(tree_)) {
     order.push_back(node);
     if (tree_.at(node).is_tip()) {
-      tips_below[node] = 1;
+      tips_below[node] = leaf_samples(node);
     } else {
       tips_below[node] = tips_below[tree_.at(node).left_child()] + tips_below[tree_.at(node).right_child()];
     }
@@ -177,8 +289,8 @@ auto Subrun::find_calibration_targets(std::vector<Node_index>& nodes) const -> b
     const auto& c = calibrations_[i];
     if (c.all_tips) { nodes[i] = tree_.root; continue; }
     std::ranges::fill(marked_below, 0);
-    for (auto tip : c.tips) { marked_below[tip] = 1; }
-    auto size = static_cast<int>(std::ssize(c.tips));
+    for (auto k = 0; k != std::ssize(c.tips); ++k) { marked_below[c.tips[k]] = c.tip_weight(k); }
+    auto size = c.set_size();
     // In post order, the first node with every marked tip below it is their MRCA
     for (auto node : order) {
       if (tree_.at(node).is_inner_node()) {
@@ -195,7 +307,7 @@ auto Subrun::find_calibration_targets(std::vector<Node_index>& nodes) const -> b
 auto Subrun::rebind_calibrations() -> bool {
   auto nodes = std::vector<Node_index>{};
   auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  auto ok = find_calibration_targets(nodes);
+  auto ok = samples_below_.empty() ? find_calibration_targets(nodes) : find_calibration_targets_incrementally(nodes);
   if (timing_enabled_) {
     ++timing_.calibration_target_calls;
     timing_.calibration_target_nanos += nanos_since(start);
@@ -1015,6 +1127,7 @@ auto Subrun::spr1_move() -> void {
   auto old_calibration_nodes = save_calibration_nodes();
   auto delta_log_calibration_prior = 0.0;
   if (not calibrations_.empty()) {
+    refresh_calibration_counts_after_regraft(P, old_S);
     delta_log_calibration_prior = calc_rebound_log_calibration_prior() - log_calibration_prior_;
   }
   auto delta_log_augmented_coalescent_prior =
@@ -1087,6 +1200,7 @@ auto Subrun::spr1_move() -> void {
     spr.move(X, old_S, old_t_P);
     spr.apply_graft(old_graft);
     restore_calibration_nodes(old_calibration_nodes);
+    if (not calibrations_.empty()) { refresh_calibration_counts_after_regraft(P, new_S); }
     refresh_clade_tips_after_regraft(P, new_S);
   }
 }
@@ -1147,6 +1261,7 @@ auto Subrun::spr_move_core(
 
   auto old_calibration_nodes = save_calibration_nodes();
   if (targets_follow_topology) {
+    refresh_calibration_counts_after_regraft(P, old_S);
     delta_log_calibration_prior = calc_rebound_log_calibration_prior() - log_calibration_prior_;
   }
   
@@ -1178,6 +1293,7 @@ auto Subrun::spr_move_core(
     spr.move(X, old_S, old_t_P);
     spr.apply_graft(old_graft);
     restore_calibration_nodes(old_calibration_nodes);
+    if (targets_follow_topology) { refresh_calibration_counts_after_regraft(P, new_nexus.branch); }
     refresh_clade_tips_after_regraft(P, new_nexus.branch);
   }
 }

@@ -59,6 +59,9 @@ auto make_run(ctpl::thread_pool& pool, const Phylo_tree& tree, uint32_t seed, do
               int parts, int batch) -> std::unique_ptr<Run> {
   auto run = std::make_unique<Run>(pool, std::mt19937{seed}, seed, tree, t_step);
   run->set_pop_model(std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0));
+  // Without data and without a proper prior on the population, a sampled population size collapses to zero
+  run->set_final_pop_size_move_enabled(false);
+  run->set_pop_growth_rate_move_enabled(false);
   run->set_mu(1e-13);
   run->set_mu_move_enabled(false);
   run->set_alpha_move_enabled(false);

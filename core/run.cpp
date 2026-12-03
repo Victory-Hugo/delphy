@@ -292,6 +292,7 @@ auto Run::repartition() -> void {
     if (estd::is_debug_enabled) {
       subrun.set_original_sequences(std::move(original_sequences), std::move(original_missing_sites_all));
     }
+    subrun.set_incremental_calibration_targets(incremental_calibration_targets_);
   }
 
   if (threshold_partitioning_active()) { constrain_threshold_root_part(); }

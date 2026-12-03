@@ -386,6 +386,12 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "--v0-exact-coalescent-correction, its own accept/reject step).  The sampled target is the same; only the "
        "schedule changes.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-full-calibration-target-search",
+       "With --v0-allow-free-topology-calibration, re-identify every calibration target after a topology proposal by "
+       "a full traversal of the tree (the method of earlier releases) instead of updating per-node sample counts "
+       "along the two ancestor paths that the proposal changes.  Both give the same targets and the same chain; "
+       "the option exists for verification and timing.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-skip-redundant-repartition",
        "Skip the repartition at the start of each block of steps when the global move step that follows "
        "repartitions anyway before any local move.  The skipped repartition only draws a partition stencil that "
@@ -2365,6 +2371,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     }
     run->set_timing_enabled(opts["v0-report-timing"].as<bool>());
     run->set_skip_redundant_repartition(opts["v0-skip-redundant-repartition"].as<bool>());
+    run->set_incremental_calibration_targets(not opts["v0-full-calibration-target-search"].as<bool>());
     auto batch_aligned_output = opts["v0-batch-aligned-output"].as<bool>();
 
     if (opts["v0-exact-coalescent-correction"].as<bool>()) {

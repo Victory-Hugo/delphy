@@ -551,6 +551,15 @@ class Run {
   // Cumulative diagnostics of all three updates (not serialized)
   auto history_gibbs_stats() const -> const History_gibbs_stats& { return history_gibbs_stats_; }
 
+  // The parts of the current tree partition (for diagnostics and tests)
+  auto subruns() const -> const std::vector<Subrun>& { return subruns_; }
+  // How the parts re-identify calibration targets after a topology proposal; see
+  // `Subrun::set_incremental_calibration_targets`.  Both ways give the same targets, hence the same chain.
+  auto incremental_calibration_targets() const -> bool { return incremental_calibration_targets_; }
+  auto set_incremental_calibration_targets(bool incremental) -> void {
+    incremental_calibration_targets_ = incremental;
+    for (auto& subrun : subruns_) { subrun.set_incremental_calibration_targets(incremental); }
+  }
   // Skip the repartition at the start of `do_mcmc_steps` when the global move step that follows repartitions
   // before any local move.  Off by default: the skipped repartition draws a stencil, so skipping it changes the
   // random number stream.
@@ -689,6 +698,7 @@ class Run {
   bool topology_moves_enabled_ = true;
   bool repartitioning_enabled_ = true;
   bool skip_redundant_repartition_ = false;
+  bool incremental_calibration_targets_ = true;
   bool alpha_move_enabled_ = false;
   bool site_partition_rate_move_enabled_ = true;
   double site_partition_rate_prior_concentration_ = 1.0;

@@ -106,9 +106,20 @@ struct Local_calibration {
   Node_index node = k_no_node;
   double reference_t = 0.0;
   Age_prior prior{};
-  std::vector<Node_index> tips{};  // Local indices of the calibrated samples; empty when `all_tips`
+  std::vector<Node_index> tips{};  // Local indices of the leaves with calibrated samples below; empty when `all_tips`
+  // Calibrated samples below each entry of `tips`, parallel to it; empty means one each.  A leaf of a partition part
+  // that is a cut point stands for the whole clade below it.
+  std::vector<int> tip_weights{};
   bool all_tips = false;
   bool require_monophyly = true;
+
+  auto tip_weight(int k) const -> int { return tip_weights.empty() ? 1 : tip_weights[k]; }
+  auto set_size() const -> int {
+    if (tip_weights.empty()) { return static_cast<int>(std::ssize(tips)); }
+    auto n = 0;
+    for (auto w : tip_weights) { n += w; }
+    return n;
+  }
 
   auto age_of(double t) const -> double { return (reference_t - t) / 365.0; }
   auto log_density_at(double t) const -> double { return prior.log_density(age_of(t)); }
@@ -182,10 +193,16 @@ class Subrun {
   auto calibrations() const -> const std::vector<Local_calibration>& { return calibrations_; }
   // The calibration term depends only on node times, so it is kept up to date eagerly here and
   // incrementally inside the moves; it never needs the rest of the derived quantities.
-  auto set_calibrations(std::vector<Local_calibration> calibrations) -> void {
-    calibrations_ = std::move(calibrations);
-    log_calibration_prior_ = calc_cur_log_calibration_prior();
-  }
+  // `leaf_sample_counts` gives the samples of the whole tree below every leaf of this part (one for a sample, the
+  // clade size for a cut point); empty means one per leaf.  It is only used to test monophyly.
+  auto set_calibrations(std::vector<Local_calibration> calibrations, Node_vector<int> leaf_sample_counts = {}) -> void;
+
+  // With topology moves, the targets are re-identified after every topology proposal.  Incrementally (the default),
+  // per-node counts of calibrated samples are kept up to date along the two ancestor paths that a regraft changes,
+  // and the MRCA is found by walking from the previous target, in O(depth) per calibration; otherwise by a full
+  // post-order traversal, in O(nodes) per calibration.  Both give the same targets.
+  auto incremental_calibration_targets() const -> bool { return incremental_calibration_targets_; }
+  auto set_incremental_calibration_targets(bool incremental) -> void;
 
   // Set on the root part of a threshold partition, and only there; see `Threshold_partition_constraint`.
   auto set_threshold_partition_constraint(std::optional<Threshold_partition_constraint> constraint) -> void;
@@ -280,6 +297,12 @@ class Subrun {
   bool timing_enabled_ = false;
   Local_move_timing timing_{};
   std::vector<Local_calibration> calibrations_;
+  Node_vector<int> leaf_sample_counts_;  // Empty means one sample per leaf
+  bool incremental_calibration_targets_ = true;
+  // With incremental targets and calibrations that follow the topology: the samples of the whole tree below every
+  // node, and for every calibration the calibrated samples below every node.  Empty otherwise.
+  Node_vector<int> samples_below_;
+  std::vector<Node_vector<int>> calibrated_below_;
   std::optional<Threshold_partition_constraint> threshold_constraint_;
   Node_vector<int> clade_tips_;  // With a threshold constraint: tips of the whole tree below every node
   bool move_accepted_ = false;
@@ -324,6 +347,15 @@ class Subrun {
   auto calc_rebound_log_calibration_prior() -> double;
   auto save_calibration_nodes() const -> std::vector<Node_index>;
   auto restore_calibration_nodes(const std::vector<Node_index>& nodes) -> void;
+  auto leaf_samples(Node_index leaf) const -> int { return leaf_sample_counts_.empty() ? 1 : leaf_sample_counts_[leaf]; }
+  // Incremental targets: (re)builds the counts from scratch, or clears them when they are not needed
+  auto init_calibration_counts() -> void;
+  auto calc_cur_calibration_counts(Node_vector<int>& samples_below, std::vector<Node_vector<int>>& calibrated_below) const
+      -> void;
+  // After the subtree above `X` has been regrafted, with `P` its (moved) parent and `S` the node P was taken away
+  // from (or put back above): recomputes the counts on the ancestor paths of P and of S's parent
+  auto refresh_calibration_counts_after_regraft(Node_index P, Node_index S) -> void;
+  auto find_calibration_targets_incrementally(std::vector<Node_index>& nodes) const -> bool;
 
   // Threshold partition support.  After the subtree above `X` has been regrafted, with `P` its (moved) parent and
   // `S` the node P was taken away from (or put back above), `refresh_clade_tips_after_regraft` brings `clade_tips_` up

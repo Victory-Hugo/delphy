@@ -154,16 +154,26 @@ auto ref_is_clade(const Phylo_tree& tree, const std::vector<std::string>& names)
   return false;
 }
 
+// The calibrated node: the clade of exactly the named samples, or for a set that need not be a clade, the smallest
+// clade containing all of them (their MRCA)
 auto ref_node_of(const Phylo_tree& tree, const Calibration& c) -> Node_index {
   if (c.all_tips) { return tree.root; }
   auto wanted = std::set<std::string>(c.taxa.begin(), c.taxa.end());
+  auto best = k_no_node;
+  auto best_size = std::numeric_limits<int64_t>::max();
   for (const auto& node : index_order_traversal(tree)) {
-    if (tip_names_below(tree, node) == wanted) { return node; }
+    auto below = tip_names_below(tree, node);
+    if (c.require_monophyly) {
+      if (below == wanted) { return node; }
+    } else if (std::ranges::includes(below, wanted) && std::ssize(below) < best_size) {
+      best = node;
+      best_size = std::ssize(below);
+    }
   }
-  return k_no_node;
+  return best;
 }
 
-// sum_c log f_c(age_c), resolving each target from its tip names; -infinity if a set is not a clade
+// sum_c log f_c(age_c), resolving each target from its tip names; -infinity if a set that must be a clade is not one
 auto ref_log_calibration_prior(const Calibration_set& set, const Phylo_tree& tree) -> double {
   auto result = 0.0;
   for (const auto& c : set.calibrations) {
@@ -568,6 +578,87 @@ TEST(Free_topology_calibration_mcmc_test, the_constraint_binds_where_the_unconst
   constrained_run->set_calibrations(set);
   auto result = run_with_invariants(*constrained_run, set, data, scaled_steps(1'000'000), 100);
   EXPECT_GT(result.topology_changes, 0);
+}
+
+namespace {
+
+// A caterpillar guide over S000 ... S(n-1), for the starting tree of the larger tests
+auto caterpillar_guide(int num_tips) -> std::string {
+  auto newick = std::string{"S000:1"};
+  for (auto i = 1; i != num_tips; ++i) {
+    newick = absl::StrFormat("(%s,S%03d:%d):1", newick, i, i + 1);
+  }
+  return newick + ";";
+}
+
+auto names_stanza_set(int from, int to) -> std::string {
+  auto taxa = std::string{};
+  for (auto i = from; i != to; ++i) { taxa += absl::StrFormat("S%03d ", i); }
+  return taxa;
+}
+
+// Two runs from the same state and seed, one re-identifying the targets incrementally and one by full traversals,
+// must take exactly the same path: both find the same targets after every proposal
+auto expect_same_chain_with_both_target_searches(const Data& data, const std::string& guide, const Calibration_set& set,
+                                                 uint32_t seed, int batches) -> void {
+  auto pool = ctpl::thread_pool{1};
+  auto start = constrained_start(data, guide, set);
+  auto incremental = make_free_run(pool, start, seed, 2e-7);
+  auto full = make_free_run(pool, start, seed, 2e-7);
+  incremental->set_calibrations(set);
+  full->set_calibrations(set);
+  full->set_incremental_calibration_targets(false);
+  ASSERT_TRUE(incremental->incremental_calibration_targets());
+  incremental->set_timing_enabled(true);
+  auto topology_changes = 0;
+  auto last = topology_signature(incremental->tree(), incremental->tree().root);
+  auto per = static_cast<int>(scaled_steps(1'000'000) / batches);
+  for (auto b = 0; b != batches; ++b) {
+    incremental->do_mcmc_steps(per);
+    full->do_mcmc_steps(per);
+    const auto& a = incremental->tree();
+    const auto& f = full->tree();
+    ASSERT_EQ(a.root, f.root) << "batch " << b;
+    for (auto v = 0; v != std::ssize(a); ++v) {
+      ASSERT_EQ(a.at(v).parent, f.at(v).parent) << "batch " << b << ", node " << v;
+      ASSERT_EQ(a.at(v).t, f.at(v).t) << "batch " << b << ", node " << v;
+    }
+    ASSERT_EQ(incremental->log_posterior(), full->log_posterior()) << "batch " << b;
+    ASSERT_EQ(incremental->log_calibration_prior(), ref_log_calibration_prior(set, a)) << "batch " << b;
+    auto sig = topology_signature(a, a.root);
+    if (sig != last) { ++topology_changes; last = sig; }
+  }
+  EXPECT_GT(topology_changes, 5);
+  EXPECT_GT(incremental->timing().moves.calibration_target_calls, 0);
+}
+
+}  // namespace
+
+TEST(Free_topology_calibration_mcmc_test, incremental_and_full_target_search_give_the_same_chain_on_8_tips) {
+  auto data = simulate(8, 21, 2e-7);
+  // The last set does not have to be a clade
+  auto text = std::string{"version 1\n"}
+      + normal_stanza("outer", "S000 S001 S004 S005", 2.0, 0.5)
+      + uniform_stanza("inner", "S000 S004", 0.5, 3.0)
+      + normal_stanza("root", "all", 4.0, 1.0);
+  auto loose = uniform_stanza("loose", "S002 S006", 0.0, 1000.0);
+  loose.insert(loose.rfind("end\n"), "  monophyly not_required\n");
+  auto set = parse_config(text + loose);
+  ASSERT_FALSE(set.calibrations[3].require_monophyly);
+  expect_same_chain_with_both_target_searches(data, k_guide_8, set, 22, 100);
+}
+
+TEST(Free_topology_calibration_mcmc_test, incremental_and_full_target_search_give_the_same_chain_on_40_tips) {
+  auto data = simulate(40, 41, 2e-7);
+  auto loose = uniform_stanza("loose", "S005 S012 S020 S031", 0.0, 1000.0);
+  loose.insert(loose.rfind("end\n"), "  monophyly not_required\n");
+  auto set = parse_config("version 1\n"
+                          + uniform_stanza("outer", names_stanza_set(0, 10), 0.0, 1000.0)
+                          + uniform_stanza("inner", names_stanza_set(0, 5), 0.0, 1000.0)
+                          + uniform_stanza("other", names_stanza_set(20, 26), 0.0, 1000.0)
+                          + normal_stanza("root", "all", 4.0, 2.0)
+                          + loose);
+  expect_same_chain_with_both_target_searches(data, caterpillar_guide(40), set, 43, 100);
 }
 
 TEST(Free_topology_calibration_mcmc_test, a_checkpoint_restores_the_free_topology_calibrations) {

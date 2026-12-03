@@ -74,6 +74,16 @@ refuses the option without `--v0-threads 1`.
 After `Run::reassemble`, the Run's own bindings are re-derived with `bind_calibrations_ignoring_times`,
 which also re-checks that every set is still a clade.
 
+Target identification inside the part: the part keeps, for every node, the number of samples below it and,
+for every calibration, the number of calibrated samples below it.  After a regraft only the counts on two
+ancestor paths change: from the moved node P to the root, and from the parent of the node P was taken from to
+the root.  They are recomputed from the children, bottom-up, and the MRCA of a set is found by climbing from
+the previous target until a node holds the whole set and descending along the path of nodes that hold it, in
+O(depth) per calibration instead of O(nodes).  A rejected proposal restores the topology and recomputes the
+same two paths.  `--v0-full-calibration-target-search` uses the full traversal instead; both give the same
+targets, hence the same chain (tested bit for bit), and Debug builds compare the counts and targets with a
+full recomputation after every local move.
+
 ## 4. Starting tree
 
 Without `--v0-in-tree`, `build_calibration_constrained_initial_tree` (`core/calibration_init.h`):
@@ -130,7 +140,9 @@ crossing sample sets that both require monophyly.
   independent recomputations (targets, clade membership, hard bounds, calibration term, part totals,
   tip sequences), with the topology and the root split changing; and a control showing that the same
   chain without the constraint leaves the clade;
-- a checkpoint round trip that resumes sampling.
+- a checkpoint round trip that resumes sampling;
+- the incremental and the full target search give the same chain, bit for bit, on 8 samples (nested clades, a root
+  calibration and a set that need not be a clade) and on 40 samples.
 
 In Debug builds `Subrun::check_derived_quantities` also verifies, after every local move, that the
 bindings equal a fresh re-identification and that every set is a clade.
