@@ -186,30 +186,31 @@ class Run {
   auto resume_state() const -> Resume_state;
   auto restore_resume_state(const Resume_state& state) -> void;
 
-  // Joint time-scale move (experimental; off by default).  Scales every internal node age and every mutation age,
-  // measured back from the common sampling date T, by a factor s = exp(u), u ~ Uniform(-window, +window), and
-  // transforms the rate and the population model so that the rate x time products and the population size
-  // as a function of age scale together: mu -> mu / s, n0 -> s * n0, g -> g / s (the exponential model's n0 is
-  // the size at its reference time t0, which must be the sampling date).  The map is a deterministic bijection
-  // of (node ages, mutation ages, mu, n0, g); the move is accepted with probability min(1, exp(log_alpha)),
-  //   log_alpha = log pi(new) - log pi(old) + (n_internal + n_mutations - 1) * u,
-  // where pi is the full target (sequence likelihood, exact Kingman prior, calibration priors, priors on mu, n0
-  // and g) and the last term is the log Jacobian of the map.  It runs in the global step, between batches of
-  // local moves, and touches the coalescent only through the exact density, so it does not interact with the
-  // whole-batch correction.  Requires the exact correction, a fixed topology, one sampling date and the
-  // exponential population model with t0 at that date; anything else is refused with std::invalid_argument.
-  // See doc/extended/global_scale_move.md.
+  // Joint time-scale move (experimental; off by default).  The ages of all inner nodes, measured back from the youngest
+  // sample, are multiplied by s = exp(u), u ~ Uniform(-window, +window); samples stay at their times and every mutation
+  // keeps its relative position on its branch.  Of the global parameters, those the run samples are transformed too:
+  // mu -> mu / s; exponential model: n0 -> s * n0, g -> g / s; Skygrid: gamma_k -> gamma_k + u.  The map is a
+  // deterministic bijection with inverse u -> -u, and is accepted with probability min(1, exp(log_alpha)),
+  //   log_alpha = log pi(new) - log pi(old) + log |Jacobian|,
+  //   log |Jacobian| = (n_internal + [n0] - [mu] - [g]) u + sum_branches M_b log(L_b' / L_b),
+  // [x] = 1 if x is transformed, M_b the mutations on a branch of old length L_b and new length L_b' (L_b' = s L_b
+  // when all samples share one time).  pi is the full target: sequence likelihood, coalescent prior (exact Kingman with
+  // the exact correction, the cell prior of the pinned grid without it), calibration priors and the priors on the
+  // global parameters.  A proposal that moves an inner node below a sample under it is rejected.  It runs in the
+  // global step, between batches of local moves.  Needs a pinned grid and the exponential or Skygrid population model;
+  // anything else is refused with std::invalid_argument.  See doc/extended/global_scale_move.md.
   struct Global_scale_move_result {
     bool accepted = false;
     double log_scale = 0.0;
     double log_alpha = 0.0;            // log acceptance ratio including the Jacobian; -inf if rejected on support
     double delta_log_G = 0.0;
-    double delta_log_coalescent = 0.0;  // exact Kingman density
+    double delta_log_coalescent = 0.0;  // coalescent prior of the target
     double delta_log_other_priors = 0.0;  // priors on mu, n0, g (and the unchanged rest)
     double delta_log_calibration = 0.0;
     double log_jacobian = 0.0;
-    // (delta_log_G + delta_log_coalescent + log_jacobian) + log_scale; zero up to rounding when the population floor is off (the three terms
-    // then add to -log s analytically).  NaN when min_pop > 0, where the closed form does not apply.
+    // (delta_log_G + delta_log_coalescent + log_jacobian) + log_scale; zero up to rounding when all samples share one
+    // time, mu, n0 and g are all sampled, the exact correction is on and the exponential model has t0 at the sampling
+    // time and no population floor (the three terms then add to -log s analytically).  NaN otherwise.
     double scale_free_residual = std::numeric_limits<double>::quiet_NaN();
   };
   auto global_scale_move_enabled() const -> bool { return global_scale_move_enabled_; }

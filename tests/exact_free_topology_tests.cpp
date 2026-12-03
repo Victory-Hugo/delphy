@@ -1796,4 +1796,224 @@ TEST(Geometric_grid_run_test, with_the_correction_threshold_parts_and_calibratio
   EXPECT_GT(s.shape.mean_parts, 1.5);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Joint time-scale move: successive-conditional stationarity with sampled parameters
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct Scale_case {
+  std::vector<double> tips;
+  std::vector<double> skygrid_x = {};          // empty: exponential population model
+  Type type = Type::k_staircase;
+  std::vector<Ref_calibration> cals = {};
+  bool threshold = false;
+};
+
+// Mistakes put into the acceptance ratio from outside, for the negative controls
+enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation };
+
+struct Scale_stationarity {
+  std::vector<std::pair<std::string, double>> z;  // paired z of (final - initial) over the chains
+  double acceptance = 0.0;
+  auto max_abs_z() const -> double {
+    auto result = 0.0;
+    for (const auto& [name, value] : z) { result = std::max(result, std::abs(value)); }
+    return result;
+  }
+};
+
+constexpr auto k_scale_sites = 200;
+constexpr auto k_scale_mu = 2e-5;
+constexpr auto k_scale_shape = 8.0;
+constexpr auto k_scale_g = 2e-4;
+constexpr auto k_scale_g_max = 2e-3;
+
+// Parameters, genealogy and sequences are drawn from the joint model, then a chain moves the first two with the
+// sequences held fixed: every function of the state keeps its distribution
+auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, uint64_t seed,
+                            Scale_error error = Scale_error::none) -> Scale_stationarity {
+  auto pool = ctpl::thread_pool{sc.threshold ? 3 : 1};
+  auto g = std::mt19937_64{seed};
+  auto c = Chain_config{.t_step = 0.05 * k_n0, .batch = 30};
+  c.tau = 2.0;
+  c.inv_nbar_alpha = k_scale_shape;
+  c.inv_nbar_beta = k_scale_shape * k_n0;
+  if (sc.threshold) { c.threshold = true; c.parts = 3; }
+  if (not sc.cals.empty()) { c.calibrations = parse_ref_calibrations(sc.cals); }
+  auto uniform = std::uniform_real_distribution<double>{0.0, 1.0};
+  auto names = std::vector<std::string>{"log mu", "log root age", "log tree length", "log N", "shape"};
+  auto differences = std::vector<std::vector<double>>(names.size());
+  auto proposed = int64_t{0}, accepted = int64_t{0};
+
+  auto features = [&](const Run& run) {
+    const auto& tree = run.tree();
+    auto length = 0.0;
+    for (const auto& node : index_order_traversal(tree)) {
+      if (tree.at(node).parent != k_no_node) { length += tree.at(node).t - tree.at_parent_of(node).t; }
+    }
+    auto size = 0.0, shape = 0.0;
+    if (sc.skygrid_x.empty()) {
+      const auto& pop = static_cast<const Exp_pop_model&>(run.pop_model());
+      size = std::log(pop.pop_at_t0());
+      shape = pop.growth_rate() / k_scale_g;
+    } else {
+      const auto& pop = static_cast<const Skygrid_pop_model&>(run.pop_model());
+      size = pop.gamma_bar();
+      shape = pop.gamma().back() - pop.gamma().front();
+    }
+    return std::vector<double>{std::log(run.mu()), std::log(-tree.at_root().t), std::log(length), size, shape};
+  };
+
+  for (auto chain = 0; chain != chains; ++chain) {
+    auto mu = 0.0;
+    auto pop = std::shared_ptr<Pop_model>{};
+    auto tree = Phylo_tree{};
+    while (true) {
+      mu = std::gamma_distribution<double>{k_scale_shape, k_scale_mu / k_scale_shape}(g);
+      if (sc.skygrid_x.empty()) {
+        auto n0 = 1.0 / std::gamma_distribution<double>{k_scale_shape, 1.0 / (k_scale_shape * k_n0)}(g);
+        auto growth = std::exponential_distribution<double>{1.0 / k_scale_g}(g);
+        if (growth > k_scale_g_max) { continue; }
+        pop = std::make_shared<Exp_pop_model>(0.0, n0, growth, 0.0);
+      } else {
+        pop = ref_skygrid_draw(sc.skygrid_x, sc.type, c, g);
+      }
+      tree = ref_kingman_tree(sc.tips, *pop, g);
+      if (sc.cals.empty() || std::log(uniform(g)) < ref_log_weight(tree, sc.cals)) { break; }
+    }
+    add_random_mutations(tree, k_scale_sites, mu * k_scale_sites, g);
+
+    auto config = c;
+    config.pop = pop;
+    auto run = make_run(pool, tree, static_cast<uint32_t>(g()), config);
+    run->set_mu(mu);
+    run->set_mu_prior_alpha(k_scale_shape);
+    run->set_mu_prior_beta(k_scale_shape / k_scale_mu);
+    run->set_mu_move_enabled(true);
+    run->set_subst_exchangeability_move_enabled(false);
+    run->set_subst_frequencies_move_enabled(false);
+    if (sc.skygrid_x.empty()) {
+      run->set_final_pop_size_move_enabled(true);
+      run->set_pop_growth_rate_move_enabled(true);
+      run->set_pop_inv_n0_prior_alpha(k_scale_shape);
+      run->set_pop_inv_n0_prior_beta(k_scale_shape * k_n0);
+      run->set_pop_g_prior_mu(0.0);
+      run->set_pop_g_prior_scale(k_scale_g);
+      run->set_pop_g_min(0.0);
+      run->set_pop_g_max(k_scale_g_max);
+    }
+
+    run->do_mcmc_steps(0);
+    auto before = features(*run);
+    for (auto it = 0; it != iterations; ++it) {
+      run->do_mcmc_steps(c.batch);
+      for (auto k = 0; k != 4; ++k) {
+        auto u = 0.6 * uniform(g) - 0.3;
+        auto n_internal = 0, n_mutations = 0;
+        for (const auto& node : index_order_traversal(run->tree())) {
+          n_internal += run->tree().at(node).is_tip() ? 0 : 1;
+          n_mutations += node == run->tree().root ? 0 : static_cast<int>(run->tree().at(node).mutations.size());
+        }
+        auto draw = uniform(g);
+        ++proposed;
+        if (error == Scale_error::none) {
+          accepted += run->global_scale_move_with(u, draw).accepted ? 1 : 0;
+          continue;
+        }
+        auto result = run->global_scale_move_with(u, 0.0);   // taken whenever it is in the support
+        if (not result.accepted) { continue; }
+        auto log_alpha = result.log_alpha;
+        if (error == Scale_error::rate_not_in_the_jacobian) {
+          log_alpha += u;
+        } else {
+          // the exponential model with mu, n0 and g sampled has (n_internal - 1) u besides the mutation terms
+          log_alpha += u * n_mutations - (result.log_jacobian - (n_internal - 1) * u);
+        }
+        if (std::log(draw) < log_alpha) {
+          ++accepted;
+        } else {
+          CHECK(run->global_scale_move_with(-u, 0.0).accepted);
+        }
+      }
+    }
+    auto after = features(*run);
+    for (auto i = size_t{0}; i != names.size(); ++i) { differences[i].push_back(after[i] - before[i]); }
+  }
+
+  auto result = Scale_stationarity{};
+  result.acceptance = static_cast<double>(accepted) / static_cast<double>(proposed);
+  for (auto i = size_t{0}; i != names.size(); ++i) {
+    auto mean = 0.0, square = 0.0;
+    for (auto d : differences[i]) { mean += d; square += d * d; }
+    mean /= chains;
+    auto variance = (square - chains * mean * mean) / (chains - 1);
+    result.z.emplace_back(names[i], mean / std::sqrt(variance / chains));
+  }
+  return result;
+}
+
+auto print(const std::string& label, const Scale_stationarity& s) -> void {
+  auto zs = std::vector<std::string>{};
+  for (const auto& [name, value] : s.z) { zs.push_back(absl::StrFormat("z(%s) %+.2f", name, value)); }
+  std::cerr << absl::StreamFormat("SCALE %s: %s, scale-move acceptance %.3f\n", label, absl::StrJoin(zs, ", "),
+                                  s.acceptance);
+}
+
+auto scale_chains() -> int { return estd::is_debug_enabled ? 200 : 3000; }
+
+auto one_date_tips() -> std::vector<double> { return std::vector<double>(8, 0.0); }
+auto dated_tips() -> std::vector<double> { return {0.0, 0.0, 0.0, -150.0, -150.0, -400.0, -700.0, -700.0}; }
+
+auto check_scale_stationarity(const std::string& label, const Scale_case& sc, uint64_t seed) -> void {
+  auto s = run_scale_stationarity(scale_chains(), 40, sc, seed);
+  print(label, s);
+  EXPECT_LT(s.max_abs_z(), 4.0);
+  EXPECT_GT(s.acceptance, 0.02);
+}
+
+}  // namespace
+
+TEST(Global_scale_move_stationarity, one_date_exponential_free_topology) {
+  check_scale_stationarity("one date, exponential", {.tips = one_date_tips()}, 401);
+}
+
+TEST(Global_scale_move_stationarity, dated_exponential_free_topology) {
+  check_scale_stationarity("dated, exponential", {.tips = dated_tips()}, 402);
+}
+
+TEST(Global_scale_move_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("dated, staircase", {.tips = dated_tips(), .skygrid_x = staircase_knots()}, 403);
+}
+
+TEST(Global_scale_move_stationarity, dated_log_linear_skygrid) {
+  check_scale_stationarity("dated, log-linear",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .type = Type::k_log_linear}, 404);
+}
+
+TEST(Global_scale_move_stationarity, dated_exponential_with_calibrations) {
+  auto cals = std::vector<Ref_calibration>{
+    {.name = "clade", .taxa = {"S0", "S1", "S3"}, .density = Ref_density::uniform, .a = 0.5, .b = 5.0},
+    {.name = "root", .density = Ref_density::uniform, .a = 3.0, .b = 9.0}};
+  check_scale_stationarity("dated, calibrated", {.tips = dated_tips(), .cals = cals}, 405);
+}
+
+TEST(Global_scale_move_stationarity, dated_exponential_on_several_parts) {
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  check_scale_stationarity("dated, three parts", {.tips = tips, .threshold = true}, 406);
+}
+
+TEST(Global_scale_move_stationarity, a_wrong_jacobian_is_detected) {
+  auto without_rate = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips()}, 402,
+                                             Scale_error::rate_not_in_the_jacobian);
+  print("control: mu left out of the Jacobian", without_rate);
+  auto uniform_mutations = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips()}, 402,
+                                                  Scale_error::one_factor_per_mutation);
+  print("control: s per mutation although samples have dates", uniform_mutations);
+  if (not estd::is_debug_enabled) {
+    EXPECT_GT(without_rate.max_abs_z(), 5.0);
+    EXPECT_GT(uniform_mutations.max_abs_z(), 5.0);
+  }
+}
+
 }  // namespace delphy

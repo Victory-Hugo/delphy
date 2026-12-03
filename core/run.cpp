@@ -399,11 +399,6 @@ auto Run::free_topology_exact_correction_problem() const -> std::string {
 }
 
 auto Run::set_topology_moves_enabled(bool topology_moves_enabled) -> void {
-  if (topology_moves_enabled && global_scale_move_enabled_) {
-    throw std::invalid_argument(
-        "Topology-changing moves cannot be enabled while the joint time-scale move is on: that move needs a fixed "
-        "topology.  Disable the joint time-scale move first.");
-  }
   if (topology_moves_enabled && exact_coalescent_correction_) {
     if (auto why = free_topology_exact_correction_problem(); not why.empty()) {
       throw std::invalid_argument(
@@ -1690,21 +1685,12 @@ auto Run::check_global_scale_move_supported() const -> void {
   auto refuse = [](const std::string& why) {
     throw std::invalid_argument("The joint time-scale move is not supported here: " + why);
   };
-  if (not exact_coalescent_correction_) { refuse("it needs the exact coalescent correction (the grid prior is not scale invariant)"); }
-  if (topology_moves_enabled_) { refuse("the topology must be fixed"); }
+  // Without the exact correction the target is the cell prior, which must then be one fixed density
+  if (not (coal_prior_fixed_t_step_ > 0.0)) { refuse("it needs a pinned coalescent grid (a fixed t_step)"); }
   if (mpox_hack_enabled_) { refuse("the mpox hack is not supported"); }
   const Pop_model& raw_pop_model = *pop_model_;
-  if (typeid(raw_pop_model) != typeid(Exp_pop_model)) { refuse("only the exponential population model is supported"); }
-  const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
-  auto t_tips = calc_max_tip_time(tree_);
-  for (const auto& node : index_order_traversal(tree_)) {
-    if (tree_.at(node).is_tip()
-        && (tree_.at(node).t != t_tips || tree_.at(node).t_min != tree_.at(node).t_max)) {
-      refuse("all samples must share one sampling date without date uncertainty");
-    }
-  }
-  if (exp_pop_model.t0() != t_tips) {
-    refuse("the reference time t0 of the population model must be the sampling date");
+  if (typeid(raw_pop_model) != typeid(Exp_pop_model) && typeid(raw_pop_model) != typeid(Skygrid_pop_model)) {
+    refuse("only the exponential and Skygrid population models are supported");
   }
 }
 
@@ -1714,6 +1700,11 @@ auto Run::global_scale_move() -> void {
   global_scale_move_with(u, accept_draw);
 }
 
+// The ages of the inner nodes, measured back from the youngest sample, are multiplied by s = exp(u); the samples stay
+// where they are and every mutation keeps its relative position on its branch.  Of the global parameters only those the
+// run samples are transformed with the ages: mu -> mu / s; exponential model: n0 -> s n0, g -> g / s; Skygrid: every
+// gamma_k -> gamma_k + u.  With all samples at one time the map of every mutation age is the same multiplication as
+// that of the node ages.  See doc/extended/global_scale_move.md.
 auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_move_result {
   if (not std::isfinite(u)) {
     throw std::invalid_argument("The log scale of the joint time-scale move must be finite");
@@ -1733,65 +1724,115 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   const auto old_log_calib = log_calibration_prior_;
   const auto old_target = old_log_G + old_log_coal + old_log_other + old_log_calib;
 
+  const auto old_pop_model = pop_model_;
+  const Pop_model& raw_pop_model = *old_pop_model;
+  const auto is_exp = typeid(raw_pop_model) == typeid(Exp_pop_model);
+  const auto scale_mu = mu_move_enabled_;
+  const auto scale_n0 = is_exp && final_pop_size_move_enabled_;
+  const auto scale_g = is_exp && pop_growth_rate_move_enabled_;
+
   const auto s = std::exp(u);
   const auto t_ref = calc_max_tip_time(tree_);
+  auto scaled = [&](double t) { return t_ref - s * (t_ref - t); };
+  auto one_sample_time = true;
   auto n_internal = int64_t{0};
   auto n_mutations = int64_t{0};
   for (const auto& node : index_order_traversal(tree_)) {
-    if (not tree_.at(node).is_tip()) { ++n_internal; }
+    if (tree_.at(node).is_tip()) {
+      one_sample_time = one_sample_time && tree_.at(node).t == t_ref;
+    } else {
+      ++n_internal;
+    }
     n_mutations += std::ssize(tree_.at(node).mutations);
   }
-  result.log_jacobian = static_cast<double>(n_internal + n_mutations - 1) * u;
+  auto new_t = [&](Node_index node) { return tree_.at(node).is_tip() ? tree_.at(node).t : scaled(tree_.at(node).t); };
 
-  const auto old_pop_model = std::static_pointer_cast<const Exp_pop_model>(pop_model_);
-  const auto old_mu = mu();
-  const auto new_g = old_pop_model->growth_rate() / s;
+  auto new_g = 0.0;
+  if (is_exp) {
+    const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
+    new_g = scale_g ? exp_pop_model.growth_rate() / s : exp_pop_model.growth_rate();
+  }
   ++global_scale_proposed_;
-  if (new_g < pop_g_min_ || new_g > pop_g_max_) {
+  if (scale_g && (new_g < pop_g_min_ || new_g > pop_g_max_)) {
     result.log_alpha = -std::numeric_limits<double>::infinity();
     return result;
   }
 
-  // Numerical range of the proposal: the scaled genealogy must stay representable and ordered (parent strictly older than child,
-  // every mutation inside its branch), and its span must fit the pinned coalescent grid (at most `coal_prior_grid_max_cells_`
-  // cells, as for the retargeting rules), because the cell prior that carries the whole-batch correction is evaluated on that grid.
-  // A proposal outside this range is rejected before anything is changed; the range is a numerical limit of the implementation,
-  // far outside any state a data set supports (it excludes root ages above `grid_max_cells * t_step`).
-  {
-    auto scaled = [&](double t) { return t_ref - s * (t_ref - t); };
-    auto valid = std::isfinite(s) && s > 0.0
-        && s * (t_ref - tree_.at_root().t)
-               <= (coalescent_prior_.cell_growth() != 1.0
-                   ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_,
-                                              coalescent_prior_.cell_growth())
-                   : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_));
-    for (const auto& node : index_order_traversal(tree_)) {
-      if (not valid) { break; }
-      const auto& n = tree_.at(node);
-      if (n.parent == k_no_node) { continue; }
-      auto t_parent = scaled(tree_.at(n.parent).t);
-      auto t_child = n.is_tip() ? n.t : scaled(n.t);
-      if (not (std::isfinite(t_parent) && std::isfinite(t_child) && t_parent < t_child)) { valid = false; break; }
+  // The scaled genealogy must stay ordered (an inner node may not pass below a sample under it: outside the support)
+  // and representable, and its span must fit the pinned coalescent grid (at most `coal_prior_grid_max_cells_` cells, as
+  // for the retargeting rules; a numerical limit far outside any state a data set supports).  A proposal outside this
+  // range is rejected before anything is changed.
+  auto valid = std::isfinite(s) && s > 0.0
+      && s * (t_ref - tree_.at_root().t)
+             <= (coalescent_prior_.cell_growth() != 1.0
+                 ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_,
+                                            coalescent_prior_.cell_growth())
+                 : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_));
+  auto sum_log_branch_ratios = 0.0;
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (not valid) { break; }
+    const auto& n = tree_.at(node);
+    if (n.parent == k_no_node) { continue; }
+    auto t_parent = new_t(n.parent);
+    auto t_child = new_t(node);
+    if (not (std::isfinite(t_parent) && std::isfinite(t_child) && t_parent < t_child)) { valid = false; break; }
+    if (n.mutations.empty()) { continue; }
+    if (one_sample_time) {
       for (const auto& m : n.mutations) {
         auto t_mut = scaled(m.t);
         if (not (std::isfinite(t_mut) && t_mut >= t_parent && t_mut <= t_child)) { valid = false; break; }
       }
-    }
-    if (not valid) {
-      result.log_alpha = -std::numeric_limits<double>::infinity();
-      return result;
+    } else {
+      auto old_length = n.t - tree_.at(n.parent).t;
+      if (not (old_length > 0.0)) { valid = false; break; }
+      sum_log_branch_ratios += std::ssize(n.mutations) * std::log((t_child - t_parent) / old_length);
     }
   }
+  if (not valid) {
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    return result;
+  }
+
+  // Jacobian: s per inner-node age, s for n0, 1/s for mu and for g, and per mutation the ratio of the new to the old
+  // length of its branch (s when all samples share one time); the shift of the Skygrid gammas has Jacobian 1
+  const auto powers_of_s = n_internal + (scale_n0 ? 1 : 0) - (scale_mu ? 1 : 0) - (scale_g ? 1 : 0);
+  result.log_jacobian = one_sample_time
+      ? static_cast<double>(powers_of_s + n_mutations) * u
+      : static_cast<double>(powers_of_s) * u + sum_log_branch_ratios;
 
   auto snapshot = tree_;
   for (const auto& node : index_order_traversal(tree_)) {
     auto& n = tree_.at(node);
-    if (not n.is_tip()) { n.t = t_ref - s * (t_ref - n.t); }
-    for (auto& m : n.mutations) { m.t = t_ref - s * (t_ref - m.t); }
+    if (n.parent == k_no_node || one_sample_time || n.mutations.empty()) { continue; }
+    // The parent's time may already be the new one (index order is arbitrary), so both ends come from the snapshot
+    const auto& old_parent = snapshot.at(n.parent);
+    const auto& old_node = snapshot.at(node);
+    auto t_parent = old_parent.is_tip() ? old_parent.t : scaled(old_parent.t);
+    auto t_child = old_node.is_tip() ? old_node.t : scaled(old_node.t);
+    auto ratio = (t_child - t_parent) / (old_node.t - old_parent.t);
+    for (auto& m : n.mutations) { m.t = std::clamp(t_child - (old_node.t - m.t) * ratio, t_parent, t_child); }
   }
-  set_mu(old_mu / s);
-  pop_model_ = std::make_shared<Exp_pop_model>(
-      old_pop_model->t0(), s * old_pop_model->pop_at_t0(), new_g, old_pop_model->min_pop());
+  for (const auto& node : index_order_traversal(tree_)) {
+    auto& n = tree_.at(node);
+    if (not n.is_tip()) { n.t = scaled(n.t); }
+    if (one_sample_time) {
+      for (auto& m : n.mutations) { m.t = scaled(m.t); }
+    }
+  }
+
+  const auto old_mu = mu();
+  if (scale_mu) { set_mu(old_mu / s); }
+  if (is_exp) {
+    const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
+    pop_model_ = std::make_shared<Exp_pop_model>(
+        exp_pop_model.t0(), scale_n0 ? s * exp_pop_model.pop_at_t0() : exp_pop_model.pop_at_t0(), new_g,
+        exp_pop_model.min_pop());
+  } else {
+    const auto& skygrid = static_cast<const Skygrid_pop_model&>(raw_pop_model);
+    auto gamma = skygrid.gamma();
+    for (auto& value : gamma) { value += u; }
+    pop_model_ = std::make_shared<Skygrid_pop_model>(skygrid.x(), std::move(gamma), skygrid.type());
+  }
   coalescent_prior_.pop_model_changed(pop_model_);
   invalidate_derived_quantities();
   validate_derived_quantities();
@@ -1802,7 +1843,10 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   result.delta_log_coalescent = new_log_coal - old_log_coal;
   result.delta_log_other_priors = log_other_priors_ - old_log_other;
   result.delta_log_calibration = log_calibration_prior_ - old_log_calib;
-  if (old_pop_model->min_pop() == 0.0 && std::isfinite(new_target)) {
+  // With one sample time, the exact density and an unfloored exponential model, the three scale-carrying terms add to -u
+  if (one_sample_time && exact_coalescent_correction_ && scale_mu && scale_n0 && scale_g && is_exp
+      && static_cast<const Exp_pop_model&>(raw_pop_model).min_pop() == 0.0
+      && static_cast<const Exp_pop_model&>(raw_pop_model).t0() == t_ref && std::isfinite(new_target)) {
     result.scale_free_residual = (result.delta_log_G + result.delta_log_coalescent + result.log_jacobian) + u;
     global_scale_max_abs_residual_ = std::max(global_scale_max_abs_residual_, std::abs(result.scale_free_residual));
   }

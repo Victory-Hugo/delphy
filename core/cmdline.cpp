@@ -432,14 +432,14 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "[with --v0-threshold-partition] a,b,r,p as above.  Default: 0.5,1.0,4,0.02",
        cxxopts::value<std::string>())
       ("v0-global-scale-move",
-       "[--v0-human-mode only, experimental] Add the joint time-scale move to every global step: all internal node ages and "
-       "mutation ages, measured back from the common sampling date, are multiplied by s = exp(u), u uniform in "
-       "[-window, +window], while the mutation rate is divided by s, the population size at the sampling date multiplied by s and "
-       "the growth rate divided by s; the move is accepted with the full Metropolis-Hastings ratio (target likelihood, exact Kingman "
-       "prior, calibration priors, priors on the rate and the population parameters, Jacobian).  It targets the slow rate-time ridge; "
-       "the sampled posterior is unchanged.  Requires --v0-exact-coalescent-correction, --v0-fix-topology, the exponential population "
-       "model with its reference time at the sampling date, and samples sharing one sampling date; anything else is refused.  "
-       "See doc/extended/global_scale_move.md.  Default: off.",
+       "[--v0-human-mode only, experimental] Add the joint time-scale move to every global step: the ages of all inner "
+       "nodes, measured back from the youngest sample, are multiplied by s = exp(u), u uniform in [-window, +window]; samples "
+       "stay at their dates and mutations keep their relative positions on their branches.  Of the global parameters, those "
+       "being sampled move with the ages: the mutation rate is divided by s; exponential model: the final population size is "
+       "multiplied and the growth rate divided by s; Skygrid: every log population size is shifted by u.  The move is accepted "
+       "with the full Metropolis-Hastings ratio.  It targets the slow rate-time ridge; the sampled posterior is unchanged.  "
+       "Needs --v0-coal-prior-fixed-t-step; works with a free or fixed topology, calibrations, and with or without "
+       "--v0-exact-coalescent-correction.  See doc/extended/global_scale_move.md.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
       ("v0-global-scale-window",
        "[--v0-global-scale-move] Half width of the uniform proposal of log s.  Default 0.2.",
@@ -2410,10 +2410,6 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     }
 
     if (opts["v0-global-scale-move"].as<bool>()) {
-      if (not opts["v0-exact-coalescent-correction"].as<bool>()) {
-        std::cerr << "ERROR: --v0-global-scale-move requires --v0-exact-coalescent-correction\n";
-        std::exit(EXIT_FAILURE);
-      }
       try {
         run->set_global_scale_move_window(opts["v0-global-scale-window"].as<double>());
         run->set_global_scale_moves_per_global_move(opts["v0-global-scale-moves-per-global-move"].as<int>());

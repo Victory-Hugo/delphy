@@ -72,10 +72,18 @@ check "the correction is refused with a free topology on several threads" fail "
   --v0-exact-coalescent-correction true --v0-steps 20000 --v0-log-every 20000 \
   --v0-out-log-file "$WORK/c.log"
 
-check "the joint time-scale move is still refused with a Skygrid curve" fail "" -- \
-  "$DELPHY" "${base[@]}" --v0-fix-topology --v0-coal-prior-fixed-t-step $TSTEP \
+check "the joint time-scale move runs with a Skygrid curve and a free topology" ok "Joint time-scale move: ON" -- \
+  "$DELPHY" "${base[@]}" --v0-coal-prior-fixed-t-step $TSTEP \
   --v0-exact-coalescent-correction true --v0-global-scale-move true \
   --v0-steps 20000 --v0-log-every 20000 --v0-out-log-file "$WORK/d.log"
+
+check "the joint time-scale move runs without the exact correction" ok "Joint time-scale move: ON" -- \
+  "$DELPHY" "${base[@]}" --v0-coal-prior-fixed-t-step $TSTEP --v0-global-scale-move true \
+  --v0-steps 20000 --v0-log-every 20000 --v0-out-log-file "$WORK/e.log"
+
+check "the joint time-scale move is refused without a pinned grid" fail "pinned coalescent grid" -- \
+  "$DELPHY" "${base[@]}" --v0-global-scale-move true \
+  --v0-steps 20000 --v0-log-every 20000 --v0-out-log-file "$WORK/f.log"
 
 # --- the reported coalescent term, reconstructed independently
 reconstruct() {  # reconstruct TAG TYPE EXACT(0|1)

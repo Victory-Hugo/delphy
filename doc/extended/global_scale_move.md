@@ -1,6 +1,7 @@
 # Joint time-scale move: mathematical design
 
-The move is experimental and OFF by default; no default schedule is changed.
+The move is experimental and OFF by default; no default schedule is changed.  Sections 2 to 4 describe the general form: free or fixed
+topology, samples of any dates, exponential or Skygrid population model, with or without the exact coalescent correction.
 
 ## 1. Audit of the existing operators (no equivalent joint move)
 
@@ -13,58 +14,79 @@ none changes mu, n0, g and the ages together.  The only joint scale moves in the
 
 ## 2. The transformation
 
-State variables (fixed topology, all tips at one sampling date T, no date uncertainty): the ages of the n_int = N - 1 internal nodes, the
-ages of the M mutation events, mu, n0, g.  Ages are measured back from T: a = T - t.  For u in R and s = exp(u):
+State variables: the topology, the ages of the n_int = N - 1 inner nodes, the ages of the M mutation events, and the global parameters
+that the run samples.  Ages are measured back from the youngest sample, t_ref = max tip time: a = t_ref - t.  The samples keep their
+times (an uncertain tip date is left to tip_displace).  For u in R and s = exp(u):
 
-    a_v -> s a_v (internal nodes), a_m -> s a_m (mutations), mu -> mu / s, n0 -> s n0, g -> g / s.
+    inner node:  a_v -> s a_v
+    mutation m on the branch from P down to c:  a_m -> a_c' + (a_m - a_c) (a_P' - a_c') / (a_P - a_c)
+    mu -> mu / s                                         (if the rate is sampled)
+    exponential model:  n0 -> s n0, g -> g / s           (each only if it is sampled)
+    Skygrid:            gamma_k -> gamma_k + u for all k
 
-The tips stay at T, the topology, the mutation sites, states and order, and the missation sets do not change; mutation ages keep their
-order along each branch because the map is monotone.
+Every mutation keeps its relative position on its branch, so the order of the events on a branch, their sites and states, the topology
+and the missation sets are unchanged.  When all samples share one time, a_m' = s a_m.
 
-Meaning of the parameters.  The exponential model is N(t) = n0 exp(g (t - t0)) (floored at min_pop), t0 = T.  In ages N(a) = n0 exp(-g a).
-Then N'(a') = s n0 exp(-(g/s) s a) = s N(a): population size as a function of age scales with the ages, so the coalescent rate per pair at
-age a' equals 1/s times its value at a; g is a rate (1/time) and transforms inversely to time.  min_pop is a fixed constant of the model
-and is NOT rescaled: the target is evaluated exactly at the transformed state, so a floor that is active only makes the ratio differ from
-the scale-free value, never invalidates it.  t0 must be the sampling date (refused otherwise); this keeps the map linear in (n0, g).
+A proposal in which an inner node would no longer be older than each of its children is outside the support and is rejected; this can
+only happen for s < 1 with samples of different ages.  So is a growth rate g' outside [g_min, g_max] and a root older than the pinned
+grid can represent.
 
-Jacobian.  The map is linear and diagonal in the variables: |J| = s^(n_int) s^M s^(-1) s^(+1) s^(-1) = s^(n_int + M - 1) (nodes, mutation
-ages, mu, n0, g).  The proposal u ~ Uniform(-w, +w) is symmetric, the inverse of the map for u is the map for -u, so the Metropolis-Hastings
-ratio of the deterministic transformation is
+Meaning of the parameters.  Exponential model: N(a) = n0 exp(-g (a - a0)) (floored at min_pop), a0 the age of the model's reference time
+t0.  With a0 = 0 the transformed curve is N'(s a) = s N(a): population size as a function of age scales with the ages.  For other values
+of t0, an active population floor, or a parameter that is not sampled, the map is still a bijection and the ratio below is still exact;
+only the cancellation of section 2.2 is lost.  Skygrid: the knots stay at their dates, and the whole curve is multiplied by s.
 
-    log alpha = log pi(x') - log pi(x) + (n_int + M - 1) u,
+### 2.1 Jacobian and acceptance ratio
 
-where pi is the density of the full target in exactly these variables: the sequence likelihood G (including the factor mu^M of the mutation
-density and exp(-mu Ttwiddle)), the EXACT Kingman density of the node ages (log P_exact), the calibration priors (functions of the calibrated
-node ages), the priors on mu (Gamma, density in mu), n0 (inverse gamma, density in n0), g (truncated Laplace, density in g; proposals with g'
-outside [g_min, g_max] are rejected) and the rest (alpha, nu, kappa, pi: unchanged).
+In the variables (node ages, mutation ages, parameters) the Jacobian matrix of the map is block triangular once the node ages are listed
+first: node ages scale by s; each mutation age depends on its own old value with slope (a_P' - a_c') / (a_P - a_c) = L_b' / L_b; the
+parameters are diagonal (mu: 1/s, n0: s, g: 1/s) or a translation (gamma_k: 1).  Hence
 
-Closed forms (checked numerically by scale_move_checks.cpp, min_pop = 0): G' = G s^(-M) because mu^M scales by s^(-M) and mu Ttwiddle is
-invariant (Ttwiddle scales by s); log P_exact' = log P_exact - n_int u because each of the n_int coalescences contributes a factor 1/N and
-the integral of the pair intensity is invariant.  Hence log alpha = (change of the priors of mu, n0, g) + (change of the calibration prior)
-- u.  With the default priors (mu: uniform, n0: 1/n0) the prior part is -u + the g prior change.  The implementation does not use these
-closed forms: it evaluates the target at the transformed state from scratch (Run::validate_derived_quantities) and adds the Jacobian.
+    log |J| = (n_int + [n0] - [mu] - [g]) u + sum over branches b of M_b log(L_b' / L_b),
 
-Calibrations enter once, through log_calibration_prior_ at the transformed ages; the support of every prior is respected (-inf: reject).
+where [x] is 1 if x is transformed and 0 otherwise, M_b is the number of mutations on branch b and L_b its length.  With one sample time
+L_b' = s L_b and, if mu, n0 and g are all sampled, log |J| = (n_int + M - 1) u.
 
-## 3. Interaction with the whole-batch exact correction (no double counting)
+The proposal u ~ Uniform(-w, +w) is symmetric and the map for -u inverts the map for u (the relative positions are invariant), so
 
-The move is executed in the global step, between batches of local moves, from a state in which tree_ is assembled.  Its target is
-the exact Kingman density; it never uses the cell prior or the batch variable delta, and the cell prior is recomputed from the new
-genealogy as bookkeeping (log_coal_exact_correction_ is a function of the state, not an acceptance factor).  The batch correction then
-treats the post-move state as its starting state: delta_before is read after the global step, so the two kernels are separate Markov
-kernels leaving the exact target invariant and compose.  It requires the exact correction (the grid prior is not scale invariant),
-a fixed topology, one sampling date, the exponential model, no mpox hack; otherwise std::invalid_argument.  After an accepted move the
-partition is rebuilt from the new tree (repartition); after a rejected one tree_, mu and the population model are restored from the snapshot.
+    log alpha = log pi(x') - log pi(x) + log |J|.
+
+pi is the full target of the run in these variables: sequence likelihood G (mutation density and exposure term), coalescent prior,
+calibration priors (functions of the calibrated node ages; a hard bound gives -inf) and the priors on the global parameters.  The
+implementation evaluates pi at the transformed state from scratch (Run::validate_derived_quantities).
+
+The coalescent prior is the one the run targets: the exact Kingman density with the whole-batch correction, and otherwise the cell prior
+of the pinned grid.  The pinned grid makes the latter a single fixed density of the genealogy, which is why the move requires it.
+
+### 2.2 The scale-free direction
+
+With one sample time, the exact correction, mu, n0 and g sampled, t0 at the sampling date and min_pop = 0: G' = G s^(-M) (mu^M scales
+by s^(-M) and mu times the total branch length is invariant) and log P_exact' = log P_exact - n_int u.  Therefore log alpha = (change of
+the priors of mu, n0, g) + (change of the calibration prior) - u.  Result::scale_free_residual reports the numerical deviation from this
+identity.  With samples of different ages the likelihood is not invariant, and the move is an ordinary proposal along the ridge.
+
+## 3. Interaction with the other moves
+
+The move is executed in the global step, between batches of local moves, from a state in which tree_ is assembled.  It is a separate
+Markov kernel that leaves the target of the run invariant, so it composes with the others.  With the exact correction its target is the
+exact Kingman density; the batch variable delta is read after the global step, so nothing is counted twice.  It changes no topology, so
+it composes with the topology moves and with calibrations on a free topology (a calibrated clade and its MRCA are unchanged by the
+move).  With several tree parts it acts on the assembled tree.  After an accepted move the partition is rebuilt (repartition); after a
+rejected one tree_, mu and the population model are restored from a snapshot.
+
+Requirements (otherwise std::invalid_argument): a pinned coalescent grid (--v0-coal-prior-fixed-t-step), the exponential or Skygrid
+population model, no mpox hack.
 
 ## 4. Implementation
 
 core/run.h, core/run.cpp: Run::set_global_scale_move_enabled / window / proposals per global step, counters (proposed, accepted, sum of
 accepted |u|), Run::global_scale_move_with(u, uniform_draw) for tests, Run::global_scale_move (draws u and the accept variable from
-the run's generator) called at the end of run_global_moves only when enabled.  Disabled (the default): no code path changes, no random
-number is drawn, so every output of existing workflows is unchanged.  Not exposed in the CLI.
+the run's generator) called at the end of run_global_moves only when enabled.  Disabled (the default): no code path changes and no
+random number is drawn.  Command line: --v0-global-scale-move, --v0-global-scale-window, --v0-global-scale-moves-per-global-move.
+With one sample time, a fixed topology and the exact correction, the chain is bit for bit that of the earlier one-date implementation.
 
-Harness: tests/prototypes/batch_correction_real.cpp reads SCALE_WINDOW (> 0 turns the move on) and SCALE_K from the environment in the
-posterior and mix modes; tests/prototypes/scale_move_checks.cpp checks the algebra, rollback and reversibility.
+Sections 5 to 8 record the validation and the efficiency measurements of the one-date, fixed-topology case.  Section 9 validates the
+general form.  The programs under tests/prototypes that sections 5 to 8 name are in the repository history (before commit 5941b04).
 
 ## 5. Frozen criteria (written before any posterior-comparison or N = 1,000 run of the move)
 

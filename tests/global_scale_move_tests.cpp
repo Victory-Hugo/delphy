@@ -360,56 +360,269 @@ TEST(Global_scale_move, unsupported_configurations_are_refused) {
   auto pool = ctpl::thread_pool{1};
   auto tree = make_tree_with_mutations(10, 29);
 
-  {  // no exact correction
+  {  // a grid that is not pinned: without the exact correction the target would depend on the state
     auto run = std::make_unique<delphy::Run>(pool, std::mt19937{1}, 1, tree, 50.0);
     run->set_pop_model(std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0));
-    run->set_topology_moves_enabled(false);
+    EXPECT_THROW(run->set_global_scale_move_enabled(true), std::invalid_argument);
     run->set_coal_prior_fixed_t_step(50.0);
-    EXPECT_THROW(run->set_global_scale_move_enabled(true), std::invalid_argument);
+    EXPECT_NO_THROW(run->set_global_scale_move_enabled(true));
   }
-  {  // reference time of the population model away from the sampling date
+  {  // a population model without a defined transformation
     auto run = make_run(pool, tree, 1);
-    run->set_pop_model(std::make_shared<Exp_pop_model>(5.0, k_n0, 0.0, 0.0));
-    EXPECT_THROW(run->set_global_scale_move_enabled(true), std::invalid_argument);
-  }
-  {  // Skygrid: the exact correction now supports it, but the joint time-scale move does not -- its
-     // map transforms (n0, g) of an exponential curve, and no corresponding map of a Skygrid curve's
-     // knot values has been derived, so the move is refused with or without the correction
-    auto skygrid = [] {
-      return std::make_shared<Skygrid_pop_model>(std::vector<double>{-3000.0, -1000.0}, std::vector<double>{6.0, 6.5},
-                                                 Skygrid_pop_model::Type::k_staircase);
-    };
-    auto with_exact = make_run(pool, tree, 1);
-    with_exact->set_pop_model(skygrid());
-    EXPECT_THROW(with_exact->set_global_scale_move_enabled(true), std::invalid_argument);
-    auto without_exact = std::make_unique<delphy::Run>(pool, std::mt19937{1}, 1, tree, 50.0);
-    without_exact->set_pop_model(skygrid());
-    without_exact->set_topology_moves_enabled(false);
-    EXPECT_THROW(without_exact->set_global_scale_move_enabled(true), std::invalid_argument);
-  }
-  {  // topology moves cannot be turned on once the move is enabled together with the exact correction
-    auto run = make_run(pool, tree, 1);
-    run->set_global_scale_move_enabled(true);
-    EXPECT_THROW(run->set_topology_moves_enabled(true), std::invalid_argument);
-  }
-  {  // samples at different dates: the exact correction accepts them, but the joint time-scale move
-     // does not -- it measures every age back from one common sampling date
-    auto dated = tree;
-    dated.at(0).t = dated.at(0).t_min = dated.at(0).t_max = -30.0;
-    std::erase_if(dated.at(0).mutations, [](const Mutation& m) { return m.t > -30.0; });  // keep the branch consistent with the earlier tip time
-    auto run = std::make_unique<delphy::Run>(pool, std::mt19937{1}, 1, dated, 50.0);
-    run->set_pop_model(std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0));
-    run->set_topology_moves_enabled(false);
-    run->set_coal_prior_fixed_t_step(50.0);
-    EXPECT_NO_THROW(run->set_exact_coalescent_correction(true));
-    EXPECT_THROW(run->set_global_scale_move_enabled(true), std::invalid_argument);
-  }
-  {  // disabling the exact correction while the move is on is refused at the next proposal
-    auto run = make_run(pool, tree, 1);
-    run->set_global_scale_move_enabled(true);
     run->set_exact_coalescent_correction(false);
-    EXPECT_THROW(run->global_scale_move_with(0.1, 0.5), std::invalid_argument);
+    run->set_pop_model(std::make_shared<Const_pop_model>(k_n0));
+    EXPECT_THROW(run->set_global_scale_move_enabled(true), std::invalid_argument);
   }
+}
+
+TEST(Global_scale_move, a_free_topology_dates_and_skygrid_are_supported) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(10, 29);
+  auto run = make_run(pool, tree, 1);
+  run->set_global_scale_move_enabled(true);
+  EXPECT_NO_THROW(run->set_topology_moves_enabled(true));
+  EXPECT_NO_THROW(run->do_mcmc_steps(2000));
+  run->set_pop_model(std::make_shared<Skygrid_pop_model>(
+      std::vector<double>{-3000.0, -1000.0}, std::vector<double>{6.0, 6.5}, Skygrid_pop_model::Type::k_staircase));
+  EXPECT_NO_THROW(run->do_mcmc_steps(2000));
+  EXPECT_GT(run->global_scale_moves_proposed(), 10);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The general map: free topology, sampling dates, Skygrid, parameters held fixed
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+enum class Population { exponential, staircase, log_linear };
+
+struct General_case {
+  Population population;
+  bool dated;        // samples at several dates
+  bool sample_mu;
+  bool sample_g;
+};
+
+// A tree of 6 tips with at most two mutations per branch; with `dated`, three samples lie in the past
+auto general_tree(bool dated) -> Phylo_tree {
+  auto tree = make_tree_with_mutations(6, 41);
+  if (dated) {
+    auto fraction = 0.3;
+    for (Node_index tip : {0, 2, 3}) {
+      auto& node = tree.at(tip);
+      node.t = node.t_min = node.t_max = fraction * tree.at(node.parent).t;
+      fraction += 0.2;
+    }
+  }
+  for (Node_index v = 0; v != std::ssize(tree); ++v) {
+    auto& node = tree.at(v);
+    std::erase_if(node.mutations, [&](const Mutation& m) { return m.t >= node.t; });
+    if (std::ssize(node.mutations) > 2) { node.mutations.erase(node.mutations.begin() + 2, node.mutations.end()); }
+  }
+  // Later mutations of a site on a branch start from the state the earlier ones left: rebuild the `from` states
+  auto stack = std::vector<std::pair<Node_index, std::vector<Real_seq_letter>>>{
+      {tree.root, std::vector<Real_seq_letter>(k_sites, Real_seq_letter::A)}};
+  while (not stack.empty()) {
+    auto [v, state] = std::move(stack.back());
+    stack.pop_back();
+    auto& ms = tree.at(v).mutations;
+    for (auto it = ms.begin(); it != ms.end();) {
+      it->from = state[it->site];
+      if (it->from == it->to) { it = ms.erase(it); continue; }
+      state[it->site] = it->to;
+      ++it;
+    }
+    if (not tree.at(v).is_tip()) { for (auto c : tree.at(v).children) { stack.push_back({c, state}); } }
+  }
+  return tree;
+}
+
+auto general_pop(const General_case& c) -> std::shared_ptr<Pop_model> {
+  if (c.population == Population::exponential) { return std::make_shared<Exp_pop_model>(0.0, k_n0, 5e-4, 0.0); }
+  return std::make_shared<Skygrid_pop_model>(
+      std::vector<double>{-2000.0, -900.0, -300.0, 0.0}, std::vector<double>{7.2, 6.5, 6.9, 6.1},
+      c.population == Population::staircase ? Skygrid_pop_model::Type::k_staircase
+                                            : Skygrid_pop_model::Type::k_log_linear);
+}
+
+auto copy_of(const Pop_model& pop) -> std::shared_ptr<Pop_model> {
+  if (typeid(pop) == typeid(Exp_pop_model)) { return std::make_shared<Exp_pop_model>(static_cast<const Exp_pop_model&>(pop)); }
+  return std::make_shared<Skygrid_pop_model>(static_cast<const Skygrid_pop_model&>(pop));
+}
+
+auto general_run(ctpl::thread_pool& pool, const Phylo_tree& tree, const General_case& c, bool correct,
+                 bool calibrated) -> std::unique_ptr<Run> {
+  auto run = make_run(pool, tree, 8);
+  if (not correct) { run->set_exact_coalescent_correction(false); }
+  run->set_pop_model(general_pop(c));
+  run->set_topology_moves_enabled(true);
+  run->set_mu_move_enabled(c.sample_mu);
+  run->set_pop_growth_rate_move_enabled(c.sample_g);
+  if (calibrated) { run->set_calibrations(make_calibrations(general_tree(c.dated))); }
+  return run;
+}
+
+// The variables the move transforms, as one vector: ages (back from t = 0) of the inner nodes and of the mutations,
+// then mu, then n0 and g or the gammas
+struct Variables {
+  std::vector<double> x;
+  static auto of(const Phylo_tree& tree, double mu, const Pop_model& pop, const General_case& c) -> Variables {
+    auto v = Variables{};
+    for (Node_index i = 0; i != std::ssize(tree); ++i) { if (not tree.at(i).is_tip()) { v.x.push_back(-tree.at(i).t); } }
+    for (Node_index i = 0; i != std::ssize(tree); ++i) { for (const auto& m : tree.at(i).mutations) { v.x.push_back(-m.t); } }
+    if (c.sample_mu) { v.x.push_back(mu); }
+    if (c.population == Population::exponential) {
+      const auto& e = static_cast<const Exp_pop_model&>(pop);
+      v.x.push_back(e.pop_at_t0());
+      if (c.sample_g) { v.x.push_back(e.growth_rate()); }
+    } else {
+      for (auto g : static_cast<const Skygrid_pop_model&>(pop).gamma()) { v.x.push_back(g); }
+    }
+    return v;
+  }
+};
+
+// The map of the move written from its definition, for the variables of `Variables`; `tree` supplies the topology and
+// the fixed sample ages
+auto map_variables(const std::vector<double>& x, double u, const Phylo_tree& tree, const General_case& c)
+    -> std::vector<double> {
+  auto s = std::exp(u);
+  auto age = std::vector<double>(std::ssize(tree));
+  auto next = size_t{0};
+  for (Node_index i = 0; i != std::ssize(tree); ++i) { age[i] = tree.at(i).is_tip() ? -tree.at(i).t : x[next++]; }
+  auto new_age = [&](Node_index i) { return tree.at(i).is_tip() ? age[i] : s * age[i]; };
+  auto out = std::vector<double>{};
+  for (Node_index i = 0; i != std::ssize(tree); ++i) { if (not tree.at(i).is_tip()) { out.push_back(s * age[i]); } }
+  for (Node_index i = 0; i != std::ssize(tree); ++i) {
+    for (auto k = size_t{0}; k != tree.at(i).mutations.size(); ++k) {
+      auto p = tree.at(i).parent;
+      auto a = x[next++];
+      out.push_back(new_age(i) + (a - age[i]) * (new_age(p) - new_age(i)) / (age[p] - age[i]));
+    }
+  }
+  if (c.sample_mu) { out.push_back(x[next++] / s); }
+  if (c.population == Population::exponential) {
+    out.push_back(x[next++] * s);
+    if (c.sample_g) { out.push_back(x[next++] / s); }
+  } else {
+    while (next != x.size()) { out.push_back(x[next++] + u); }
+  }
+  return out;
+}
+
+auto log_abs_determinant(std::vector<std::vector<double>> m) -> double {
+  auto n = m.size();
+  auto result = 0.0;
+  for (auto k = size_t{0}; k != n; ++k) {
+    auto pivot = k;
+    for (auto i = k + 1; i != n; ++i) { if (std::abs(m[i][k]) > std::abs(m[pivot][k])) { pivot = i; } }
+    std::swap(m[k], m[pivot]);
+    result += std::log(std::abs(m[k][k]));
+    for (auto i = k + 1; i != n; ++i) {
+      auto f = m[i][k] / m[k][k];
+      for (auto j = k; j != n; ++j) { m[i][j] -= f * m[k][j]; }
+    }
+  }
+  return result;
+}
+
+auto general_cases() -> std::vector<General_case> {
+  auto out = std::vector<General_case>{};
+  for (auto dated : {false, true}) {
+    for (auto sample_mu : {true, false}) {
+      for (auto sample_g : {true, false}) { out.push_back({Population::exponential, dated, sample_mu, sample_g}); }
+      out.push_back({Population::staircase, dated, sample_mu, false});
+      out.push_back({Population::log_linear, dated, sample_mu, false});
+    }
+  }
+  return out;
+}
+
+auto describe(const General_case& c) -> std::string {
+  return std::string{c.population == Population::exponential ? "exp" : c.population == Population::staircase ? "staircase" : "log-linear"}
+      + (c.dated ? ", dated" : ", one date") + (c.sample_mu ? "" : ", mu fixed") + (c.sample_g ? "" : ", g fixed");
+}
+
+}  // namespace
+
+TEST(Global_scale_move_general, jacobian_matches_a_numerical_determinant_of_the_map) {
+  auto pool = ctpl::thread_pool{1};
+  for (const auto& c : general_cases()) {
+    SCOPED_TRACE(describe(c));
+    auto tree = general_tree(c.dated);
+    for (auto u : {0.07, -0.05}) {
+      auto run = general_run(pool, tree, c, true, false);
+      run->do_mcmc_steps(0);
+      auto before_tree = run->tree();
+      auto x = Variables::of(before_tree, run->mu(), run->pop_model(), c).x;
+      auto n = x.size();
+      auto jacobian = std::vector<std::vector<double>>(n, std::vector<double>(n));
+      for (auto j = size_t{0}; j != n; ++j) {
+        auto h = 1e-6 * std::max(std::abs(x[j]), 1e-6);
+        auto hi = x, lo = x;
+        hi[j] += h;
+        lo[j] -= h;
+        auto f_hi = map_variables(hi, u, before_tree, c), f_lo = map_variables(lo, u, before_tree, c);
+        for (auto i = size_t{0}; i != n; ++i) { jacobian[i][j] = (f_hi[i] - f_lo[i]) / (hi[j] - lo[j]); }
+      }
+      auto result = run->global_scale_move_with(u, 0.0);
+      ASSERT_TRUE(result.accepted);
+      EXPECT_NEAR(result.log_jacobian, log_abs_determinant(jacobian), 1e-5);
+      auto expected = map_variables(x, u, before_tree, c);
+      auto actual = Variables::of(run->tree(), run->mu(), run->pop_model(), c).x;
+      ASSERT_EQ(actual.size(), expected.size());
+      for (auto i = size_t{0}; i != actual.size(); ++i) {
+        EXPECT_NEAR(actual[i], expected[i], 1e-9 * std::max(1.0, std::abs(expected[i]))) << i;
+      }
+      for (Node_index i = 0; i != std::ssize(tree); ++i) {
+        if (before_tree.at(i).is_tip()) { EXPECT_EQ(run->tree().at(i).t, before_tree.at(i).t); }
+      }
+
+      // The inverse proposal restores the state and has the opposite ratio
+      auto back = run->global_scale_move_with(-u, 0.0);
+      ASSERT_TRUE(back.accepted);
+      EXPECT_NEAR(back.log_alpha, -result.log_alpha, 1e-7 * (1.0 + std::abs(result.log_alpha)));
+      EXPECT_LT(max_time_diff(run->tree(), before_tree), 1e-8);
+    }
+  }
+}
+
+TEST(Global_scale_move_general, ratio_equals_the_difference_of_freshly_built_runs) {
+  auto pool = ctpl::thread_pool{1};
+  for (const auto& c : general_cases()) {
+    for (auto correct : {true, false}) {
+      for (auto calibrated : {false, true}) {
+        SCOPED_TRACE(describe(c) + (correct ? ", corrected" : ", cell prior") + (calibrated ? ", calibrated" : ""));
+        auto run = general_run(pool, general_tree(c.dated), c, correct, calibrated);
+        run->do_mcmc_steps(0);
+        auto before = run->log_posterior();
+        auto before_tree = run->tree();
+        auto u = 0.04;
+        auto result = run->global_scale_move_with(u, 0.0);
+        ASSERT_TRUE(std::isfinite(result.log_alpha));
+        ASSERT_TRUE(result.accepted);
+        auto fresh = general_run(pool, run->tree(), c, correct, calibrated);
+        fresh->set_pop_model(copy_of(run->pop_model()));
+        fresh->set_mu(run->mu());
+        auto after = fresh->log_posterior();
+        EXPECT_NEAR(result.log_alpha, after - before + result.log_jacobian, 1e-7 * (1.0 + std::abs(before)));
+        EXPECT_NEAR(run->log_posterior(), after, 1e-7 * (1.0 + std::abs(after)));
+        EXPECT_NE(before_tree.at(before_tree.root).t, run->tree().at_root().t);
+      }
+    }
+  }
+}
+
+TEST(Global_scale_move_general, an_inner_node_cannot_pass_below_a_sample_under_it) {
+  auto pool = ctpl::thread_pool{1};
+  auto c = General_case{Population::exponential, true, true, true};
+  auto run = general_run(pool, general_tree(true), c, true, false);
+  run->do_mcmc_steps(0);
+  auto tree = run->tree();
+  auto result = run->global_scale_move_with(-3.0, 0.0);
+  EXPECT_FALSE(result.accepted);
+  EXPECT_EQ(result.log_alpha, -std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(exactly_equal(run->tree(), tree));
 }
 
 TEST(Global_scale_move, off_by_default_draws_nothing_and_changes_nothing) {
