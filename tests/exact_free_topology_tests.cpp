@@ -1540,6 +1540,30 @@ TEST(Exact_threshold_partition_calibration_test, sixteen_tips_four_parts_nested_
   EXPECT_GT(s.weighted_leaves, s.states / 20);
 }
 
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_the_chain) {
+  auto g = std::mt19937_64{31};
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 1.5 * k_n0, .parts = 3,
+                        .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto threads : {1, 2, 5}) {
+    auto pool = ctpl::thread_pool{threads};
+    auto run = make_run(pool, tree, 9, c);
+    run->do_mcmc_steps(c.batch * 300);
+    EXPECT_GT(run->threshold_partition_parts_drawn(), run->threshold_partitions_drawn() * 3 / 2);
+    auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+    for (const auto& node : index_order_traversal(run->tree())) {
+      state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+    }
+    states.push_back(state);
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+}
+
 // Control for the two tests above: the same chains without the age prior of the clade are detected
 TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_are_detected) {
   if (estd::is_debug_enabled) { GTEST_SKIP() << "statistical control, Release only"; }
