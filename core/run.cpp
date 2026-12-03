@@ -1752,8 +1752,15 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
     const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
     new_g = scale_g ? exp_pop_model.growth_rate() / s : exp_pop_model.growth_rate();
   }
+  auto new_gamma = std::vector<double>{};
+  if (not is_exp) {
+    new_gamma = static_cast<const Skygrid_pop_model&>(raw_pop_model).gamma();
+    for (auto& value : new_gamma) { value += u; }
+  }
   ++global_scale_proposed_;
-  if (scale_g && (new_g < pop_g_min_ || new_g > pop_g_max_)) {
+  // A Skygrid curve outside the representable range is outside the support of the Skygrid moves
+  if ((scale_g && (new_g < pop_g_min_ || new_g > pop_g_max_))
+      || (not is_exp && not skygrid_gammas_are_representable(new_gamma))) {
     result.log_alpha = -std::numeric_limits<double>::infinity();
     return result;
   }
@@ -1829,9 +1836,7 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
         exp_pop_model.min_pop());
   } else {
     const auto& skygrid = static_cast<const Skygrid_pop_model&>(raw_pop_model);
-    auto gamma = skygrid.gamma();
-    for (auto& value : gamma) { value += u; }
-    pop_model_ = std::make_shared<Skygrid_pop_model>(skygrid.x(), std::move(gamma), skygrid.type());
+    pop_model_ = std::make_shared<Skygrid_pop_model>(skygrid.x(), std::move(new_gamma), skygrid.type());
   }
   coalescent_prior_.pop_model_changed(pop_model_);
   invalidate_derived_quantities();

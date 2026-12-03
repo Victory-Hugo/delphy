@@ -1808,7 +1808,13 @@ struct Scale_case {
   Type type = Type::k_staircase;
   std::vector<Ref_calibration> cals = {};
   bool threshold = false;
+  bool smoothness_and_barrier = false;         // Skygrid with the smoothness sampled and the low-population barrier on
 };
+
+// Gamma prior of the sampled smoothness, and a barrier high enough to carry weight at these population sizes
+constexpr auto k_tau_alpha = 4.0, k_tau_beta = 2.0;
+constexpr auto k_barrier_scale = 0.5;
+auto barrier_loc() -> double { return std::log(0.8 * k_n0); }
 
 // Mistakes put into the acceptance ratio from outside, for the negative controls
 enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation };
@@ -1876,8 +1882,15 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
         auto growth = std::exponential_distribution<double>{1.0 / k_scale_g}(g);
         if (growth > k_scale_g_max) { continue; }
         pop = std::make_shared<Exp_pop_model>(0.0, n0, growth, 0.0);
-      } else {
+      } else if (not sc.smoothness_and_barrier) {
         pop = ref_skygrid_draw(sc.skygrid_x, sc.type, c, g);
+      } else {
+        c.tau = std::gamma_distribution<double>{k_tau_alpha, 1.0 / k_tau_beta}(g);
+        auto skygrid = ref_skygrid_draw(sc.skygrid_x, sc.type, c, g);
+        auto log_barrier = 0.0;
+        for (auto value : skygrid->gamma()) { log_barrier -= std::pow(std::max(0.0, barrier_loc() - value) / k_barrier_scale, 2); }
+        if (not (std::log(uniform(g)) < log_barrier)) { continue; }
+        pop = skygrid;
       }
       tree = ref_kingman_tree(sc.tips, *pop, g);
       if (sc.cals.empty() || std::log(uniform(g)) < ref_log_weight(tree, sc.cals)) { break; }
@@ -1902,6 +1915,14 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
       run->set_pop_g_prior_scale(k_scale_g);
       run->set_pop_g_min(0.0);
       run->set_pop_g_max(k_scale_g_max);
+    }
+    if (sc.smoothness_and_barrier) {
+      run->set_skygrid_tau_prior_alpha(k_tau_alpha);
+      run->set_skygrid_tau_prior_beta(k_tau_beta);
+      run->set_skygrid_tau_move_enabled(true);
+      run->set_skygrid_low_gamma_barrier_loc(barrier_loc());
+      run->set_skygrid_low_gamma_barrier_scale(k_barrier_scale);
+      run->set_skygrid_low_gamma_barrier_enabled(true);
     }
 
     run->do_mcmc_steps(0);
@@ -1989,6 +2010,11 @@ TEST(Global_scale_move_stationarity, dated_staircase_skygrid) {
 TEST(Global_scale_move_stationarity, dated_log_linear_skygrid) {
   check_scale_stationarity("dated, log-linear",
                            {.tips = dated_tips(), .skygrid_x = staircase_knots(), .type = Type::k_log_linear}, 404);
+}
+
+TEST(Global_scale_move_stationarity, dated_skygrid_with_sampled_smoothness_and_barrier) {
+  check_scale_stationarity("dated, staircase, smoothness sampled, barrier",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true}, 407);
 }
 
 TEST(Global_scale_move_stationarity, dated_exponential_with_calibrations) {
