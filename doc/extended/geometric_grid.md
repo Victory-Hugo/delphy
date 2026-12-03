@@ -27,6 +27,12 @@ bit for bit.
 The exact correction (`--v0-exact-coalescent-correction`) is valid on either grid: it targets the exact density
 whatever the cell prior is, and a better cell prior only makes its batches accepted more often.
 
+The bounds A(j) are computed once per thread and reused (`detail::Geometric_bounds_view`), and the cell of an age is
+found by bisection over them; both give the values of the closed forms, so chains are unchanged.  Without this the
+`expm1` and `log` calls took about a quarter of the run time; with it, 1,000-sample chains with 3,000 geometric cells
+run about twice as fast [M] (identical .log and .trees files with one thread, four threshold parts with calibrations,
+and eight threads on a fixed topology).
+
 ## 2. Choosing W and R
 
 Write a0 = W / (R - 1).  Then A(j) = a0 (R^j - 1): cells are roughly uniform, of width W, below the age a0, and grow in

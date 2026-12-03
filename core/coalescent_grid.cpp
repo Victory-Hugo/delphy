@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 #include <absl/log/check.h>
 #include <absl/strings/str_format.h>
@@ -121,19 +122,58 @@ auto check_grid(double t_step, double cell_growth) -> void {
 
 }  // namespace
 
-auto geometric_cell_age_bound(int j, double w0, double r) -> double {
-  if (j <= 0) { return w0 * j; }
-  return w0 * std::expm1(j * std::log(r)) / (r - 1.0);
+namespace {
+
+// Owner of the cached bounds that `detail::geometric_bounds_view` shows
+struct Geometric_bounds_cache {
+  double w0 = 0.0;
+  double r = 0.0;
+  double log_r = 0.0;
+  std::vector<double> bounds;
+};
+constexpr auto k_max_cached_geometric_bounds = 1 << 20;
+
+auto geometric_bounds_cache(double w0, double r) -> Geometric_bounds_cache& {
+  thread_local auto cache = Geometric_bounds_cache{};
+  if (cache.w0 != w0 || cache.r != r) {
+    cache.w0 = w0;
+    cache.r = r;
+    cache.log_r = std::log(r);
+    cache.bounds.clear();
+    detail::geometric_bounds_view = {};
+  }
+  return cache;
 }
 
-auto geometric_cell_of_age(double age, double w0, double r) -> int {
+auto uncached_geometric_cell_age_bound(int j, double w0, double r, double log_r) -> double {
+  return w0 * std::expm1(j * log_r) / (r - 1.0);
+}
+
+}  // namespace
+
+constinit thread_local detail::Geometric_bounds_view detail::geometric_bounds_view = {};
+
+auto detail::geometric_cell_age_bound_slow(int j, double w0, double r) -> double {
+  if (j <= 0) { return w0 * j; }
+  auto& cache = geometric_bounds_cache(w0, r);
+  if (j < std::ssize(cache.bounds)) { return cache.bounds[j]; }
+  if (j >= k_max_cached_geometric_bounds) { return uncached_geometric_cell_age_bound(j, w0, r, cache.log_r); }
+  for (auto i = static_cast<int>(std::ssize(cache.bounds)); i <= j; ++i) {
+    cache.bounds.push_back(i <= 0 ? w0 * i : uncached_geometric_cell_age_bound(i, w0, r, cache.log_r));
+  }
+  geometric_bounds_view = {.w0 = w0, .r = r, .bounds = cache.bounds.data(),
+                           .size = static_cast<int>(std::ssize(cache.bounds))};
+  return cache.bounds[j];
+}
+
+auto detail::geometric_cell_of_age_slow(double age, double w0, double r) -> int {
   if (age < 0.0) {
     auto j = static_cast<int>(std::floor(age / w0));
     while (geometric_cell_age_bound(j + 1, w0, r) <= age) { ++j; }
     while (geometric_cell_age_bound(j, w0, r) > age) { --j; }
     return j;
   }
-  auto j = static_cast<int>(std::floor(std::log1p(age * (r - 1.0) / w0) / std::log(r)));
+  auto j = static_cast<int>(std::floor(std::log1p(age * (r - 1.0) / w0) / geometric_bounds_cache(w0, r).log_r));
   // Make the index agree with the bounds as they are computed, whatever the rounding of the logarithms
   while (geometric_cell_age_bound(j + 1, w0, r) <= age) { ++j; }
   while (j > 0 && geometric_cell_age_bound(j, w0, r) > age) { --j; }

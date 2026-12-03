@@ -86,9 +86,46 @@ struct Coalescent_grid_excess {
 // (j < 0, which only tip-date uncertainty reaches) use cells of width w0.  The grid depends only on t_ref, w0 and r,
 // never on the sampled state.  r = 1 is the uniform grid of width w0; callers keep their own uniform arithmetic
 // for that case.
-auto geometric_cell_age_bound(int j, double w0, double r) -> double;
+inline auto geometric_cell_age_bound(int j, double w0, double r) -> double;
 // The cell j with A(j) <= age < A(j+1), consistent with `geometric_cell_age_bound` in floating point.
-auto geometric_cell_of_age(double age, double w0, double r) -> int;
+inline auto geometric_cell_of_age(double age, double w0, double r) -> int;
+
+namespace detail {
+// Out-of-line versions; they also fill the cache below
+auto geometric_cell_age_bound_slow(int j, double w0, double r) -> double;
+auto geometric_cell_of_age_slow(double age, double w0, double r) -> int;
+
+// The bounds A(0), A(1), ... of the last geometric grid evaluated on this thread (coalescent_grid.cpp).  Each entry
+// is the value `geometric_cell_age_bound` computes, so reading it changes no result.
+struct Geometric_bounds_view {
+  double w0 = 0.0;
+  double r = 0.0;
+  const double* bounds = nullptr;
+  int size = 0;
+};
+extern constinit thread_local Geometric_bounds_view geometric_bounds_view;
+}  // namespace detail
+
+inline auto geometric_cell_age_bound(int j, double w0, double r) -> double {
+  const auto& v = detail::geometric_bounds_view;
+  if (j > 0 && j < v.size && v.w0 == w0 && v.r == r) { return v.bounds[j]; }
+  return detail::geometric_cell_age_bound_slow(j, w0, r);
+}
+
+inline auto geometric_cell_of_age(double age, double w0, double r) -> int {
+  // Bounds are nondecreasing, so the cell is the last j with A(j) <= age: the same cell as the closed form
+  // with its corrections, found by bisection when the bounds are in the cache
+  const auto& v = detail::geometric_bounds_view;
+  if (age >= 0.0 && v.size > 1 && v.w0 == w0 && v.r == r && age < v.bounds[v.size - 1]) {
+    auto lo = 0, hi = v.size - 1;   // A(lo) <= age < A(hi)
+    while (hi - lo > 1) {
+      auto mid = (lo + hi) / 2;
+      if (v.bounds[mid] <= age) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+  }
+  return detail::geometric_cell_of_age_slow(age, w0, r);
+}
 
 // Tip and coalescence times of a genealogy, in Delphy's internal time units (days since 2020-01-01).
 // Tip times are the sampled times `t`, not the date bounds.
