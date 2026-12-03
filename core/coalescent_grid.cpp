@@ -91,7 +91,54 @@ auto first_cell_of(const std::vector<Lineage_change>& changes, double t_ref, dou
   return static_cast<std::int64_t>(std::floor((changes.front().t - t_ref) / t_step));
 }
 
+// Calls f(a, b, width) for every cell [a, b) from the one holding the earliest event to the one that ends at `t_ref`.
+template<typename F>
+auto for_each_cell(const std::vector<Lineage_change>& changes, double t_ref, double t_step, double cell_growth, F f)
+    -> void {
+  if (cell_growth == 1.0) {
+    for (auto cell = first_cell_of(changes, t_ref, t_step); cell < 0; ++cell) {
+      auto a = t_ref + static_cast<double>(cell) * t_step;
+      f(a, a + t_step, t_step);
+    }
+  } else {
+    for (auto j = geometric_cell_of_age(t_ref - changes.front().t, t_step, cell_growth); j >= 0; --j) {
+      auto a = t_ref - geometric_cell_age_bound(j + 1, t_step, cell_growth);
+      auto b = t_ref - geometric_cell_age_bound(j, t_step, cell_growth);
+      f(a, b, b - a);
+    }
+  }
+}
+
+auto check_grid(double t_step, double cell_growth) -> void {
+  if (not (t_step > 0.0)) {
+    throw std::invalid_argument(absl::StrFormat("Coalescent grid cell width must be positive, not %g", t_step));
+  }
+  if (not (cell_growth >= 1.0 && std::isfinite(cell_growth))) {
+    throw std::invalid_argument(absl::StrFormat(
+        "Coalescent grid cell growth ratio must be finite and at least 1, not %g", cell_growth));
+  }
+}
+
 }  // namespace
+
+auto geometric_cell_age_bound(int j, double w0, double r) -> double {
+  if (j <= 0) { return w0 * j; }
+  return w0 * std::expm1(j * std::log(r)) / (r - 1.0);
+}
+
+auto geometric_cell_of_age(double age, double w0, double r) -> int {
+  if (age < 0.0) {
+    auto j = static_cast<int>(std::floor(age / w0));
+    while (geometric_cell_age_bound(j + 1, w0, r) <= age) { ++j; }
+    while (geometric_cell_age_bound(j, w0, r) > age) { --j; }
+    return j;
+  }
+  auto j = static_cast<int>(std::floor(std::log1p(age * (r - 1.0) / w0) / std::log(r)));
+  // Make the index agree with the bounds as they are computed, whatever the rounding of the logarithms
+  while (geometric_cell_age_bound(j + 1, w0, r) <= age) { ++j; }
+  while (j > 0 && geometric_cell_age_bound(j, w0, r) > age) { --j; }
+  return j;
+}
 
 auto coalescent_event_times_of(const Phylo_tree& tree) -> Coalescent_event_times {
   auto result = Coalescent_event_times{};
@@ -109,32 +156,28 @@ auto calc_coalescent_grid_excess(
     const Coalescent_event_times& events,
     const Pop_model& pop_model,
     double t_ref,
-    double t_step)
+    double t_step,
+    double cell_growth)
     -> Coalescent_grid_excess {
 
-  if (not (t_step > 0.0)) {
-    throw std::invalid_argument(absl::StrFormat("Coalescent grid cell width must be positive, not %g", t_step));
-  }
+  check_grid(t_step, cell_growth);
 
   auto result = Coalescent_grid_excess{.t_step = t_step};
   auto changes = merged_lineage_changes(events);
   if (changes.empty()) { return result; }
 
-  auto first_cell = first_cell_of(changes, t_ref, t_step);
-  result.num_cells = static_cast<int>(-first_cell);
-
   auto next_change = std::size_t{0};
   auto k = 1;  // Above the root there is one lineage, and it coalesces with nothing
-  for (auto cell = first_cell; cell < 0; ++cell) {
-    auto a = t_ref + static_cast<double>(cell) * t_step;
-    auto m = cell_moments(changes, next_change, k, pop_model, a, a + t_step);
+  for_each_cell(changes, t_ref, t_step, cell_growth, [&](double a, double b, double width) {
+    ++result.num_cells;
+    auto m = cell_moments(changes, next_change, k, pop_model, a, b);
     if (not (m.popsize_bar > 0.0) || not std::isfinite(m.exact_integral)
         || not std::isfinite(m.intensity)) {
       ++result.num_degenerate_cells;
-      continue;
+      return;
     }
 
-    auto cells_c = 0.5 * t_step * (m.kbar * m.kbar - m.kbar) / m.popsize_bar;
+    auto cells_c = 0.5 * width * (m.kbar * m.kbar - m.kbar) / m.popsize_bar;
     auto exact_c = 0.5 * m.exact_integral;
     auto cell_excess = exact_c - cells_c;  // log P = -integral, so the excess flips the sign
 
@@ -144,7 +187,7 @@ auto calc_coalescent_grid_excess(
       result.worst_cell_excess = cell_excess;
       result.worst_cell_t_lo = a;
     }
-  }
+  });
 
   return result;
 }
@@ -177,12 +220,11 @@ auto calc_cell_coalescent_log_prior(
     const Coalescent_event_times& events,
     const Pop_model& pop_model,
     double t_ref,
-    double t_step)
+    double t_step,
+    double cell_growth)
     -> double {
 
-  if (not (t_step > 0.0)) {
-    throw std::invalid_argument(absl::StrFormat("Coalescent grid cell width must be positive, not %g", t_step));
-  }
+  check_grid(t_step, cell_growth);
 
   auto changes = merged_lineage_changes(events);
   auto result = 0.0;
@@ -193,12 +235,11 @@ auto calc_cell_coalescent_log_prior(
 
   auto next_change = std::size_t{0};
   auto k = 1;
-  for (auto cell = first_cell_of(changes, t_ref, t_step); cell < 0; ++cell) {
-    auto a = t_ref + static_cast<double>(cell) * t_step;
-    auto m = cell_moments(changes, next_change, k, pop_model, a, a + t_step);
+  for_each_cell(changes, t_ref, t_step, cell_growth, [&](double a, double b, double width) {
+    auto m = cell_moments(changes, next_change, k, pop_model, a, b);
     auto popsize_bar = m.popsize_bar > 0.0 ? m.popsize_bar : k_popsize_bar_floor;
-    result -= 0.5 * t_step * (m.kbar * m.kbar - m.kbar) / popsize_bar;
-  }
+    result -= 0.5 * width * (m.kbar * m.kbar - m.kbar) / popsize_bar;
+  });
   return result;
 }
 

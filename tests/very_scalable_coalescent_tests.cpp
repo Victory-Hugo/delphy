@@ -343,4 +343,82 @@ TEST(Very_scalable_coalescent_test, the_partition_stencil_depends_on_the_topolog
   EXPECT_GT(num_nonempty, 3);  // the comparison is not vacuous
 }
 
+using namespace Very_scalable_coalescent_prior;
+
+// On a geometric grid every cell term carries its own width w_c in place of t_step, including the variance of the
+// auxiliary variables, sigma_c^2 = N_c / (m w_c)
+TEST(Very_scalable_coalescent_test, on_a_geometric_grid_the_part_priors_add_up_to_the_cell_prior_times_the_auxiliary_density) {
+  auto pop_model = std::make_shared<Exp_pop_model>(0.0, 400.0, 0.002, 0.0);
+  auto t_ref = 0.0;
+  auto w0 = 2.5;
+  auto r = 1.7;
+  auto num_cells = 4;
+  auto num_parts = 3;
+
+  auto tree = Phylo_tree{1};
+  tree.at(0).children = {};
+  tree.at(0).t = t_ref;
+
+  auto width = std::vector<double>{};
+  auto popsize_bar = std::vector<double>{};
+  for (auto c = 0; c != num_cells; ++c) {
+    auto lo = cell_lbound(c, t_ref, w0, r), hi = cell_ubound(c, t_ref, w0, r);
+    EXPECT_NEAR(hi - lo, w0 * std::pow(r, c), 1e-12);
+    EXPECT_EQ(cell_width(c, w0, r), hi - lo);
+    width.push_back(hi - lo);
+    popsize_bar.push_back(pop_model->pop_integral(lo, hi) / width[c]);
+  }
+  auto num_active_parts = std::vector<int>(num_cells, num_parts);
+
+  auto prng = std::mt19937{778};
+  auto uniform = [&](double lo, double hi) { return std::uniform_real_distribution<double>{lo, hi}(prng); };
+  auto z = std::vector<std::vector<double>>(num_parts, std::vector<double>(num_cells));
+  auto z_bar = std::vector<double>(num_cells, 0.0);
+  for (auto p = 0; p != num_parts; ++p) {
+    for (auto c = 0; c != num_cells; ++c) { z[p][c] = uniform(-15.0, 15.0); z_bar[c] += z[p][c]; }
+  }
+
+  auto previous_difference = std::optional<double>{};
+  for (auto trial = 0; trial != 6; ++trial) {
+    auto k = std::vector<std::vector<double>>(num_parts, std::vector<double>(num_cells));
+    for (auto p = 0; p != num_parts; ++p) {
+      for (auto c = 0; c != num_cells; ++c) { k[p][c] = uniform(0.0, 40.0); }
+    }
+    auto sum_of_parts = 0.0;
+    for (auto p = 0; p != num_parts; ++p) {
+      auto part = Very_scalable_coalescent_prior_part{
+          pop_model, tree, prng, p == 0, t_ref, w0, k[p], z[p], z_bar, popsize_bar, num_active_parts, r};
+      sum_of_parts += part.calc_partial_log_prior();
+    }
+    auto expected = 0.0;
+    auto z_only = 0.0;
+    for (auto c = 0; c != num_cells; ++c) {
+      auto K = 0.0;
+      for (auto p = 0; p != num_parts; ++p) { K += k[p][c]; }
+      auto m = static_cast<double>(num_parts);
+      auto s2 = popsize_bar[c] / (m * width[c]);
+      expected += -width[c] * K * (K - 1) / (2 * popsize_bar[c]);
+      for (auto p = 0; p != num_parts; ++p) {
+        expected += -std::pow(z[p][c] - k[p][c] + K / m, 2) / (2 * s2);
+        z_only += (m * width[c] / (2 * popsize_bar[c])) * z[p][c] * z[p][c];
+      }
+    }
+    EXPECT_NEAR(sum_of_parts, expected + z_only, 1e-8 * (1.0 + std::abs(sum_of_parts))) << "trial " << trial;
+    if (previous_difference) { EXPECT_NEAR(sum_of_parts - expected, *previous_difference, 1e-8 * (1.0 + std::abs(z_only))); }
+    previous_difference = sum_of_parts - expected;
+  }
+}
+
+TEST(Very_scalable_coalescent_test, geometric_intervals_spread_over_the_cells_they_cross) {
+  auto t_ref = 10.0, w0 = 1.0, r = 2.0;  // ages [0,1), [1,3), [3,7), [7,15)
+  auto k = std::vector<double>(4, 0.0);
+  add_interval(t_ref - 0.5, t_ref - 11.0, +1.0, k, t_ref, w0, r);
+  EXPECT_NEAR(k[0], 0.5, 1e-12);
+  EXPECT_NEAR(k[1], 1.0, 1e-12);
+  EXPECT_NEAR(k[2], 1.0, 1e-12);
+  EXPECT_NEAR(k[3], 4.0 / 8.0, 1e-12);
+  EXPECT_EQ(cell_for(t_ref - 3.0, t_ref, w0, r), 2);
+  EXPECT_EQ(cell_for(t_ref - 2.999, t_ref, w0, r), 1);
+}
+
 }  // namespace delphy

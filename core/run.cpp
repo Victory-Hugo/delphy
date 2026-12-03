@@ -327,6 +327,32 @@ auto pop_model_supports_exact_correction(const Pop_model& pop_model) -> bool {
       || typeid(pop_model) == typeid(Const_pop_model);
 }
 
+auto pop_model_is_skygrid(const Pop_model& pop_model) -> bool {
+  return typeid(pop_model) == typeid(Skygrid_pop_model);
+}
+
+auto Run::set_coal_prior_cell_growth(double cell_growth) -> void {
+  if (not (cell_growth >= 1.0 && std::isfinite(cell_growth))) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The coalescent grid's cell growth ratio must be finite and at least 1, not %g", cell_growth));
+  }
+  if (cell_growth != 1.0) {
+    if (not (coal_prior_fixed_t_step_ > 0.0)) {
+      throw std::invalid_argument("A geometric coalescent grid needs the grid pinned (a fixed width for its youngest cell)");
+    }
+    if (pop_model_is_skygrid(*pop_model_)) {
+      throw std::invalid_argument("A geometric coalescent grid is not supported with the Skygrid population model");
+    }
+    if (coal_prior_grid_tolerance_ > 0.0) {
+      throw std::invalid_argument("A geometric coalescent grid cannot be combined with a grid tolerance");
+    }
+  }
+  if (cell_growth == coalescent_prior_.cell_growth()) { return; }
+  coalescent_prior_.reset(coalescent_prior_.t_step(), cell_growth);
+  log_coalescent_prior_ = calc_cur_log_coalescent_prior();
+  invalidate_derived_quantities();
+}
+
 auto Run::set_exact_coalescent_correction(bool enabled) -> void {
   if (enabled) {
     auto refuse = [](const std::string& why) {
@@ -708,7 +734,8 @@ auto Run::reset_very_scalable_coalescent_parts() -> void {
       tree_partition_.root_part_index(),
       pop_model_,
       subbitgens_,
-      coalescent_prior_.t_step()  // NOTE: This picks up any changes to t_step midway
+      coalescent_prior_.t_step(),  // NOTE: This picks up any changes to t_step midway
+      coalescent_prior_.cell_growth()
   );
   for (auto i = 0; i != std::ssize(phylo_subtrees); ++i) {
     subruns_[i].set_coalescent_prior_part(&coalescent_prior_parts_[i]);
@@ -733,7 +760,8 @@ auto Run::set_coalescent_prior_t_step(double t_step) -> void {
 
 auto Run::calc_coal_prior_grid_excess() const -> Coalescent_grid_excess {
   return calc_coalescent_grid_excess(
-      coalescent_event_times_of(tree_), *pop_model_, t_max_tip(), coalescent_prior_.t_step());
+      coalescent_event_times_of(tree_), *pop_model_, t_max_tip(), coalescent_prior_.t_step(),
+      coalescent_prior_.cell_growth());
 }
 
 auto Run::retarget_coal_prior_grid() -> Coalescent_grid_excess {
@@ -741,6 +769,9 @@ auto Run::retarget_coal_prior_grid() -> Coalescent_grid_excess {
     throw std::invalid_argument(
         "The coalescent grid cannot be retargeted from the sampled state while the exact coalescent correction is on; "
         "the grid must stay pinned");
+  }
+  if (coalescent_prior_.cell_growth() != 1.0) {
+    throw std::invalid_argument("A geometric coalescent grid cannot be retargeted from the sampled state");
   }
   auto events = coalescent_event_times_of(tree_);
   auto t_ref = t_max_tip();
@@ -1729,7 +1760,11 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   {
     auto scaled = [&](double t) { return t_ref - s * (t_ref - t); };
     auto valid = std::isfinite(s) && s > 0.0
-        && s * (t_ref - tree_.at_root().t) <= coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_);
+        && s * (t_ref - tree_.at_root().t)
+               <= (coalescent_prior_.cell_growth() != 1.0
+                   ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_,
+                                              coalescent_prior_.cell_growth())
+                   : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_));
     for (const auto& node : index_order_traversal(tree_)) {
       if (not valid) { break; }
       const auto& n = tree_.at(node);

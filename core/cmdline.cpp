@@ -367,6 +367,14 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "(the cell prior on that grid) instead of a target that depends on the current tree span.  "
        "Incompatible with --v0-coal-prior-grid-tolerance.  The default of 0 keeps the retargeting rules.",
        cxxopts::value<double>()->default_value("0.0"))
+      ("v0-coal-prior-cell-growth",
+       "Make the pinned coalescent grid geometric: the youngest cell, which ends at the latest sample, is "
+       "--v0-coal-prior-fixed-t-step years wide, and every older cell this many times wider than the next "
+       "younger one.  Cells are then narrow where many lineages coalesce and wide where few remain, which "
+       "shrinks the cell prior's departure from the exact Kingman density at a given number of cells.  The grid "
+       "depends only on the sample times and these two numbers.  Needs --v0-coal-prior-fixed-t-step; not "
+       "available with the Skygrid model.  See doc/extended/geometric_grid.md.  The default of 1 is the uniform grid.",
+       cxxopts::value<double>()->default_value("1.0"))
       ("v0-log-coal-exact-delta",
        "Append the diagnostic column coalExactDelta to the .log file: log P_exact - log P_cells of the logged "
        "genealogy, the exact Kingman density minus the cell prior on the current coalescent grid, whether or not "
@@ -2290,6 +2298,15 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       if (fixed_t_step_years > 0.0) {
         run->set_coal_prior_fixed_t_step(fixed_t_step_years * 365.0);
       }
+      auto cell_growth = opts["v0-coal-prior-cell-growth"].as<double>();
+      if (cell_growth != 1.0) {
+        try {
+          run->set_coal_prior_cell_growth(cell_growth);
+        } catch (const std::invalid_argument& e) {
+          std::cerr << "ERROR: --v0-coal-prior-cell-growth: " << e.what() << "\n";
+          std::exit(EXIT_FAILURE);
+        }
+      }
 
       if (grid_tolerance > 0.0) {
         auto chosen = run->retarget_coal_prior_grid();
@@ -2311,9 +2328,16 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
 
       if (human_mode && grid_tolerance == 0.0) {
         auto measured = run->calc_coal_prior_grid_excess();
-        std::cerr << absl::StreamFormat(
-            "Coalescent prior grid: %d cells of %.6g years; discretization excess %.4g nats\n",
-            measured.num_cells, measured.t_step / 365.0, measured.excess);
+        if (run->coal_prior_cell_growth() != 1.0) {
+          std::cerr << absl::StreamFormat(
+              "Coalescent prior grid: %d geometric cells, the youngest %.6g years wide, growth ratio %.6g; "
+              "discretization excess %.4g nats\n",
+              measured.num_cells, measured.t_step / 365.0, run->coal_prior_cell_growth(), measured.excess);
+        } else {
+          std::cerr << absl::StreamFormat(
+              "Coalescent prior grid: %d cells of %.6g years; discretization excess %.4g nats\n",
+              measured.num_cells, measured.t_step / 365.0, measured.excess);
+        }
         report_degenerate_cells(measured);
         if (measured.excess > 1.0) {
           std::cerr << absl::StreamFormat(

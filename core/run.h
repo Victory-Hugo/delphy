@@ -31,6 +31,7 @@ namespace delphy {
 // (`skygrid_tau_move`, `skygrid_gammas_zero_mode_gibbs_move`, `skygrid_gammas_hmc_move`).  A constant
 // population has no free parameter, so it is covered too.
 auto pop_model_supports_exact_correction(const Pop_model& pop_model) -> bool;
+auto pop_model_is_skygrid(const Pop_model& pop_model) -> bool;
 
 // Wall time of the stages of `Run::do_mcmc_steps`, collected only while `Run::set_timing_enabled(true)`.
 // `local_moves` is the wall time of the (possibly parallel) local batches; `moves` sums the time every part
@@ -113,9 +114,21 @@ class Run {
           "The exact coalescent correction requires a pinned coalescent prior grid; "
           "disable the correction before releasing the grid");
     }
+    if (coal_prior_cell_growth() != 1.0 && not (t_step > 0.0)) {
+      throw std::invalid_argument(
+          "A geometric coalescent grid must stay pinned; set the cell growth ratio back to 1 before releasing the grid");
+    }
     coal_prior_fixed_t_step_ = t_step;
     if (t_step > 0.0) { set_coalescent_prior_t_step(t_step); }
   }
+
+  // Growth ratio of the coalescent grid's cells into the past (`geometric_cell_age_bound` in coalescent_grid.h): the
+  // youngest cell, which ends at the latest tip time, is `coal_prior_fixed_t_step()` wide and every older cell this many
+  // times wider than the next younger one.  1, the default, is the uniform grid.  A ratio above 1 needs the grid
+  // pinned, and is refused with the Skygrid model, whose moves read the uniform cells directly.  The grid is a fixed
+  // function of the tip times and these two numbers, so the target does not depend on the sampled state.
+  auto coal_prior_cell_growth() const -> double { return coalescent_prior_.cell_growth(); }
+  auto set_coal_prior_cell_growth(double cell_growth) -> void;
 
   // Exact Kingman coalescent prior through a whole-batch Metropolis-Hastings correction (experimental; off by default).
   // The partitioned sampler targets the cell prior P_cell on the coalescent grid.  With the correction on, every batch of
@@ -287,6 +300,9 @@ class Run {
     if (exact_coalescent_correction_ && not pop_model_supports_exact_correction(*pop_model)) {
       throw std::invalid_argument(
           "The exact coalescent correction supports only the exponential and Skygrid population models");
+    }
+    if (coal_prior_cell_growth() != 1.0 && pop_model_is_skygrid(*pop_model)) {
+      throw std::invalid_argument("A geometric coalescent grid is not supported with the Skygrid population model");
     }
     pop_model_ = std::move(pop_model);
     coalescent_prior_.pop_model_changed(pop_model_);

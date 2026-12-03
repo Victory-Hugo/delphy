@@ -376,6 +376,10 @@ auto run_to_api_params(const Run& run) -> flatbuffers::DetachedBuffer {
     params_builder.add_site_partition_rate_prior_concentration(run.site_partition_rate_prior_concentration());
   }
 
+  if (run.coal_prior_cell_growth() != 1.0) {
+    if (not opt_in_features) { params_builder.add_coal_prior_fixed_t_step(run.coal_prior_fixed_t_step()); }
+    params_builder.add_coal_prior_cell_growth(run.coal_prior_cell_growth());
+  }
   if (opt_in_features) {
     params_builder.add_exact_coalescent_correction(run.exact_coalescent_correction());
     params_builder.add_coal_prior_fixed_t_step(run.coal_prior_fixed_t_step());
@@ -577,6 +581,13 @@ auto apply_api_params_to_run(const uint8_t* params_fb, Run& run) -> void {
 
   // Opt-in sampler features.  Anything the restored configuration cannot support is refused by the setters (std::invalid_argument),
   // never replaced by an approximation.
+  if (api_params->coal_prior_cell_growth() != 1.0) {
+    if (not (api_params->coal_prior_fixed_t_step() > 0.0)) {
+      throw std::invalid_argument("The file asks for a geometric coalescent grid but does not give its youngest cell's width");
+    }
+    run.set_coal_prior_fixed_t_step(api_params->coal_prior_fixed_t_step());
+    run.set_coal_prior_cell_growth(api_params->coal_prior_cell_growth());
+  }
   if (api_params->exact_coalescent_correction()) {
     if (not (api_params->coal_prior_fixed_t_step() > 0.0)) {
       throw std::invalid_argument("The file asks for the exact coalescent correction but does not give the pinned grid width");

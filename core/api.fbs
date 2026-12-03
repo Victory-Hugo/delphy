@@ -200,6 +200,10 @@ table Params {
   subst_class_rates: [float64] (id: 64);
   subst_exchangeability_prior: [float64] (id: 65);  // log mean (transitions), log mean (other), sd
 
+  // Growth ratio of the cells of the pinned coalescent grid (doc/extended/geometric_grid.md); the youngest cell is
+  // coal_prior_fixed_t_step wide.  1, and every file written before this field existed, means the uniform grid.
+  coal_prior_cell_growth: float64 = 1.0 (id: 66);
+
   // Mpox hack
   mpox_hack_enabled: bool = false (id: 22);  // If true, use Andrew Rambaut's approximate APOBEC-aware model (see run.h)
   mpox_mu: float64 = 0.0 (id: 23);           // Rate of polymerase-induced mutations [muts/site/day, >0]

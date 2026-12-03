@@ -1,8 +1,13 @@
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iostream>
+#include <limits>
 #include <string>
 #include <random>
+
+#include "absl/strings/str_format.h"
 
 #include "coalescent.h"
 #include "coalescent_grid.h"
@@ -47,12 +52,14 @@ auto kingman_events(int num_tips, double pop, double t_ref, uint32_t seed) -> Co
 auto cell_log_prior(const Coalescent_event_times& events,
                     std::shared_ptr<const Pop_model> pop_model,
                     double t_ref,
-                    double t_step)
+                    double t_step,
+                    double cell_growth = 1.0)
     -> double {
   auto num_tips = std::ssize(events.tip_times);
   auto num_coalescences = std::ssize(events.coalescence_times);
   auto prior = Scalable_coalescent_prior{pop_model, static_cast<Node_index>(num_tips + num_coalescences),
                                          t_ref, t_step};
+  if (cell_growth != 1.0) { prior.reset(t_step, cell_growth); }
   for (auto i = 0; i != num_coalescences; ++i) { prior.mark_as_coalescence(i); }
   for (auto i = num_coalescences; i != num_coalescences + num_tips; ++i) { prior.mark_as_tip(i); }
   for (auto i = 0; i != num_coalescences; ++i) {
@@ -505,6 +512,135 @@ TEST(Coalescent_grid_test, the_exact_prior_does_not_overflow_the_pair_count_at_t
           << "Coalescent_prior::calc_log_prior, tips=" << num_tips << " exponential=" << exponential;
     }
   }
+}
+
+// Geometric cells
+// ===============
+
+namespace {
+
+// Youngest cell width and growth ratio of a geometric grid of `cells` cells over `span`, starting at width a0 (r - 1)
+// as in doc/extended/geometric_grid.md
+auto geometric_grid_for(double span, int cells, double a0) -> std::pair<double, double> {
+  auto r = std::exp(std::log1p(span / a0) / cells);
+  return {a0 * (r - 1.0), r};
+}
+
+}  // namespace
+
+TEST(Geometric_grid_test, every_age_falls_in_the_cell_whose_bounds_hold_it) {
+  auto prng = std::mt19937{5};
+  for (auto [w0, r] : std::vector<std::pair<double, double>>{{1.0, 1.5}, {3.7, 1.0001}, {80.0 * k_year, 1.002},
+                                                             {0.25, 2.0}}) {
+    EXPECT_EQ(geometric_cell_age_bound(0, w0, r), 0.0);
+    EXPECT_DOUBLE_EQ(geometric_cell_age_bound(1, w0, r), w0);
+    EXPECT_DOUBLE_EQ(geometric_cell_age_bound(-3, w0, r), -3 * w0);
+    for (auto j = 1; j != 200; ++j) {
+      auto width = geometric_cell_age_bound(j + 1, w0, r) - geometric_cell_age_bound(j, w0, r);
+      auto previous = geometric_cell_age_bound(j, w0, r) - geometric_cell_age_bound(j - 1, w0, r);
+      EXPECT_NEAR(width / previous, r, 1e-9 * r) << "w0=" << w0 << " r=" << r << " j=" << j;
+      // A bound belongs to the cell that starts there
+      EXPECT_EQ(geometric_cell_of_age(geometric_cell_age_bound(j, w0, r), w0, r), j);
+    }
+    auto top = geometric_cell_age_bound(5000, w0, r);
+    for (auto i = 0; i != 20000; ++i) {
+      auto age = std::uniform_real_distribution<double>{-10.0 * w0, std::min(top, 1e12)}(prng);
+      auto j = geometric_cell_of_age(age, w0, r);
+      EXPECT_LE(geometric_cell_age_bound(j, w0, r), age);
+      EXPECT_LT(age, geometric_cell_age_bound(j + 1, w0, r));
+    }
+  }
+}
+
+TEST(Geometric_grid_test, the_production_cell_prior_agrees_with_the_standalone_one) {
+  for (const auto& [name, pop_model] : all_pop_models()) {
+    for (auto num_tips : {2, 20, 300}) {
+      auto events = kingman_events(num_tips, 75'000 * k_year, 0.0, 777u + num_tips);
+      auto span = -*std::ranges::min_element(events.coalescence_times);
+      for (auto num_cells : {5, 60, 700}) {
+        auto [w0, r] = geometric_grid_for(span * 1.001, num_cells, 2.0 * 75'000 * k_year / num_tips);
+        auto production = cell_log_prior(events, pop_model, 0.0, w0, r);
+        auto standalone = calc_cell_coalescent_log_prior(events, *pop_model, 0.0, w0, r);
+        EXPECT_NEAR(production, standalone, 1e-6 + 1e-10 * std::abs(standalone))
+            << name << " num_tips=" << num_tips << " num_cells=" << num_cells;
+        auto exact = calc_exact_coalescent_log_prior(events, *pop_model);
+        auto measured = calc_coalescent_grid_excess(events, *pop_model, 0.0, w0, r);
+        EXPECT_NEAR(production - exact, measured.excess, 1e-6 + 1e-9 * std::abs(exact)) << name;
+        EXPECT_GE(measured.variance_term, 0.0);
+      }
+    }
+  }
+}
+
+// A hand calculation: two tips at 0, one coalescence, constant N, cells [0, 1), [1, 3), [3, 7) of ages (w0 = 1, r = 2)
+TEST(Geometric_grid_test, the_cell_prior_matches_a_hand_calculation) {
+  auto n = 5.0;
+  auto pop = std::make_shared<Const_pop_model>(n);
+  auto events = Coalescent_event_times{.tip_times = {0.0, 0.0}, .coalescence_times = {-4.0}};
+  // k = 2 on ages [0, 4): cells 0 and 1 hold k = 2 throughout; cell 2 holds k = 2 on [3, 4) and 1 on [4, 7)
+  auto kbar2 = (2.0 * 1.0 + 1.0 * 3.0) / 4.0;
+  auto expected = -(1.0 * 2.0 * 1.0 / (2 * n) + 2.0 * 2.0 * 1.0 / (2 * n) + 4.0 * kbar2 * (kbar2 - 1.0) / (2 * n))
+                  - std::log(n);
+  EXPECT_NEAR(calc_cell_coalescent_log_prior(events, *pop, 0.0, 1.0, 2.0), expected, 1e-12);
+  EXPECT_NEAR(cell_log_prior(events, pop, 0.0, 1.0, 2.0), expected, 1e-12);
+}
+
+TEST(Geometric_grid_test, the_delta_of_a_coalescence_move_is_the_difference_of_two_full_evaluations) {
+  auto prng = std::mt19937{11};
+  for (const auto& [name, pop_model] : all_pop_models()) {
+    auto events = kingman_events(40, 75'000 * k_year, 0.0, 99u);
+    auto span = -*std::ranges::min_element(events.coalescence_times);
+    auto [w0, r] = geometric_grid_for(span, 50, 2.0 * 75'000 * k_year / 40);
+    auto num_tips = std::ssize(events.tip_times), num_coal = std::ssize(events.coalescence_times);
+    auto prior = Scalable_coalescent_prior{pop_model, static_cast<Node_index>(num_tips + num_coal), 0.0, w0};
+    prior.reset(w0, r);
+    for (auto i = 0; i != num_coal; ++i) { prior.mark_as_coalescence(i); }
+    for (auto i = num_coal; i != num_coal + num_tips; ++i) { prior.mark_as_tip(i); }
+    for (auto i = 0; i != num_coal; ++i) { prior.displace_coalescence(i, events.coalescence_times[i]); }
+    for (auto i = 0; i != num_tips; ++i) { prior.displace_tip(num_coal + i, 0.0); }
+    for (auto trial = 0; trial != 200; ++trial) {
+      auto i = std::uniform_int_distribution<int>{0, static_cast<int>(num_coal) - 1}(prng);
+      auto old_t = events.coalescence_times[i];
+      auto new_t = old_t * std::exp(std::normal_distribution<double>{0.0, 0.3}(prng));  // may leave the grid
+      auto before = prior.calc_log_prior();
+      auto delta = prior.calc_delta_log_prior_after_displace_coalescence(i, new_t);
+      prior.displace_coalescence(i, new_t);
+      auto after = prior.calc_log_prior();
+      EXPECT_NEAR(delta, after - before, 1e-7 * (1.0 + std::abs(before))) << name << " trial " << trial;
+      if (trial % 2 == 0) { prior.displace_coalescence(i, old_t); } else { events.coalescence_times[i] = new_t; }
+    }
+  }
+}
+
+// The Python study of doc/extended/geometric_grid.md in miniature: same cells, constant population, same-date tips
+TEST(Geometric_grid_test, a_geometric_grid_has_a_far_smaller_excess_than_a_uniform_one_with_as_many_cells) {
+  auto pop = const_pop_model();
+  for (auto num_tips : {100, 1'000, 10'000}) {
+    auto events = kingman_events(num_tips, 75'000 * k_year, 0.0, 4242u + num_tips);
+    auto span = -*std::ranges::min_element(events.coalescence_times) * 1.0000001;
+    for (auto cells : {400, 4'000}) {
+      auto uniform = calc_coalescent_grid_excess(events, *pop, 0.0, span / cells);
+      auto [w0, r] = geometric_grid_for(span, cells, 2.0 * 75'000 * k_year / num_tips);
+      auto geometric = calc_coalescent_grid_excess(events, *pop, 0.0, w0, r);
+      std::cerr << absl::StreamFormat("GEOMETRIC-GRID %d tips, %d cells: excess uniform %.4g, geometric %.4g nats\n",
+                                      num_tips, cells, uniform.excess, geometric.excess);
+      EXPECT_GE(geometric.excess, 0.0);  // constant population: the excess is the variance term
+      EXPECT_LT(geometric.excess, uniform.excess) << num_tips << " tips, " << cells << " cells";
+      if (num_tips >= 1'000) {
+        EXPECT_LT(geometric.excess, 0.01 * uniform.excess) << num_tips << " tips, " << cells << " cells";
+      }
+      EXPECT_NEAR(geometric.num_cells, cells, 1);
+    }
+  }
+}
+
+TEST(Geometric_grid_test, invalid_growth_ratios_are_refused) {
+  auto events = kingman_events(5, 75'000 * k_year, 0.0, 1u);
+  auto pop = const_pop_model();
+  EXPECT_THROW(calc_cell_coalescent_log_prior(events, *pop, 0.0, 1.0, 0.9), std::invalid_argument);
+  EXPECT_THROW(calc_coalescent_grid_excess(events, *pop, 0.0, 1.0, std::numeric_limits<double>::infinity()),
+               std::invalid_argument);
+  EXPECT_THROW(calc_coalescent_grid_excess(events, *pop, 0.0, 0.0, 1.5), std::invalid_argument);
 }
 
 }  // namespace delphy

@@ -130,6 +130,7 @@ auto summarize(const Phylo_tree& tree) -> Summary {
 struct Chain_config {
   std::shared_ptr<Pop_model> pop = {};
   double t_step = 0.0;
+  double cell_growth = 1.0;             // geometric grid when above 1; `t_step` is then the youngest cell
   bool correct = true;
   bool topology = true;
   int parts = 1;
@@ -164,6 +165,7 @@ auto make_run(ctpl::thread_pool& pool, const Phylo_tree& tree, uint32_t seed, co
   run->set_local_moves_per_global_move(c.batch);
   run->set_topology_moves_enabled(c.topology);
   run->set_coal_prior_fixed_t_step(c.t_step);
+  if (c.cell_growth != 1.0) { run->set_coal_prior_cell_growth(c.cell_growth); }
   if (not c.calibrations.empty()) { run->set_calibrations(c.calibrations); }
   if (c.correct) { run->set_exact_coalescent_correction(true); }
   return run;
@@ -1520,6 +1522,212 @@ TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_
     mcmc_age.push_back(-run->tree().at(ref_mrca(run->tree(), cals[1].taxa).first).t);
   }
   EXPECT_GT(std::abs(z_of_means(mcmc_age, ref_age)), 6.0);
+}
+
+// Geometric coalescent grid
+// =========================
+
+namespace {
+
+// Draws from the cell prior on the grid of `c` by sampling-importance-resampling of exact draws, with weights
+// P_cell / P_exact computed by the standalone functions of coalescent_grid.h (not by the sampler's classes)
+auto log_cell_weight(const Phylo_tree& tree, const Chain_config& c) -> double {
+  auto events = coalescent_event_times_of(tree);
+  auto t_ref = *std::ranges::max_element(events.tip_times);
+  return calc_cell_coalescent_log_prior(events, *c.pop, t_ref, c.t_step, c.cell_growth)
+      - calc_exact_coalescent_log_prior(events, *c.pop);
+}
+
+auto ref_cell_prior_draw(const std::vector<double>& tip_times, const Chain_config& c, std::mt19937_64& g,
+                         int pool_size) -> Phylo_tree {
+  auto trees = std::vector<Phylo_tree>{};
+  auto log_w = std::vector<double>{};
+  for (auto i = 0; i != pool_size; ++i) {
+    trees.push_back(ref_kingman_tree(tip_times, *c.pop, g));
+    log_w.push_back(log_cell_weight(trees.back(), c));
+  }
+  auto top = *std::ranges::max_element(log_w);
+  auto w = std::vector<double>{};
+  for (auto x : log_w) { w.push_back(std::exp(x - top)); }
+  auto pick = std::discrete_distribution<int>{w.begin(), w.end()}(g);
+  return trees[pick];
+}
+
+// Self-normalized importance estimate of the mean of `f` under the cell prior, and its variance
+auto weighted_mean(const std::vector<double>& x, const std::vector<double>& log_w) -> std::pair<double, double> {
+  auto top = *std::ranges::max_element(log_w);
+  auto sw = 0.0, swx = 0.0;
+  for (auto i = 0; i != std::ssize(x); ++i) { auto w = std::exp(log_w[i] - top); sw += w; swx += w * x[i]; }
+  auto m = swx / sw;
+  auto v = 0.0;
+  for (auto i = 0; i != std::ssize(x); ++i) {
+    auto w = std::exp(log_w[i] - top) / sw;
+    v += w * w * (x[i] - m) * (x[i] - m);
+  }
+  return {m, v};
+}
+
+struct Cell_prior_check {
+  double z_root_vs_cells;
+  double z_first_vs_cells;
+  double z_root_vs_exact;
+  double z_first_vs_exact;
+  double reference_ess;
+};
+
+// Chains without the correction, started from (approximate) draws of the cell prior on the geometric grid; their
+// endpoints are compared with an importance-weighted reference of the same cell prior, and with the exact prior
+auto run_cell_prior_check(int chains, int iterations, const std::vector<double>& tips, const Chain_config& c,
+                          uint64_t seed, int threads) -> Cell_prior_check {
+  auto pool = ctpl::thread_pool{threads};
+  auto g = std::mt19937_64{seed};
+  auto ref_root = std::vector<double>{}, ref_first = std::vector<double>{}, log_w = std::vector<double>{};
+  for (auto i = 0; i != 20 * chains; ++i) {
+    auto tree = ref_kingman_tree(tips, *c.pop, g);
+    auto s = summarize(tree);
+    ref_root.push_back(s.root_age);
+    ref_first.push_back(s.first_age);
+    log_w.push_back(log_cell_weight(tree, c));
+  }
+  auto mcmc_root = std::vector<double>{}, mcmc_first = std::vector<double>{};
+  for (auto i = 0; i != chains; ++i) {
+    auto run = make_run(pool, ref_cell_prior_draw(tips, c, g, 50), static_cast<uint32_t>(g()), c);
+    for (auto it = 0; it != iterations; ++it) { run->do_mcmc_steps(c.batch); }
+    auto end = summarize(run->tree());
+    mcmc_root.push_back(end.root_age);
+    mcmc_first.push_back(end.first_age);
+  }
+  auto z_weighted = [&](const std::vector<double>& mcmc, const std::vector<double>& ref) {
+    auto [m, v] = weighted_mean(ref, log_w);
+    auto mm = 0.0; for (auto x : mcmc) { mm += x; } mm /= std::ssize(mcmc);
+    auto vm = 0.0; for (auto x : mcmc) { vm += (x - mm) * (x - mm); } vm /= (std::ssize(mcmc) - 1) * std::ssize(mcmc);
+    return (mm - m) / std::sqrt(vm + v);
+  };
+  auto top = *std::ranges::max_element(log_w);
+  auto sw = 0.0, sw2 = 0.0;
+  for (auto x : log_w) { auto w = std::exp(x - top); sw += w; sw2 += w * w; }
+  return {z_weighted(mcmc_root, ref_root), z_weighted(mcmc_first, ref_first), z_of_means(mcmc_root, ref_root),
+          z_of_means(mcmc_first, ref_first), sw * sw / sw2};
+}
+
+}  // namespace
+
+TEST(Geometric_grid_run_test, unsupported_combinations_are_refused) {
+  auto pool = ctpl::thread_pool{1};
+  auto g = std::mt19937_64{1};
+  auto tree = ref_kingman_tree({0.0, 0.0, 0.0, -100.0}, Const_pop_model{k_n0}, g);
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 0.2 * k_n0, .correct = false};
+
+  auto unpinned = std::make_unique<delphy::Run>(pool, std::mt19937{1}, 1, tree, 1.0);
+  EXPECT_THROW(unpinned->set_coal_prior_cell_growth(1.5), std::invalid_argument);
+
+  auto run = make_run(pool, tree, 2, c);
+  EXPECT_THROW(run->set_coal_prior_cell_growth(0.5), std::invalid_argument);
+  EXPECT_THROW(run->set_coal_prior_cell_growth(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+  EXPECT_NO_THROW(run->set_coal_prior_cell_growth(1.5));
+  EXPECT_THROW(run->set_coal_prior_fixed_t_step(0.0), std::invalid_argument);
+  EXPECT_THROW(run->retarget_coal_prior_grid(), std::invalid_argument);
+  EXPECT_THROW(run->set_pop_model(std::make_shared<Skygrid_pop_model>(staircase_knots(),
+                                                                      std::vector<double>(5, std::log(k_n0)),
+                                                                      Type::k_staircase)),
+               std::invalid_argument);
+  EXPECT_NO_THROW(run->do_mcmc_steps(200));
+
+  auto skygrid = make_run(pool, tree, 3, c);
+  skygrid->set_pop_model(std::make_shared<Skygrid_pop_model>(staircase_knots(), std::vector<double>(5, std::log(k_n0)),
+                                                             Type::k_staircase));
+  EXPECT_THROW(skygrid->set_coal_prior_cell_growth(1.5), std::invalid_argument);
+}
+
+TEST(Geometric_grid_run_test, the_sampler_keeps_the_cell_prior_of_the_geometric_grid_and_survives_a_checkpoint) {
+  auto pool = ctpl::thread_pool{1};
+  auto g = std::mt19937_64{2};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, -100.0, -300.0, -300.0};
+  // The exponential model with no growth: the checkpoint format holds no constant model
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 0.1 * k_n0,
+                        .cell_growth = 1.6,
+                        .correct = false, .batch = 10};
+  auto run = make_run(pool, ref_kingman_tree(tips, *c.pop, g), 5, c);
+  for (auto i = 0; i != 50; ++i) {
+    run->do_mcmc_steps(c.batch);
+    auto events = coalescent_event_times_of(run->tree());
+    auto expected = calc_cell_coalescent_log_prior(events, *c.pop, *std::ranges::max_element(events.tip_times),
+                                                   c.t_step, c.cell_growth);
+    ASSERT_NEAR(run->log_coalescent_prior(), expected, 1e-8 * (1.0 + std::abs(expected))) << "batch " << i;
+  }
+  auto api_tree = phylo_tree_to_api_tree(run->tree());
+  auto api_tree_info = phylo_tree_to_api_tree_info(run->tree());
+  auto api_params = run_to_api_params(*run);
+  auto restored = std::make_unique<delphy::Run>(
+      pool, std::mt19937{17}, 17, api_tree_and_tree_info_to_phylo_tree(api_tree.data(), api_tree_info.data()));
+  apply_api_params_to_run(api_params.data(), *restored);
+  EXPECT_EQ(restored->coal_prior_cell_growth(), c.cell_growth);
+  EXPECT_EQ(restored->coal_prior_fixed_t_step(), c.t_step);
+  EXPECT_NEAR(restored->log_coalescent_prior(), run->log_coalescent_prior(), 1e-8 * (1.0 + std::abs(run->log_coalescent_prior())));
+
+  // A uniform run writes no growth ratio, and reads back as uniform
+  auto uniform = make_run(pool, ref_kingman_tree(tips, *c.pop, g), 6, Chain_config{.pop = c.pop, .t_step = 0.1 * k_n0,
+                                                                                    .correct = false});
+  auto uniform_params = run_to_api_params(*uniform);
+  auto restored_uniform = std::make_unique<delphy::Run>(pool, std::mt19937{18}, 18, uniform->tree());
+  apply_api_params_to_run(uniform_params.data(), *restored_uniform);
+  EXPECT_EQ(restored_uniform->coal_prior_cell_growth(), 1.0);
+}
+
+TEST(Geometric_grid_run_test, without_the_correction_one_part_samples_the_cell_prior_of_the_geometric_grid) {
+  auto chains = estd::is_debug_enabled ? 200 : 8000;
+  // A coarse grid, so that the cell prior and the exact prior differ enough for the test to tell them apart
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 0.6 * k_n0, .cell_growth = 3.0,
+                        .correct = false, .batch = 10};
+  auto s = run_cell_prior_check(chains, 30, {0.0, 0.0, 0.0, 0.0, -200.0, -500.0}, c, 401, 1);
+  std::cerr << absl::StreamFormat("GEOMETRIC-GRID cell prior, 1 part: z(root) %+.2f z(first) %+.2f against the "
+                                  "weighted cell prior; %+.2f %+.2f against the exact prior; reference ESS %.0f\n",
+                                  s.z_root_vs_cells, s.z_first_vs_cells, s.z_root_vs_exact, s.z_first_vs_exact,
+                                  s.reference_ess);
+  EXPECT_LT(std::abs(s.z_root_vs_cells), 4.0);
+  EXPECT_LT(std::abs(s.z_first_vs_cells), 4.0);
+  if (not estd::is_debug_enabled) {
+    EXPECT_GT(std::max(std::abs(s.z_root_vs_exact), std::abs(s.z_first_vs_exact)), 6.0) << "the test has no power";
+  }
+}
+
+TEST(Geometric_grid_run_test, without_the_correction_threshold_parts_sample_the_cell_prior_of_the_geometric_grid) {
+  auto chains = estd::is_debug_enabled ? 150 : 6000;
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 1.0 * k_n0, .cell_growth = 3.0,
+                        .correct = false, .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -300.0, -300.0, -600.0, -900.0};
+  auto s = run_cell_prior_check(chains, 30, tips, c, 402, 3);
+  std::cerr << absl::StreamFormat("GEOMETRIC-GRID cell prior, 3 threshold parts: z(root) %+.2f z(first) %+.2f against "
+                                  "the weighted cell prior; %+.2f %+.2f against the exact prior; reference ESS %.0f\n",
+                                  s.z_root_vs_cells, s.z_first_vs_cells, s.z_root_vs_exact, s.z_first_vs_exact,
+                                  s.reference_ess);
+  EXPECT_LT(std::abs(s.z_root_vs_cells), 4.0);
+  EXPECT_LT(std::abs(s.z_first_vs_cells), 4.0);
+  if (not estd::is_debug_enabled) {
+    EXPECT_GT(std::max(std::abs(s.z_root_vs_exact), std::abs(s.z_first_vs_exact)), 6.0) << "the test has no power";
+  }
+}
+
+TEST(Geometric_grid_run_test, with_the_correction_one_part_keeps_the_exact_target) {
+  auto chains = estd::is_debug_enabled ? 300 : 3000;
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 0.2 * k_n0, .cell_growth = 1.8};
+  auto s = run_stationarity(chains, 40, {0.0, 0.0, -300.0, -800.0, -800.0}, c, 403);
+  print("geometric grid, 5 tips at 3 dates, corrected", s);
+  EXPECT_LT(s.topology_chi2.first, chi2_gate(s.topology_chi2.second));
+  EXPECT_LT(std::abs(s.z_root_age), 4.0);
+  EXPECT_LT(std::abs(s.z_first_age), 4.0);
+}
+
+TEST(Geometric_grid_run_test, with_the_correction_threshold_parts_and_calibrations_keep_the_exact_target) {
+  auto chains = estd::is_debug_enabled ? 150 : 1500;
+  auto c = Chain_config{.pop = std::make_shared<Const_pop_model>(k_n0), .t_step = 0.1 * k_n0, .cell_growth = 1.5,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto s = run_calibrated_shape_stationarity(chains, 30, tips, c, twelve_tip_calibrations(), 404, 3);
+  print("geometric grid, 12 tips, calibrations, 3 parts", s);
+  expect_stationary(s.shape);
+  for (auto z : s.z_calibrated_age) { EXPECT_LT(std::abs(z), 4.0); }
+  EXPECT_GT(s.shape.mean_parts, 1.5);
 }
 
 }  // namespace delphy

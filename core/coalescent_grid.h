@@ -77,6 +77,19 @@ struct Coalescent_grid_excess {
   int num_degenerate_cells = 0;
 };
 
+// Geometric cells.  With a growth ratio r > 1 the grid's cells widen into the past: cell j >= 0 covers the ages
+// (time before `t_ref`) [A(j), A(j+1)) with
+//
+//   A(j) = w0 (r^j - 1) / (r - 1),
+//
+// so the youngest cell is w0 wide and every older cell r times wider than the one after it.  Ages before `t_ref`
+// (j < 0, which only tip-date uncertainty reaches) use cells of width w0.  The grid depends only on t_ref, w0 and r,
+// never on the sampled state.  r = 1 is the uniform grid of width w0; callers keep their own uniform arithmetic
+// for that case.
+auto geometric_cell_age_bound(int j, double w0, double r) -> double;
+// The cell j with A(j) <= age < A(j+1), consistent with `geometric_cell_age_bound` in floating point.
+auto geometric_cell_of_age(double age, double w0, double r) -> int;
+
 // Tip and coalescence times of a genealogy, in Delphy's internal time units (days since 2020-01-01).
 // Tip times are the sampled times `t`, not the date bounds.
 struct Coalescent_event_times {
@@ -102,11 +115,13 @@ auto merged_lineage_changes(const Coalescent_event_times& events) -> std::vector
 // same genealogy under the same population model.  Cells are aligned so that a boundary falls
 // exactly on `t_ref`, as in `Scalable_coalescent_prior`, and run backwards over the genealogy.
 // `t_ref` should be the latest tip time, and `t_step` must be positive.
+// With `cell_growth` > 1 the cells are geometric (see `geometric_cell_age_bound`), the youngest `t_step` wide.
 auto calc_coalescent_grid_excess(
     const Coalescent_event_times& events,
     const Pop_model& pop_model,
     double t_ref,
-    double t_step)
+    double t_step,
+    double cell_growth = 1.0)
     -> Coalescent_grid_excess;
 
 // The exact Kingman log density of a genealogy, for cross-checking a cell-based prior.
@@ -122,7 +137,8 @@ auto calc_cell_coalescent_log_prior(
     const Coalescent_event_times& events,
     const Pop_model& pop_model,
     double t_ref,
-    double t_step)
+    double t_step,
+    double cell_growth = 1.0)
     -> double;
 
 // Exact change in the coalescent log prior when one coalescence moves from `old_t` to `new_t`, with
