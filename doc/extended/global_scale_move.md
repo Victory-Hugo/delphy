@@ -211,3 +211,31 @@ age: 21, interval 18 to 34).  The decision above rests on the point ratios and o
 
 Not shown by these data: convergence (the chains are 2 h long; Task R showed R-hat of the root age at 1.013 after 4 h without the move), correctness at N = 1,000 (no independent reference), robustness to
 other windows, other datasets, several partitions, other population models.  The ESS of the minimum over the 40 uncalibrated nodes improves by a factor of about 2, much less than the slow quantities.
+
+## 9. Validation of the general form
+
+Unit tests (tests/global_scale_move_tests.cpp, tests/exact_free_topology_tests.cpp):
+
+* the Jacobian of section 2.1 against the determinant of a finite-difference Jacobian matrix of the map, written
+  independently of Run, for the exponential and both Skygrid population models, one and several sample dates, and mu or
+  g held fixed (difference below 1e-5), and the inverse proposal;
+* the log acceptance ratio against the difference of two freshly built runs, with and without the exact correction and
+  calibrations (relative difference below 1e-7);
+* successive-conditional stationarity with mutations and sampled mu, population parameters and genealogy, 3,000 chains
+  per case: exponential model (one date, several dates, calibrations, three tree parts), staircase and log-linear
+  Skygrid, and Skygrid with sampled smoothness and the low-population barrier; every |z| below 1.7 (gate 4);
+* negative controls with a wrong acceptance ratio (mu left out of the Jacobian; one factor s per mutation although the
+  samples have dates) are detected (largest |z| 6 and 32).
+
+Independent posterior: a reference sampler that shares no code with Delphy (own tree moves, pruning likelihood, exact
+Kingman density), 8 and 20 tips with several sample dates, free topology, calibrations of the root and of a clade, one
+and four tree parts, and the cell prior on a fine grid.  Gates fixed beforehand: rank R-hat at most 1.01, bulk and tail
+ESS at least 400, |z| of the difference of the means below 4, quantile differences below 0.1 reference standard
+deviations.  All nine configurations, two of them with the move off as controls, pass (largest |z| 2.45, largest
+quantile difference 0.091).
+
+Efficiency at 100 and 1,000 samples (pairs of chains, two seeds, about 1.45 h each, 5 proposals per global step, window
+0.2), bulk ESS per hour of the root height with the move divided by without: 2.5 at 100 samples with ancient dates, 1.15
+at 1,000 samples on one thread, 1.22 with calibrations and the exact correction, 0.97 with those on eight threads.  The
+large factors of section 8 belong to the one-date, fixed-topology case, in which the ridge is a symmetry of the
+likelihood; with several sample dates or a Skygrid on fixed knots it is not, and the gain is much smaller.
