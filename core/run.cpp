@@ -1877,6 +1877,7 @@ auto Run::node_hmc_move_with(double dt, const std::vector<double>& momenta, doub
     result.delta_H = std::numeric_limits<double>::quiet_NaN();
     result.log_alpha = -std::numeric_limits<double>::infinity();
     ++node_hmc_stats_.outside;
+    ++node_hmc_stats_.outside_by_reason[static_cast<int>(result.why)];
     node_hmc_stats_.nanos += nanos_since(start);
     return result;
   }

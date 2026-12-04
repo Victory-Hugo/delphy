@@ -329,6 +329,15 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
           h.proposed, h.accepted, static_cast<double>(h.accepted) / h.proposed, h.outside,
           static_cast<double>(h.outside) / h.proposed, reached > 0 ? h.sum_abs_delta_H / reached : 0.0,
           1e-6 * static_cast<double>(h.nanos) / h.proposed);
+      if (h.outside > 0) {
+        static constexpr const char* k_reasons[] = {"none", "not finite", "root beyond the grid", "calibration bound",
+                                                    "growth-rate bound", "population floor", "Skygrid range"};
+        std::cerr << "  abandoned:";
+        for (auto k = 1; k != 7; ++k) {
+          if (h.outside_by_reason[k] > 0) { std::cerr << absl::StreamFormat(" %s %d;", k_reasons[k], h.outside_by_reason[k]); }
+        }
+        std::cerr << "\n";
+      }
     }
 
     if (c.run->pop_size_moves_proposed() > 0 || c.run->pop_growth_rate_moves_proposed() > 0) {

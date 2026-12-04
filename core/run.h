@@ -296,6 +296,7 @@ class Run {
     int64_t proposed = 0;
     int64_t accepted = 0;
     int64_t outside = 0;
+    std::array<int64_t, 7> outside_by_reason{};  // indexed by Node_hmc_outside
     double sum_abs_delta_H = 0.0;  // over trajectories that reached their end
     int64_t nanos = 0;
   };
