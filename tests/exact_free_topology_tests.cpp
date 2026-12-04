@@ -2030,7 +2030,10 @@ TEST(Global_scale_move_stationarity, dated_exponential_on_several_parts) {
 }
 
 TEST(Global_scale_move_stationarity, a_wrong_jacobian_is_detected) {
-  auto without_rate = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips()}, 402,
+  // The bias of leaving mu out of the Jacobian is small: with the chains of the stationarity tests
+  // the largest |z| is about 6 with libstdc++ and between 3.5 and 5 with libc++ and Emscripten, whose
+  // random distributions draw differently.  Six times as many chains make it about 2.4 times larger.
+  auto without_rate = run_scale_stationarity(6 * scale_chains(), 40, {.tips = dated_tips()}, 402,
                                              Scale_error::rate_not_in_the_jacobian);
   print("control: mu left out of the Jacobian", without_rate);
   auto uniform_mutations = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips()}, 402,
