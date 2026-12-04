@@ -1484,8 +1484,17 @@ auto Run::run_global_moves() -> void {
   // Global moves.  The subruns are given the table of cumulative site rates again before the next batch; until then
   // nothing needs it kept, and some global moves allocate per-site arrays of their own.
   ref_cum_Q_l_.reset();
+  // Stage timer for `--v0-report-timing`: adds the time since the last mark to `field`
+  auto mark = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  auto lap = [&](int64_t& field) {
+    if (not timing_enabled_) { return; }
+    auto now = std::chrono::steady_clock::now();
+    field += std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count();
+    mark = now;
+  };
   invalidate_derived_quantities_same_reference();
   validate_derived_quantities();
+  lap(timing_.global_validate_nanos);
 
   // Each group of global moves below is fully independent of the others and is practically a Gibbs sampling
   // of one of the global parameters, so there's no point in doing lots of these moves
@@ -1497,6 +1506,7 @@ auto Run::run_global_moves() -> void {
       mu_move();
       check_derived_quantities();
     }
+    lap(timing_.global_mu_nanos);
     
     // 2. Pseudo-Gibbs sampling of evo model parameters
     // Depends only on num_muts_ab and counts of state in root sequence; after enough MCMC moves, the
@@ -1520,6 +1530,7 @@ auto Run::run_global_moves() -> void {
     // 1 & 2. Gibbs sampling of mu & mu_star
     mpox_hack_moves();
     check_derived_quantities();
+    lap(timing_.global_mu_nanos);
   }
 
   // 3. Pseudo-Gibbs sampling of alpha
@@ -1529,6 +1540,7 @@ auto Run::run_global_moves() -> void {
     alpha_moves();  // Gibbs samples all nu's as part of the alpha move
     check_derived_quantities();
   }
+  lap(timing_.global_subst_nanos);
 
   // 4-pre. Adjust resolution of staircases used in coalescent prior if they're really out of whack
   auto min_t = tree_.at_root().t;
@@ -1559,6 +1571,8 @@ auto Run::run_global_moves() -> void {
     }
   }
 
+  lap(timing_.global_retarget_nanos);
+
   // 4. Pseudo-Gibbs sampling of population parameters
   // Depends only on tree topology; after enough MCMC moves, the
   // resulting population model parameters are practically Gibbs sampled
@@ -1569,10 +1583,12 @@ auto Run::run_global_moves() -> void {
       if (final_pop_size_move_enabled_) {
         pop_size_move();
         check_derived_quantities();
+        if (timing_enabled_) { ++timing_.global_pop_moves; }
       }
       if (pop_growth_rate_move_enabled_) {
         pop_growth_rate_move();
         check_derived_quantities();
+        if (timing_enabled_) { ++timing_.global_pop_moves; }
       }
     }
     
@@ -1588,15 +1604,19 @@ auto Run::run_global_moves() -> void {
       
     skygrid_gammas_hmc_move();
     check_derived_quantities();
+    if (timing_enabled_) { timing_.global_pop_moves += 3; }
   }
+  lap(timing_.global_pop_nanos);
 
   // 5. Joint time-scale move (opt-in)
   if (global_scale_move_enabled_) {
     for (auto i = 0; i != global_scale_moves_per_global_move_; ++i) { global_scale_move(); }
   }
+  lap(timing_.global_scale_nanos);
 
   // 6. Whole-site mutational-history refresh (opt-in)
   site_history_refresh_moves();
+  lap(timing_.global_rest_nanos);
 }
 
 

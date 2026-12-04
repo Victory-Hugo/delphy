@@ -47,6 +47,15 @@ struct Run_timing {
   int64_t global_moves_nanos = 0;
   int64_t recalc_derived_calls = 0;
   int64_t recalc_derived_nanos = 0;
+  // Stages of `Run::run_global_moves`; together they make up `global_moves_nanos`
+  int64_t global_validate_nanos = 0;     // recomputing every derived quantity at the start of the step
+  int64_t global_mu_nanos = 0;           // mu (or the mpox moves)
+  int64_t global_subst_nanos = 0;        // substitution model, site-partition rates, alpha
+  int64_t global_retarget_nanos = 0;     // coalescent grid resolution
+  int64_t global_pop_nanos = 0;          // population model moves
+  int64_t global_pop_moves = 0;          // number of population model moves
+  int64_t global_scale_nanos = 0;        // joint time-scale move
+  int64_t global_rest_nanos = 0;         // everything after the joint time-scale move
   Local_move_timing moves{};
 };
 

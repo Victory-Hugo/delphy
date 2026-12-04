@@ -375,6 +375,11 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "depends only on the sample times and these two numbers.  Needs --v0-coal-prior-fixed-t-step; not "
        "available with the Skygrid model.  See doc/extended/geometric_grid.md.  The default of 1 is the uniform grid.",
        cxxopts::value<double>()->default_value("1.0"))
+      ("v0-log-ltt-quantiles",
+       "Append the diagnostic columns lttAge<k>, k = 2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128, 256, to the .log file: "
+       "the age in years before the youngest sample of the youngest coalescence after which at most k lineages "
+       "remain (NaN when k is not smaller than the number of samples).  It changes nothing else.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-log-coal-exact-delta",
        "Append the diagnostic column coalExactDelta to the .log file: log P_exact - log P_cells of the logged "
        "genealogy, the exact Kingman density minus the cell prior on the current coalescent grid, whether or not "
@@ -2511,6 +2516,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       .delphy_snapshot_every = delphy_snapshot_every,
       .beast_version = std::move(beast_version),
       .log_coal_exact_delta = log_coal_exact_delta,
+      .log_ltt_quantiles = opts["v0-log-ltt-quantiles"].as<bool>(),
       .batch_aligned_output = batch_aligned_output
     };
     

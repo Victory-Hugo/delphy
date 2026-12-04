@@ -151,6 +151,33 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
   std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch\n",
                                   "global moves", secs(t.global_moves_nanos),
                                   pct(t.global_moves_nanos, total_nanos), per_batch_ms(t.global_moves_nanos));
+  auto stage = [&](const char* name, int64_t nanos) {
+    std::cerr << absl::StreamFormat("    %-26s %12.3f s (%6.2f%% of loop), %10.3f ms per global step\n",
+                                    name, secs(nanos), pct(nanos, total_nanos),
+                                    t.global_steps > 0 ? 1e3 * secs(nanos) / t.global_steps : 0.0);
+  };
+  stage("recompute at step start", t.global_validate_nanos);
+  stage("mu", t.global_mu_nanos);
+  stage("substitution model, alpha", t.global_subst_nanos);
+  stage("grid retarget", t.global_retarget_nanos);
+  stage("population moves", t.global_pop_nanos);
+  if (t.global_pop_moves > 0) {
+    std::cerr << absl::StreamFormat("    %-26s %12.3f us per population move, %d moves\n", "",
+                                    1e6 * secs(t.global_pop_nanos) / t.global_pop_moves, t.global_pop_moves);
+  }
+  stage("joint time-scale move", t.global_scale_nanos);
+  stage("rest of the global step", t.global_rest_nanos);
+  if (run.global_scale_move_enabled() && run.global_scale_moves_proposed() > 0) {
+    auto accepted = run.global_scale_moves_accepted();
+    std::cerr << absl::StreamFormat(
+        "  joint time-scale move: %d proposed, %d accepted (%.4f), mean accepted |log s| %.5f, "
+        "sum of accepted |log s| %.3f (%.3f per hour of loop)\n",
+        run.global_scale_moves_proposed(), accepted,
+        static_cast<double>(accepted) / run.global_scale_moves_proposed(),
+        accepted > 0 ? run.global_scale_abs_log_scale_accepted() / accepted : 0.0,
+        run.global_scale_abs_log_scale_accepted(),
+        total_nanos > 0 ? run.global_scale_abs_log_scale_accepted() / (secs(total_nanos) / 3600.0) : 0.0);
+  }
   std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls (overlaps the rows above)\n",
                                   "recompute derived quantities", secs(t.recalc_derived_nanos),
                                   pct(t.recalc_derived_nanos, total_nanos), t.recalc_derived_calls);
@@ -185,6 +212,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     beasty_log_output = std::make_unique<Beasty_log_output>(os_ptr.get(), c.beast_version, true);
     os_ptr.release();
     beasty_log_output->set_log_coal_exact_delta(c.log_coal_exact_delta);
+    beasty_log_output->set_log_ltt_quantiles(c.log_ltt_quantiles);
     beasty_log_output->output_headers(*c.run);
   }
   auto beasty_trees_output = std::unique_ptr<Beasty_trees_output>{};
