@@ -246,6 +246,7 @@ jobs:
   # Job 3: Code coverage
   coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 240
 
     steps:
       - name: Checkout
@@ -288,19 +289,23 @@ jobs:
 
       - name: Install dependencies with Conan
         run: |
-          conan install . --output-folder=build/coverage --build=missing --settings=build_type=Debug
+          conan install . --output-folder=build/coverage --build=missing --settings=build_type=Release
 
+      # The statistical tests run long Markov chains: unoptimized, the suite needs more than the
+      # six hours a job may run, so coverage is measured on an optimized build (-O1 keeps the line
+      # attribution close to the source).
       - name: Configure CMake with coverage
         run: |
           cmake -S . -B build/coverage \
             -DCMAKE_TOOLCHAIN_FILE=build/coverage/conan_toolchain.cmake \
-            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O1 -g -DNDEBUG" \
             -DCMAKE_CXX_FLAGS="--coverage -fprofile-arcs -ftest-coverage" \
             -DCMAKE_EXE_LINKER_FLAGS="--coverage"
 
       - name: Build
-        # An unbounded -j exhausts the runner's memory on the Debug coverage build
-        run: cmake --build build/coverage --parallel 2
+        # An unbounded -j exhausts the runner's memory on the coverage build
+        run: cmake --build build/coverage --target tests --parallel 2
 
       - name: Run tests
         run: ./build/coverage/tests/tests
@@ -335,7 +340,11 @@ jobs:
   docker:
     needs: [build]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    # Images are published for main, the release branches and tags, not for every working branch
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') ||
+       startsWith(github.ref, 'refs/tags/'))
     permissions:
       contents: read
       packages: write
