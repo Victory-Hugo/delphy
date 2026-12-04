@@ -17,6 +17,7 @@ add_executable(tests
   exact_skygrid_mcmc_tests.cpp
   exact_skygrid_tests.cpp
   external_tree_tests.cpp
+  fast_global_step_tests.cpp
   float32_deep_time_tests.cpp
   free_topology_calibration_tests.cpp
   generic_tree_prober_tests.cpp

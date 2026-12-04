@@ -256,6 +256,55 @@ auto calc_exact_coalescent_log_prior(
   return result;
 }
 
+auto calc_exp_coalescent_stats(const Coalescent_event_times& events, double t0) -> Exp_coalescent_stats {
+  auto result = Exp_coalescent_stats{};
+  result.t0 = t0;
+  auto changes = merged_lineage_changes(events);
+  if (changes.empty()) { return result; }
+  result.t_min = changes.front().t;
+  result.t_max = changes.back().t;
+  auto k = 1;
+  auto prev = changes.front().t;
+  for (const auto& change : changes) {
+    if (k >= 2 && change.t > prev) {
+      result.lo.push_back(prev);
+      result.len.push_back(change.t - prev);
+      result.c.push_back(0.5 * static_cast<double>(k) * (k - 1));
+    }
+    prev = change.t;
+    k += change.delta_k;
+    if (change.delta_k > 0) {
+      ++result.n_coal;
+      result.sum_coal_dt += change.t - t0;
+    }
+  }
+  return result;
+}
+
+auto exp_coalescent_intensity_sum(const Exp_coalescent_stats& stats, double g) -> double {
+  auto S = 0.0;
+  if (g == 0.0) {
+    for (auto j = 0; j != std::ssize(stats.c); ++j) { S += stats.c[j] * stats.len[j]; }
+  } else {
+    // int_lo^{lo+len} exp(-g (t - t0)) dt = -exp(-g (lo - t0)) expm1(-g len) / g, the form of
+    // Exp_pop_model::intensity_integral
+    for (auto j = 0; j != std::ssize(stats.c); ++j) {
+      S += stats.c[j] * (-1.0 / g) * std::exp(-g * (stats.lo[j] - stats.t0)) * std::expm1(-g * stats.len[j]);
+    }
+  }
+  return S;
+}
+
+auto exp_coalescent_log_prior(const Exp_coalescent_stats& stats, double n0, double g, double S) -> double {
+  return -S / n0 - stats.n_coal * std::log(n0) - g * stats.sum_coal_dt;
+}
+
+auto exp_coalescent_floor_inactive(const Exp_coalescent_stats& stats, double n0, double g, double min_pop) -> bool {
+  if (min_pop == 0.0) { return true; }
+  auto at = [&](double t) { return n0 * std::exp(g * (t - stats.t0)); };
+  return std::min(at(stats.t_min), at(stats.t_max)) >= min_pop;
+}
+
 auto calc_cell_coalescent_log_prior(
     const Coalescent_event_times& events,
     const Pop_model& pop_model,

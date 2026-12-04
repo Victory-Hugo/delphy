@@ -387,6 +387,12 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "of the cell prior and predicts the whole-batch acceptance of the correction.  It changes nothing else.  "
        "Not available with --v0-mpox-hack.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-fast-global-step",
+       "Cheaper population moves of the exponential (and constant) model when --v0-exact-coalescent-correction is on: "
+       "the exact density is read off sufficient statistics of the genealogy, the population size is drawn from its "
+       "inverse-gamma full conditional, and the cell prior is recomputed once per global step.  The target is "
+       "unchanged; the random number stream is not.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-report-timing",
        "At the end of the run, report where the wall time went: the share of each local move type, the time spent "
        "re-identifying calibration targets after topology proposals, and the time per batch of repartitioning, "
@@ -2393,6 +2399,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::exit(EXIT_FAILURE);
     }
     run->set_timing_enabled(opts["v0-report-timing"].as<bool>());
+    run->set_fast_global_step(opts["v0-fast-global-step"].as<bool>());
     run->set_skip_redundant_repartition(opts["v0-skip-redundant-repartition"].as<bool>());
     run->set_incremental_calibration_targets(not opts["v0-full-calibration-target-search"].as<bool>());
     auto batch_aligned_output = opts["v0-batch-aligned-output"].as<bool>();

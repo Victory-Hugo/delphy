@@ -113,6 +113,12 @@ class Run {
   // population model; the historical value is 50.
   auto pop_moves_per_global_move() const -> int { return pop_moves_per_global_move_; }
   auto set_pop_moves_per_global_move(int val) -> void { pop_moves_per_global_move_ = val; }
+  // Opt-in cheaper population moves of the exponential model under the exact coalescent correction (see
+  // `fast_exp_pop_moves`): the exact density from sufficient statistics of the genealogy, n0 drawn from its
+  // inverse-gamma full conditional, and the cell prior recomputed once per global step instead of per proposal.
+  // It changes the random number stream, so it is off by default.
+  auto fast_global_step() const -> bool { return fast_global_step_; }
+  auto set_fast_global_step(bool val) -> void { fast_global_step_ = val; }
   auto root_displace_scale_factor() const -> double { return root_displace_scale_factor_; }
   auto set_root_displace_scale_factor(double val) -> void { root_displace_scale_factor_ = val; }
 
@@ -686,6 +692,7 @@ class Run {
   double coal_prior_fixed_t_step_ = 0.0;
   bool skip_fixed_tip_moves_ = false;
   int pop_moves_per_global_move_ = 50;
+  bool fast_global_step_ = false;
   double root_displace_scale_factor_ = 1.0;
   double coal_prior_grid_span_at_retarget_ = 0.0;
   std::vector<std::vector<Partition_part_info>> partition_stencils_;
@@ -915,6 +922,7 @@ class Run {
   auto site_partition_rate_moves() -> void;
   auto pop_size_move() -> void;
   auto pop_growth_rate_move() -> void;
+  auto fast_exp_pop_moves() -> void;
   auto global_scale_move() -> void;
   auto site_history_refresh_moves() -> void;
   auto check_global_scale_move_supported() const -> void;

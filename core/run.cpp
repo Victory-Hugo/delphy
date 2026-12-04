@@ -1578,7 +1578,10 @@ auto Run::run_global_moves() -> void {
   // resulting population model parameters are practically Gibbs sampled
   const Pop_model& raw_pop_model = *pop_model_;
   
-  if (typeid(raw_pop_model) == typeid(Exp_pop_model)) {
+  if (typeid(raw_pop_model) == typeid(Exp_pop_model) && fast_global_step_ && exact_coalescent_correction_) {
+    fast_exp_pop_moves();
+    check_derived_quantities();
+  } else if (typeid(raw_pop_model) == typeid(Exp_pop_model)) {
     for (auto i = 0; i != pop_moves_per_global_move_; ++i) {
       if (final_pop_size_move_enabled_) {
         pop_size_move();
@@ -2750,6 +2753,87 @@ auto Run::pop_growth_rate_move() -> void {
   }
 }
 
+// The population moves of the exponential model when the target's coalescent term is the exact Kingman density.
+// The genealogy is fixed during these moves, so its event intervals are sorted once and the density is read off the
+// sufficient statistics of `Exp_coalescent_stats`: a change of n0 costs O(1), a change of g O(n).  Where the
+// population floor would be active somewhere in the span of the genealogy, the density is evaluated in full instead.
+//
+// n0 is proposed from q(n0) = InvGamma(alpha + n_coal, beta + S(g)), independently of its current value.  With the
+// InvGamma(alpha, beta) prior and an inactive floor, q is the full conditional of n0, so the move is a Gibbs step
+// and its acceptance ratio is exactly 1; otherwise the Metropolis-Hastings ratio of the independence proposal,
+//
+//   log alpha = [log pi(n0') - log pi(n0)] - [log q(n0') - log q(n0)],
+//
+// keeps the target invariant.  g keeps the random-walk proposal of `pop_growth_rate_move`.  With g not sampled, one
+// draw of n0 replaces the `pop_moves_per_global_move_` scale proposals.  The cell prior, which the exact target does
+// not contain but the whole-batch correction measures against, is recomputed once at the end.
+auto Run::fast_exp_pop_moves() -> void {
+  CHECK(exact_coalescent_correction_);
+  auto model = std::static_pointer_cast<const Exp_pop_model>(pop_model_);
+  const auto t0 = model->t0();
+  const auto min_pop = model->min_pop();
+  auto n0 = model->pop_at_t0();
+  auto g = model->growth_rate();
+  const auto events = coalescent_event_times_of(tree_);
+  const auto stats = calc_exp_coalescent_stats(events, t0);
+  auto S = exp_coalescent_intensity_sum(stats, g);
+  auto exact_of = [&](double n0, double g, double S) -> double {
+    if (exp_coalescent_floor_inactive(stats, n0, g, min_pop)) { return exp_coalescent_log_prior(stats, n0, g, S); }
+    return calc_exact_coalescent_log_prior(events, Exp_pop_model{t0, n0, g, min_pop});
+  };
+  auto cur_exact = exact_of(n0, g, S);
+  const auto alpha = pop_inv_n0_prior_alpha_;
+  const auto beta = pop_inv_n0_prior_beta_;
+
+  auto iterations = pop_growth_rate_move_enabled_ ? pop_moves_per_global_move_ : 1;
+  for (auto i = 0; i != iterations; ++i) {
+    if (final_pop_size_move_enabled_) {
+      ++pop_size_proposed_;
+      const auto q_shape = alpha + stats.n_coal;
+      const auto q_scale = beta + S;
+      auto new_n0 = q_scale / std::gamma_distribution<double>{q_shape, 1.0}(bitgen_);
+      if (std::isfinite(new_n0) && new_n0 > 0.0) {
+        auto log_prior_new_over_old = -(alpha + 1) * std::log(new_n0 / n0) - beta * (1.0 / new_n0 - 1.0 / n0);
+        auto new_exact = exact_of(new_n0, g, S);
+        auto gibbs = exp_coalescent_floor_inactive(stats, n0, g, min_pop)
+            && exp_coalescent_floor_inactive(stats, new_n0, g, min_pop);
+        auto log_q = [&](double x) { return -(q_shape + 1) * std::log(x) - q_scale / x; };
+        auto log_alpha = gibbs ? 0.0 : (new_exact - cur_exact) + log_prior_new_over_old - (log_q(new_n0) - log_q(n0));
+        if (log_alpha >= 0.0 || absl::Uniform(bitgen_, 0.0, 1.0) < std::exp(log_alpha)) {
+          ++pop_size_accepted_;
+          n0 = new_n0;
+          cur_exact = new_exact;
+          log_other_priors_ += log_prior_new_over_old;
+        }
+      }
+    }
+    if (pop_growth_rate_move_enabled_) {
+      ++pop_growth_proposed_;
+      auto delta = absl::Uniform(bitgen_, -pop_g_move_window_, +pop_g_move_window_);
+      auto new_g = g + delta;
+      if (new_g < pop_g_min_ || new_g > pop_g_max_) { ++pop_growth_out_of_bounds_; continue; }
+      auto log_prior_new_over_old = (std::abs(g - pop_g_prior_mu_) - std::abs(new_g - pop_g_prior_mu_)) / pop_g_prior_scale_;
+      auto new_S = exp_coalescent_intensity_sum(stats, new_g);
+      auto new_exact = exact_of(n0, new_g, new_S);
+      auto log_metropolis = (new_exact - cur_exact) + log_prior_new_over_old;
+      if (log_metropolis > 0 || absl::Uniform(bitgen_, 0.0, 1.0) < std::exp(log_metropolis)) {
+        ++pop_growth_accepted_;
+        g = new_g;
+        S = new_S;
+        cur_exact = new_exact;
+        log_other_priors_ += log_prior_new_over_old;
+      }
+    }
+  }
+
+  if (n0 != model->pop_at_t0() || g != model->growth_rate()) {
+    pop_model_ = std::make_shared<Exp_pop_model>(t0, n0, g, min_pop);
+    coalescent_prior_.pop_model_changed(pop_model_);
+    log_coalescent_prior_ = calc_cur_log_coalescent_prior();
+  }
+  log_coal_exact_correction_ = cur_exact - log_coalescent_prior_;
+}
+
 auto Run::skygrid_tau_move() -> void {
   const Pop_model& raw_pop_model = *pop_model_;
   CHECK(typeid(raw_pop_model) == typeid(Skygrid_pop_model));
@@ -3214,9 +3298,9 @@ auto Run::skygrid_gammas_hmc_move() -> void {
     return -calc_cur_log_coalescent_prior();
   };
 
-  // Calculate which tips and `k`s have non-zero d_log_N_d_gamma(t_tip, k)
+  // Calculate which tips and `k`s have non-zero d_log_N_d_gamma(t_tip, k); the exact path does not use them
   auto k_2_relevant_tips = std::vector<std::vector<Node_index>>{};
-  for (auto k = 0; k <= M; ++k) {
+  for (auto k = 0; k <= M && not exact_events; ++k) {
     auto relevant_tips = std::vector<Node_index>{};
     auto [t_min, t_max] = new_pop_model->support_of_d_log_N_d_gamma(k);
     for (const auto& node : index_order_traversal(tree_)) {
