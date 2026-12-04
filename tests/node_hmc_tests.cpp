@@ -293,7 +293,7 @@ TEST(Node_hmc_numerics, the_jacobian_matches_a_numerical_determinant) {
           auto t_p = base.at(base.at(v).parent).t, t_c = base.at(v).t;
           for (auto& m : tree_copy.at(v).mutations) { m.t = t_p + x[k++] * (t_c - t_p); }
         }
-        auto values = hmc.apply(std::vector<double>(x.begin(), x.begin() + hmc.dimension()), tree_copy);
+        auto values = *hmc.apply(std::vector<double>(x.begin(), x.begin() + hmc.dimension()), tree_copy);
         auto y = std::vector<double>{};
         for (Node_index v = 0; v != std::ssize(tree_copy); ++v) { if (not tree_copy.at(v).is_tip()) { y.push_back(tree_copy.at(v).t); } }
         for (Node_index v = 0; v != std::ssize(tree_copy); ++v) {
@@ -377,7 +377,7 @@ TEST(Node_hmc_numerics, the_density_is_the_run_target_plus_the_jacobian_terms) {
       auto q = hmc.initial_q();
       if (k > 0) { for (auto& x : q) { x += 0.05 * std::normal_distribution<double>{}(rng); } }
       auto tree_copy = run->tree();
-      auto values = hmc.apply(q, tree_copy);
+      auto values = *hmc.apply(q, tree_copy);
       auto fresh = make_run(pool, tree_copy, Case{c.tips, c.dated, c.pop, false, c.hky_and_partitions});
       fresh->set_calibrations(run->calibrations());  // the same priors, not ones rebuilt from the moved tree
       fresh->set_mu(values.mu);
@@ -473,6 +473,32 @@ TEST(Node_hmc_numerics, an_underflowing_parameter_is_outside_the_support) {
     EXPECT_FALSE(result.has_value());
     EXPECT_EQ(why, Node_hmc_outside::not_finite);
   }
+}
+
+// A branch that is positive in age coordinates can be empty in time coordinates once t = t_ref - a is rounded: with
+// the latest sample at t = 1000.25, an inner node 1e-15 days above its youngest sample has the same time as that sample.
+// Such a point is outside the support, in `log_density` and in `apply`, as in the local ratio move.
+TEST(Node_hmc_numerics, a_branch_empty_in_time_coordinates_is_outside_the_support) {
+  auto pool = ctpl::thread_pool{1};
+  auto c = Case{.tips = 12, .dated = false, .pop = Pop::constant};
+  auto tree = make_tree(spread_tip_times(c.tips, c.dated), 31);
+  for (Node_index v = 0; v != std::ssize(tree); ++v) {
+    auto& node = tree.at(v);
+    node.t += 1000.25;
+    node.t_min += 1000.25;
+    node.t_max += 1000.25;
+    for (auto& m : node.mutations) { m.t += 1000.25; }
+  }
+  auto run = make_run(pool, tree, c);
+  auto hmc = run->make_node_hmc();
+  ASSERT_TRUE(hmc.log_density(hmc.initial_q(), nullptr).has_value());
+  auto q = hmc.initial_q();
+  q[1] = -40.0;  // the first inner node below the root sits at r = 4e-18 of the way up from its anchor (age 0)
+  auto why = Node_hmc_outside::none;
+  EXPECT_FALSE(hmc.log_density(q, nullptr, &why).has_value());
+  EXPECT_EQ(why, Node_hmc_outside::not_finite);
+  auto tree_copy = run->tree();
+  EXPECT_FALSE(hmc.apply(q, tree_copy).has_value());
 }
 
 // (g) Without the option nothing changes; with it, the run refuses a target without the exact correction

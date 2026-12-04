@@ -1889,7 +1889,19 @@ auto Run::node_hmc_move_with(double dt, const std::vector<double>& momenta, doub
   auto snapshot = tree_;
   const auto old_mu = mu();
   const auto old_pop_model = pop_model_;
-  auto values = hmc.apply(q, tree_);
+  auto applied = hmc.apply(q, tree_);
+  if (not applied) {  // `log_density` checks the same condition at every point, so this is not expected
+    tree_ = std::move(snapshot);
+    result.outside = true;
+    result.why = Node_hmc_outside::not_finite;
+    result.delta_H = std::numeric_limits<double>::quiet_NaN();
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    ++node_hmc_stats_.outside;
+    ++node_hmc_stats_.outside_by_reason[static_cast<int>(result.why)];
+    node_hmc_stats_.nanos += nanos_since(start);
+    return result;
+  }
+  const auto& values = *applied;
   ++ref_version_;
   if (mu_move_enabled_) { set_mu(values.mu); }
   pop_model_ = values.pop_model;

@@ -105,12 +105,16 @@ preserves volume: no further correction enters.
 
 A trajectory is abandoned (the state is kept, counted as rejected) if at some step a calibrated node leaves its hard
 support, g leaves its bounds, the exponential curve reaches its floor anywhere between the youngest and oldest event,
-the Skygrid curve leaves its representable range, the root leaves the range of the pinned grid or an age stops being
-finite.  The condition is a property of the whole path, which is the same path traversed backwards from the other end,
+the Skygrid curve leaves its representable range, the root leaves the range of the pinned grid, an age, mu or a
+population parameter stops being finite or positive (an exponential that underflows or overflows), or the times stop
+being strictly ordered.  The last condition is that of the local ratio move, checked in time coordinates t = t_ref - a
+(a branch that is positive in ages can round to zero length in times): every node strictly older than its children,
+every mutation strictly inside its branch, and mutations that were strictly ordered stay so.  The mutation times are
+computed exactly as they are written back at acceptance, and the write-back checks the same condition again.  The condition is a property of the whole path, which is the same path traversed backwards from the other end,
 so it is symmetric and leaves detailed balance intact.
 
 At acceptance the node times are written back, t = t_ref - a, every mutation at t_m = t_p + f_m (t_c - t_p) on its
-branch, mu and the population parameters are set, and all derived quantities are recomputed.
+branch (no clamping: the ordering condition holds), mu and the population parameters are set, and all derived quantities are recomputed.
 
 ## 5. Scope
 

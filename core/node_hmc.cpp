@@ -90,6 +90,22 @@ Node_hmc::Node_hmc(const Phylo_tree& tree, const Global_evo_model& evo, const No
     }
   }
 
+  // Relative mutation positions, for the ordering condition
+  mutation_begin_.assign(n + 1, 0);
+  for (Node_index c = 0; c != n; ++c) {
+    mutation_begin_[c] = std::ssize(mutation_fraction_);
+    if (c == tree.root) { continue; }
+    const auto& node = tree.at(c);
+    auto t_p = tree.at(node.parent).t;
+    auto prev = t_p;
+    for (const auto& m : node.mutations) {
+      mutation_fraction_.push_back((m.t - t_p) / (node.t - t_p));
+      mutation_strictly_after_previous_.push_back(m.t > prev ? 1 : 0);
+      prev = m.t;
+    }
+  }
+  mutation_begin_[n] = std::ssize(mutation_fraction_);
+
   // R_b and M_b (doc section 2)
   branch_rate_.assign(n, 0.0);
   branch_mutations_.assign(n, 0);
@@ -173,6 +189,26 @@ auto Node_hmc::ages_of(const std::vector<double>& q, std::vector<double>& ages, 
   }
 }
 
+// The same conditions as `Subrun::ratio_move_with`, in time coordinates: every node strictly older than its children,
+// every mutation strictly inside its branch, and mutations that were strictly ordered stay strictly ordered.  Mutation
+// times are computed exactly as `apply` writes them.
+auto Node_hmc::times_strictly_ordered(const std::vector<double>& ages) const -> bool {
+  auto t_of = [&](Node_index v) { return pos_[v] >= 0 ? t_ref_ - ages[pos_[v]] : tree_->at(v).t; };
+  for (Node_index c = 0; c != std::ssize(*tree_); ++c) {
+    if (c == tree_->root) { continue; }
+    auto t_p2 = t_of(tree_->at(c).parent), t_c2 = t_of(c);
+    if (not (t_p2 < t_c2)) { return false; }
+    auto prev = t_p2;
+    for (auto k = mutation_begin_[c]; k != mutation_begin_[c + 1]; ++k) {
+      auto t = t_p2 + mutation_fraction_[k] * (t_c2 - t_p2);
+      if (not (t > t_p2 && t < t_c2)) { return false; }
+      if (mutation_strictly_after_previous_[k] && not (t > prev)) { return false; }
+      prev = t;
+    }
+  }
+  return true;
+}
+
 auto Node_hmc::mu_of(const std::vector<double>& q) const -> double {
   return i_psi_ >= 0 ? std::exp(q[i_psi_] - q[0]) : params_.mu;
 }
@@ -238,6 +274,8 @@ auto Node_hmc::log_density(const std::vector<double>& q, std::vector<double>* gr
   } else if (pop_kind_ == Pop_kind::skygrid && i_phi0_ >= 0 && not std::isfinite(q[i_phi0_] + q[0])) {
     return outside(Node_hmc_outside::not_finite);
   }
+
+  if (not times_strictly_ordered(ages)) { return outside(Node_hmc_outside::not_finite); }
 
   auto mu = mu_of(q);
   auto pop = pop_model_of(q);
@@ -364,7 +402,7 @@ auto Node_hmc::log_density(const std::vector<double>& q, std::vector<double>* gr
     for (auto k = 0; k != std::ssize(calibration_pos_); ++k) {
       const auto& cal = params_.calibrations->calibrations[k];
       auto i = calibration_pos_[k];
-      g_a[i] += cal.prior.d_log_density(cal.age_of(t_ref_ - ages[i])) / 365.0;
+      g_a[i] -= cal.d_log_density_at(t_ref_ - ages[i]);  // a = t_ref - t
     }
   }
 
@@ -418,19 +456,26 @@ auto Node_hmc::log_density(const std::vector<double>& q, std::vector<double>* gr
   return value;
 }
 
-auto Node_hmc::apply(const std::vector<double>& q, Phylo_tree& tree) const -> Values {
+auto Node_hmc::apply(const std::vector<double>& q, Phylo_tree& tree) const -> std::optional<Values> {
   auto ages = std::vector<double>{}, r = std::vector<double>{};
   ages_of(q, ages, r);
   auto new_t = [&](Node_index v) { return pos_[v] >= 0 ? t_ref_ - ages[pos_[v]] : tree.at(v).t; };
   // Mutations first, while `tree` still holds the old times
   for (Node_index c = 0; c != std::ssize(tree); ++c) {
-    if (c == tree.root || tree.at(c).mutations.empty()) { continue; }
+    if (c == tree.root) { continue; }
     auto& node = tree.at(c);
     auto t_p = tree.at(node.parent).t, t_c = node.t;
     auto t_p2 = new_t(node.parent), t_c2 = new_t(c);
+    if (not (t_p2 < t_c2)) { return std::nullopt; }
+    auto prev_old = t_p, prev_new = t_p2;
     for (auto& m : node.mutations) {
       auto f = (m.t - t_p) / (t_c - t_p);
-      m.t = std::clamp(t_p2 + f * (t_c2 - t_p2), t_p2, t_c2);
+      auto t = t_p2 + f * (t_c2 - t_p2);
+      if (not (t > t_p2 && t < t_c2)) { return std::nullopt; }
+      if (m.t > prev_old && not (t > prev_new)) { return std::nullopt; }
+      prev_old = m.t;
+      prev_new = t;
+      m.t = t;
     }
   }
   for (auto i = 0; i != std::ssize(inner_); ++i) { tree.at(inner_[i]).t = t_ref_ - ages[i]; }

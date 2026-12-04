@@ -79,7 +79,9 @@ class Node_hmc {
     double mu;
     std::shared_ptr<const Pop_model> pop_model;
   };
-  auto apply(const std::vector<double>& q, Phylo_tree& tree) const -> Values;
+  // nullopt if a node would not be strictly older than its children or a mutation would not stay strictly inside its
+  // branch and in strict order (in time coordinates); `tree` is then left partly written and must be discarded
+  auto apply(const std::vector<double>& q, Phylo_tree& tree) const -> std::optional<Values>;
 
   // R_b of the branch above `node` (doc section 2): log G_b = -mu R_b L_b + M_b log mu + const
   auto branch_rate(Node_index node) const -> double { return branch_rate_[node]; }
@@ -107,6 +109,11 @@ class Node_hmc {
   Node_vector<double> branch_rate_;        // R_b by child node
   Node_vector<int> branch_mutations_;      // M_b by child node
   int64_t total_mutations_ = 0;
+  // Relative positions of the mutations on each branch, flattened in node order (`mutation_begin_` has n + 1
+  // offsets), and whether each one is strictly after the previous mutation (or the top of the branch)
+  std::vector<int64_t> mutation_begin_;
+  std::vector<double> mutation_fraction_;
+  std::vector<char> mutation_strictly_after_previous_;
   std::vector<int> calibration_pos_;       // position in `inner_` of each calibrated node
   std::vector<double> skygrid_shape_;      // delta_k
   int i_psi_ = -1, i_phi1_ = -1, i_phi2_ = -1, i_phi0_ = -1;
@@ -114,6 +121,8 @@ class Node_hmc {
   std::vector<double> masses_;
 
   auto ages_of(const std::vector<double>& q, std::vector<double>& ages, std::vector<double>& r) const -> void;
+  // The ordering condition of `apply` for the ages `ages` and the relative mutation positions of the start state
+  auto times_strictly_ordered(const std::vector<double>& ages) const -> bool;
   auto mu_of(const std::vector<double>& q) const -> double;
   auto pop_model_of(const std::vector<double>& q) const -> std::shared_ptr<const Pop_model>;
 };

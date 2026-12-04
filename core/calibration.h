@@ -94,12 +94,17 @@ struct Calibration {
 
   int config_line = 0;  // 1-based line of the `calibration` keyword, for error messages
 
+  // The year of every calibration age convention (doc/extended/calibration.md)
+  static constexpr double k_days_per_year = 365.0;
+
   // Node age in years, given the node's time in days since 2020-01-01.
-  auto age_of(double t) const -> double { return (reference_t - t) / 365.0; }
+  auto age_of(double t) const -> double { return (reference_t - t) / k_days_per_year; }
   // Inverse of age_of().
-  auto time_of_age(double age_years) const -> double { return reference_t - 365.0 * age_years; }
+  auto time_of_age(double age_years) const -> double { return reference_t - k_days_per_year * age_years; }
 
   auto log_density_at(double t) const -> double { return prior.log_density(age_of(t)); }
+  // d log_density_at / d t, inside the support
+  auto d_log_density_at(double t) const -> double { return -prior.d_log_density(age_of(t)) / k_days_per_year; }
 
   // Closed interval of node times allowed by the hard support, in days since 2020-01-01.
   auto t_min() const -> double { return time_of_age(prior.support_oldest_age()); }
