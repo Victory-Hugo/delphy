@@ -120,3 +120,21 @@ branch, mu and the population parameters are set, and all derived quantities are
   correction of the local batches are unchanged.
 * Calibrations enter through their densities; their nodes move with everything else.
 * Samples with uncertain dates are held at their current dates during a trajectory.
+
+## 6. Validation
+
+`tests/node_hmc_tests.cpp` and the `Node_hmc_*` tests of `tests/exact_free_topology_tests.cpp`:
+
+| Check | Result |
+|---|---|
+| gradient against a five-point finite difference; 10, 50 and 200 tips, one date and several, constant, exponential, staircase and log-linear Skygrid, with and without calibrations, HKY with two site partitions | largest relative difference 3.4e-7 over 4,740 coordinates |
+| log-Jacobian (with the mutation term) against the numerical determinant of the full map, 8 tips | largest difference 1.3e-9 |
+| mu R_b L_b against `calc_branch_log_G`, branch by branch | largest relative difference 1.8e-14 |
+| q-space density minus `log_extra` against the target of freshly built runs | constant to 1e-11 |
+| a trajectory and the reversed trajectory from its end | back at the start to 1e-10 |
+| halving the step at a fixed integration time (constant population) | median ratio of the energy errors 4.02 |
+| prior recovery: no mutations, negligible clock rate, trajectories only; root age (two-sample KS against exact draws) and last coalescent interval (one-sample KS), 10 and 50 tips | p = 0.75 / 0.58 and 0.28 / 0.40 |
+| successive-conditional stationarity, 3,000 chains: one date and several, calibrations, staircase Skygrid, 20 tips on three threshold parts, with the other moves and with trajectories alone (exponential, calibrated, log-linear Skygrid) | 7 configurations, all \|z\| <= 2.11 |
+| the same with the mutation term left out of the acceptance ratio | detected, \|z\| up to 96 |
+| 1, 2 and 5 threads | identical chains |
+| Debug + AddressSanitizer (17 tests; the Debug build also checks at every trajectory end that the q-space density and the recomputed target differ by the same constant as at the start); ThreadSanitizer (7 tests) | pass, no report |
