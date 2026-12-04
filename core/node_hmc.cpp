@@ -228,6 +228,17 @@ auto Node_hmc::log_density(const std::vector<double>& q, std::vector<double>* gr
   if (not (ages[0] <= params_.max_root_age)) { return outside(Node_hmc_outside::root_beyond_grid); }
   auto age_of_node = [&](Node_index v) { return pos_[v] >= 0 ? ages[pos_[v]] : t_ref_ - tree_->at(v).t; };
 
+  // A diverging trajectory can underflow or overflow the exponentials of the parameter coordinates; such points are
+  // outside the support and must be caught before a population model is built from them
+  auto positive_finite = [](double x) { return x > 0.0 && std::isfinite(x); };
+  if (not positive_finite(mu_of(q))) { return outside(Node_hmc_outside::not_finite); }
+  if (pop_kind_ == Pop_kind::exponential) {
+    if (i_phi1_ >= 0 && not positive_finite(std::exp(q[i_phi1_] + q[0]))) { return outside(Node_hmc_outside::not_finite); }
+    if (i_phi2_ >= 0 && not std::isfinite(q[i_phi2_] * std::exp(-q[0]))) { return outside(Node_hmc_outside::not_finite); }
+  } else if (pop_kind_ == Pop_kind::skygrid && i_phi0_ >= 0 && not std::isfinite(q[i_phi0_] + q[0])) {
+    return outside(Node_hmc_outside::not_finite);
+  }
+
   auto mu = mu_of(q);
   auto pop = pop_model_of(q);
   const auto eta = q[0];

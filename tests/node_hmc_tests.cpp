@@ -452,6 +452,29 @@ TEST(Node_hmc_dynamics, halving_the_step_quarters_the_energy_error) {
   EXPECT_LT(median, 5.5);
 }
 
+// A diverging trajectory can drive n0 = exp(phi1 + eta) or mu = exp(psi - eta) to zero or infinity in double
+// precision; such a point is outside the support rather than an exception (this aborted a run with a broken build)
+TEST(Node_hmc_numerics, an_underflowing_parameter_is_outside_the_support) {
+  auto pool = ctpl::thread_pool{1};
+  auto c = Case{.tips = 10, .pop = Pop::exponential};
+  auto tree = make_tree(spread_tip_times(c.tips, c.dated), 29);
+  auto run = make_run(pool, tree, c);
+  auto hmc = run->make_node_hmc();
+  auto n = hmc.dimension();  // ..., psi, phi1, phi2 with mu, n0 and g sampled
+  for (auto [j, value] : {std::pair{n - 2, -1000.0}, std::pair{n - 2, 1000.0}, std::pair{n - 3, -1000.0},
+                          std::pair{n - 3, 1000.0}}) {
+    SCOPED_TRACE(absl::StrFormat("coordinate %d = %g", j, value));
+    auto q = hmc.initial_q();
+    q[j] = value;
+    auto why = Node_hmc_outside::none;
+    auto gradient = std::vector<double>{};
+    auto result = std::optional<double>{};
+    ASSERT_NO_THROW(result = hmc.log_density(q, &gradient, &why));
+    EXPECT_FALSE(result.has_value());
+    EXPECT_EQ(why, Node_hmc_outside::not_finite);
+  }
+}
+
 // (g) Without the option nothing changes; with it, the run refuses a target without the exact correction
 TEST(Node_hmc_dynamics, the_move_needs_the_exact_correction) {
   auto pool = ctpl::thread_pool{1};
