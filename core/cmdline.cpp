@@ -458,6 +458,19 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       ("v0-global-scale-moves-per-global-move",
        "[--v0-global-scale-move] Number of joint time-scale proposals in every global step.  Default 1.",
        cxxopts::value<int>()->default_value("1"))
+      ("v0-ratio-root-move",
+       "[--v0-human-mode only, experimental] The ratio form of the joint time-scale move, in place of "
+       "--v0-global-scale-move: every inner node is anchored at the age of the oldest sample below it, the root's "
+       "distance above its anchor is multiplied by s = exp(u), every other inner node keeps its relative position "
+       "between its anchor and its parent, mutations keep their relative positions on their branches, and the global "
+       "parameters move as with --v0-global-scale-move.  Nodes never pass below a sample.  With one sampling date it is "
+       "the same move.  Uses --v0-global-scale-window and --v0-global-scale-moves-per-global-move.  "
+       "See doc/extended/ratio_moves.md.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-ratio-anchor-calibrated",
+       "[--v0-ratio-root-move] Also anchor at the calibrated nodes other than the root: they keep their ages, and so does "
+       "everything below them.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-history-gibbs",
        "[--v0-human-mode only, experimental] Add the single-site mutational-history Gibbs updates to every batch of "
        "local moves.  Delphy's existing history proposal redraws every site of a path at once from a Jukes-Cantor "
@@ -2421,7 +2434,21 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                 << "experimental, see doc/extended/exact_coalescent.md)\n";
     }
 
-    if (opts["v0-global-scale-move"].as<bool>()) {
+    auto ratio_root_move = opts["v0-ratio-root-move"].as<bool>();
+    if (ratio_root_move && opts["v0-global-scale-move"].as<bool>()) {
+      std::cerr << "ERROR: --v0-ratio-root-move replaces --v0-global-scale-move; give only one of them\n";
+      std::exit(EXIT_FAILURE);
+    }
+    if (opts["v0-ratio-anchor-calibrated"].as<bool>() && not ratio_root_move) {
+      std::cerr << "ERROR: --v0-ratio-anchor-calibrated needs --v0-ratio-root-move\n";
+      std::exit(EXIT_FAILURE);
+    }
+    if (ratio_root_move) {
+      run->set_global_scale_anchors(opts["v0-ratio-anchor-calibrated"].as<bool>()
+                                    ? Run::Global_scale_anchors::ratio_with_calibrations
+                                    : Run::Global_scale_anchors::ratio);
+    }
+    if (opts["v0-global-scale-move"].as<bool>() || ratio_root_move) {
       try {
         run->set_global_scale_move_window(opts["v0-global-scale-window"].as<double>());
         run->set_global_scale_moves_per_global_move(opts["v0-global-scale-moves-per-global-move"].as<int>());
@@ -2430,7 +2457,11 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
         std::cerr << "ERROR: --v0-global-scale-move: " << e.what() << "\n";
         std::exit(EXIT_FAILURE);
       }
-      std::cerr << "Joint time-scale move: ON (window " << opts["v0-global-scale-window"].as<double>() << ", "
+      std::cerr << (ratio_root_move ? (opts["v0-ratio-anchor-calibrated"].as<bool>()
+                                       ? "Joint time-scale move, ratio form with calibrated anchors: ON (window "
+                                       : "Joint time-scale move, ratio form: ON (window ")
+                                    : "Joint time-scale move: ON (window ")
+                << opts["v0-global-scale-window"].as<double>() << ", "
                 << opts["v0-global-scale-moves-per-global-move"].as<int>() << " proposal(s) per global step; experimental, see "
                 << "doc/extended/global_scale_move.md)\n";
     } else if (opts.count("v0-global-scale-window") > 0 || opts.count("v0-global-scale-moves-per-global-move") > 0) {

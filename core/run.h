@@ -228,6 +228,20 @@ class Run {
     // time and no population floor (the three terms then add to -log s analytically).  NaN otherwise.
     double scale_free_residual = std::numeric_limits<double>::quiet_NaN();
   };
+  // Anchors of the joint time-scale move.  `youngest_sample` is the move described above.  With `ratio`, every inner
+  // node v is anchored at m_v, the age of the oldest sample below it (`ratio_with_calibrations`: or of the oldest
+  // calibrated node below it, which then stays where it is with everything below it).  The move adds u to
+  // eta = log(a_root - m_root) and keeps every ratio r_v = (a_v - m_v) / (a_parent(v) - m_v) and the relative position
+  // of every mutation on its branch; the global parameters move as above.  Then
+  //   log |Jacobian| = u + sum_{moved v != root} log((a'_p(v) - m_v) / (a_p(v) - m_v))
+  //                    + sum_b M_b log(L_b' / L_b) + ([n0] - [mu] - [g]) u.
+  // With one sampling date and no calibrated anchors every m_v is zero and the move is bit for bit the
+  // `youngest_sample` move.  See doc/extended/ratio_moves.md.
+  enum class Global_scale_anchors { youngest_sample, ratio, ratio_with_calibrations };
+  auto global_scale_anchors() const -> Global_scale_anchors { return global_scale_anchors_; }
+  auto set_global_scale_anchors(Global_scale_anchors anchors) -> void { global_scale_anchors_ = anchors; }
+  auto ratio_root_move_with(double log_scale, double uniform_draw) -> Global_scale_move_result;
+
   auto global_scale_move_enabled() const -> bool { return global_scale_move_enabled_; }
   auto set_global_scale_move_enabled(bool enabled) -> void;
   auto global_scale_move_window() const -> double { return global_scale_move_window_; }
@@ -799,6 +813,7 @@ class Run {
   mutable double log_coal_exact_correction_ = 0.0;
   bool exact_coalescent_correction_ = false;
   bool global_scale_move_enabled_ = false;
+  Global_scale_anchors global_scale_anchors_ = Global_scale_anchors::youngest_sample;
   double global_scale_move_window_ = 0.1;
   int global_scale_moves_per_global_move_ = 1;
   double history_gibbs_weight_ = 0.0;

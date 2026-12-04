@@ -1564,6 +1564,40 @@ TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_
   EXPECT_EQ(states[0], states[2]);
 }
 
+// The same with the ratio form of the joint time-scale move, anchored at the calibrated nodes, in every global step
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_a_chain_with_the_ratio_move) {
+  auto g = std::mt19937_64{32};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 1.5 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto anchors : {Run::Global_scale_anchors::ratio, Run::Global_scale_anchors::ratio_with_calibrations}) {
+    for (auto threads : {1, 2, 5}) {
+      auto pool = ctpl::thread_pool{threads};
+      auto run = make_run(pool, tree, 9, c);
+      run->set_global_scale_anchors(anchors);
+      run->set_global_scale_move_window(0.3);
+      run->set_global_scale_moves_per_global_move(2);
+      run->set_global_scale_move_enabled(true);
+      run->do_mcmc_steps(c.batch * 300);
+      EXPECT_GT(run->global_scale_moves_accepted(), 50);
+      auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+      for (const auto& node : index_order_traversal(run->tree())) {
+        state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+      }
+      states.push_back(state);
+    }
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+  EXPECT_EQ(states[3], states[4]);
+  EXPECT_EQ(states[3], states[5]);
+  EXPECT_NE(states[0], states[3]);
+}
+
 // Control for the two tests above: the same chains without the age prior of the clade are detected
 TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_are_detected) {
   if (estd::is_debug_enabled) { GTEST_SKIP() << "statistical control, Release only"; }
@@ -1809,6 +1843,7 @@ struct Scale_case {
   std::vector<Ref_calibration> cals = {};
   bool threshold = false;
   bool smoothness_and_barrier = false;         // Skygrid with the smoothness sampled and the low-population barrier on
+  Run::Global_scale_anchors anchors = Run::Global_scale_anchors::youngest_sample;
 };
 
 // Gamma prior of the sampled smoothness, and a barrier high enough to carry weight at these population sizes
@@ -1817,7 +1852,7 @@ constexpr auto k_barrier_scale = 0.5;
 auto barrier_loc() -> double { return std::log(0.8 * k_n0); }
 
 // Mistakes put into the acceptance ratio from outside, for the negative controls
-enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation };
+enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation, ratio_without_the_root_term };
 
 struct Scale_stationarity {
   std::vector<std::pair<std::string, double>> z;  // paired z of (final - initial) over the chains
@@ -1925,6 +1960,11 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
       run->set_skygrid_low_gamma_barrier_enabled(true);
     }
 
+    run->set_global_scale_anchors(sc.anchors);
+    auto move = [&](double u, double draw) {
+      return sc.anchors == Run::Global_scale_anchors::youngest_sample ? run->global_scale_move_with(u, draw)
+                                                                      : run->ratio_root_move_with(u, draw);
+    };
     run->do_mcmc_steps(0);
     auto before = features(*run);
     for (auto it = 0; it != iterations; ++it) {
@@ -1939,14 +1979,16 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
         auto draw = uniform(g);
         ++proposed;
         if (error == Scale_error::none) {
-          accepted += run->global_scale_move_with(u, draw).accepted ? 1 : 0;
+          accepted += move(u, draw).accepted ? 1 : 0;
           continue;
         }
-        auto result = run->global_scale_move_with(u, 0.0);   // taken whenever it is in the support
+        auto result = move(u, 0.0);   // taken whenever it is in the support
         if (not result.accepted) { continue; }
         auto log_alpha = result.log_alpha;
         if (error == Scale_error::rate_not_in_the_jacobian) {
           log_alpha += u;
+        } else if (error == Scale_error::ratio_without_the_root_term) {
+          log_alpha -= u;
         } else {
           // the exponential model with mu, n0 and g sampled has (n_internal - 1) u besides the mutation terms
           log_alpha += u * n_mutations - (result.log_jacobian - (n_internal - 1) * u);
@@ -1954,7 +1996,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
         if (std::log(draw) < log_alpha) {
           ++accepted;
         } else {
-          CHECK(run->global_scale_move_with(-u, 0.0).accepted);
+          CHECK(move(-u, 0.0).accepted);
         }
       }
     }
@@ -2027,6 +2069,57 @@ TEST(Global_scale_move_stationarity, dated_exponential_with_calibrations) {
 TEST(Global_scale_move_stationarity, dated_exponential_on_several_parts) {
   auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
   check_scale_stationarity("dated, three parts", {.tips = tips, .threshold = true}, 406);
+}
+
+// The ratio form of the move (anchors at the oldest sample below each node; optionally at calibrated nodes)
+namespace {
+constexpr auto k_ratio = Run::Global_scale_anchors::ratio;
+constexpr auto k_ratio_cal = Run::Global_scale_anchors::ratio_with_calibrations;
+auto scale_cals() -> std::vector<Ref_calibration> {
+  return {{.name = "clade", .taxa = {"S0", "S1", "S3"}, .density = Ref_density::uniform, .a = 0.5, .b = 5.0},
+          {.name = "root", .density = Ref_density::uniform, .a = 3.0, .b = 9.0}};
+}
+}  // namespace
+
+TEST(Ratio_root_move_stationarity, one_date_exponential_free_topology) {
+  check_scale_stationarity("ratio, one date, exponential", {.tips = one_date_tips(), .anchors = k_ratio}, 411);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_free_topology) {
+  check_scale_stationarity("ratio, dated, exponential", {.tips = dated_tips(), .anchors = k_ratio}, 412);
+}
+
+TEST(Ratio_root_move_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("ratio, dated, staircase",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .anchors = k_ratio}, 413);
+}
+
+TEST(Ratio_root_move_stationarity, dated_skygrid_with_sampled_smoothness_and_barrier) {
+  check_scale_stationarity("ratio, dated, staircase, smoothness sampled, barrier",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true,
+                            .anchors = k_ratio}, 417);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_with_calibrations) {
+  check_scale_stationarity("ratio, dated, calibrated", {.tips = dated_tips(), .cals = scale_cals(), .anchors = k_ratio},
+                           415);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_with_calibrations_as_anchors) {
+  check_scale_stationarity("ratio, dated, calibrated anchors",
+                           {.tips = dated_tips(), .cals = scale_cals(), .anchors = k_ratio_cal}, 418);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_on_several_parts) {
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  check_scale_stationarity("ratio, dated, three parts", {.tips = tips, .threshold = true, .anchors = k_ratio}, 416);
+}
+
+TEST(Ratio_root_move_stationarity, a_missing_root_term_of_the_jacobian_is_detected) {
+  auto wrong = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips(), .anchors = k_ratio}, 412,
+                                      Scale_error::ratio_without_the_root_term);
+  print("control: ratio move without the Jacobian term of eta", wrong);
+  if (not estd::is_debug_enabled) { EXPECT_GT(wrong.max_abs_z(), 5.0); }
 }
 
 TEST(Global_scale_move_stationarity, a_wrong_jacobian_is_detected) {

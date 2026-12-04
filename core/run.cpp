@@ -1720,7 +1720,11 @@ auto Run::check_global_scale_move_supported() const -> void {
 auto Run::global_scale_move() -> void {
   auto u = absl::Uniform(bitgen_, -global_scale_move_window_, +global_scale_move_window_);
   auto accept_draw = absl::Uniform(bitgen_, 0.0, 1.0);
-  global_scale_move_with(u, accept_draw);
+  if (global_scale_anchors_ == Global_scale_anchors::youngest_sample) {
+    global_scale_move_with(u, accept_draw);
+  } else {
+    ratio_root_move_with(u, accept_draw);
+  }
 }
 
 // The ages of the inner nodes, measured back from the youngest sample, are multiplied by s = exp(u); the samples stay
@@ -1878,6 +1882,223 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
     result.scale_free_residual = (result.delta_log_G + result.delta_log_coalescent + result.log_jacobian) + u;
     global_scale_max_abs_residual_ = std::max(global_scale_max_abs_residual_, std::abs(result.scale_free_residual));
   }
+  result.log_alpha = std::isfinite(new_target)
+      ? (new_target - old_target) + result.log_jacobian
+      : -std::numeric_limits<double>::infinity();
+
+  if (result.log_alpha >= 0.0 || accept_draw < std::exp(result.log_alpha)) {
+    result.accepted = true;
+    ++global_scale_accepted_;
+    global_scale_abs_u_accepted_ += std::abs(u);
+    repartition();
+    return result;
+  }
+
+  tree_ = std::move(snapshot);
+  ++ref_version_;
+  set_mu(old_mu);
+  pop_model_ = old_pop_model;
+  coalescent_prior_.pop_model_changed(pop_model_);
+  invalidate_derived_quantities();
+  validate_derived_quantities();
+  return result;
+}
+
+// The ratio form of the joint time-scale move (see run.h and doc/extended/ratio_moves.md).  Ages a = t_ref - t are
+// measured back from the latest sample.  Frozen nodes keep their ages: the samples and, with
+// `ratio_with_calibrations`, the calibrated inner nodes other than the root, together with everything below them.  For
+// every other inner node m_v is the age of the oldest frozen node below it.  The root moves to
+// m_R + exp(u) (a_R - m_R); every other moved node keeps r_v = (a_v - m_v) / (a_p - m_v), so that
+// a'_v = m_v + lambda_v (a_v - m_v) with lambda_v = (a'_p - m_v) / (a_p - m_v), the factor that also enters the
+// Jacobian.  When m_v = m_p, lambda_v = lambda_p exactly; the factor is then copied rather than recomputed, and the
+// Jacobian terms equal to u are counted and multiplied once, so that with one sampling date (every m_v = 0) the
+// arithmetic is that of `global_scale_move_with` and the two moves agree bit for bit.
+auto Run::ratio_root_move_with(double u, double accept_draw) -> Global_scale_move_result {
+  if (not std::isfinite(u)) {
+    throw std::invalid_argument("The log scale of the ratio time-scale move must be finite");
+  }
+  check_global_scale_move_supported();
+  if (not tree_.at_root().mutations.empty()) {
+    normalize_root();  // mutations above the root have no age; fold them into the reference sequence
+    invalidate_derived_quantities();
+  }
+  validate_derived_quantities();
+  auto result = Global_scale_move_result{};
+  result.log_scale = u;
+
+  const auto old_log_G = log_G_;
+  const auto old_log_coal = log_coalescent_prior_ + log_coal_exact_correction_;
+  const auto old_log_other = log_other_priors_;
+  const auto old_log_calib = log_calibration_prior_;
+  const auto old_target = old_log_G + old_log_coal + old_log_other + old_log_calib;
+
+  const auto old_pop_model = pop_model_;
+  const Pop_model& raw_pop_model = *old_pop_model;
+  const auto is_exp = typeid(raw_pop_model) == typeid(Exp_pop_model);
+  const auto scale_mu = mu_move_enabled_;
+  const auto scale_n0 = is_exp && final_pop_size_move_enabled_;
+  const auto scale_g = is_exp && pop_growth_rate_move_enabled_;
+
+  const auto s = std::exp(u);
+  const auto t_ref = calc_max_tip_time(tree_);
+  const auto root = tree_.root;
+
+  auto new_g = 0.0;
+  if (is_exp) {
+    const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
+    new_g = scale_g ? exp_pop_model.growth_rate() / s : exp_pop_model.growth_rate();
+  }
+  auto new_gamma = std::vector<double>{};
+  if (not is_exp) {
+    new_gamma = static_cast<const Skygrid_pop_model&>(raw_pop_model).gamma();
+    for (auto& value : new_gamma) { value += u; }
+  }
+  ++global_scale_proposed_;
+  if ((scale_g && (new_g < pop_g_min_ || new_g > pop_g_max_))
+      || (not is_exp && not skygrid_gammas_are_representable(new_gamma))) {
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    return result;
+  }
+
+  // Anchors
+  auto frozen = Node_vector<bool>(tree_.size(), false);
+  for (const auto& node : index_order_traversal(tree_)) { frozen[node] = tree_.at(node).is_tip(); }
+  if (global_scale_anchors_ == Global_scale_anchors::ratio_with_calibrations) {
+    for (auto node : calibration_nodes_) {
+      if (node != k_no_node && node != root) { frozen[node] = true; }
+    }
+  }
+  auto age = Node_vector<double>(tree_.size(), 0.0);
+  for (const auto& node : index_order_traversal(tree_)) { age[node] = t_ref - tree_.at(node).t; }
+  auto anchor = Node_vector<double>(tree_.size(), 0.0);
+  for (const auto& node : post_order_traversal(tree_)) {
+    if (tree_.at(node).is_tip()) { continue; }
+    auto m = -std::numeric_limits<double>::infinity();
+    for (auto child : tree_.at(node).children) { m = std::max(m, frozen[child] ? age[child] : anchor[child]); }
+    anchor[node] = m;
+  }
+
+  // New ages of the moved nodes, in pre-order
+  auto moved = Node_vector<bool>(tree_.size(), false);
+  auto new_age = age;
+  auto lambda = Node_vector<double>(tree_.size(), 1.0);
+  auto log_lambda = Node_vector<double>(tree_.size(), 0.0);
+  auto lambda_is_s = Node_vector<bool>(tree_.size(), false);
+  auto count_u = int64_t{0};     // Jacobian terms equal to u
+  auto other_jacobian = 0.0;     // the rest
+  auto valid = std::isfinite(s) && s > 0.0;
+  for (const auto& node : pre_order_traversal(tree_)) {
+    if (not valid) { break; }
+    if (frozen[node] || tree_.at(node).is_tip()) { continue; }
+    auto m = anchor[node];
+    if (node == root) {
+      moved[node] = true;
+      lambda[node] = s;
+      log_lambda[node] = u;
+      lambda_is_s[node] = true;
+      ++count_u;
+    } else {
+      auto p = tree_.at(node).parent;
+      if (not moved[p]) { continue; }
+      moved[node] = true;
+      if (m == anchor[p]) {
+        lambda[node] = lambda[p];
+        log_lambda[node] = log_lambda[p];
+        lambda_is_s[node] = lambda_is_s[p];
+      } else {
+        lambda[node] = (new_age[p] - m) / (age[p] - m);
+        log_lambda[node] = std::log(lambda[node]);
+      }
+      if (lambda_is_s[node]) { ++count_u; } else { other_jacobian += log_lambda[node]; }
+    }
+    if (not (age[node] - m > 0.0)) { valid = false; break; }
+    new_age[node] = m + lambda[node] * (age[node] - m);
+  }
+  // The new root must fit the pinned grid, as for `global_scale_move_with`
+  valid = valid && new_age[root]
+      <= (coalescent_prior_.cell_growth() != 1.0
+          ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_,
+                                     coalescent_prior_.cell_growth())
+          : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_));
+
+  // Branches below moved nodes: order, and the mutations' relative positions
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (not valid) { break; }
+    const auto& n = tree_.at(node);
+    if (n.parent == k_no_node || not moved[n.parent]) { continue; }
+    auto p = n.parent;
+    // In time coordinates, as in `global_scale_move_with`
+    auto t_parent = t_ref - new_age[p];
+    auto t_child = moved[node] ? t_ref - new_age[node] : n.t;
+    if (not (std::isfinite(t_parent) && std::isfinite(t_child) && t_parent < t_child)) {
+      valid = false;
+      break;
+    }
+    if (n.mutations.empty()) { continue; }
+    auto same_scale = moved[node] ? anchor[node] == anchor[p] : age[node] == anchor[p];
+    auto num_muts = std::ssize(n.mutations);
+    if (same_scale) {
+      if (lambda_is_s[p]) { count_u += num_muts; } else { other_jacobian += num_muts * log_lambda[p]; }
+      for (const auto& m : n.mutations) {
+        auto t_mut = t_ref - (anchor[p] + lambda[p] * ((t_ref - m.t) - anchor[p]));
+        if (not (std::isfinite(t_mut) && t_mut >= t_parent && t_mut <= t_child)) { valid = false; break; }
+      }
+    } else {
+      auto old_length = age[p] - age[node];
+      if (not (old_length > 0.0)) { valid = false; break; }
+      other_jacobian += num_muts * std::log((new_age[p] - new_age[node]) / old_length);
+    }
+  }
+  if (not valid) {
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    return result;
+  }
+
+  const auto powers = (scale_n0 ? 1 : 0) - (scale_mu ? 1 : 0) - (scale_g ? 1 : 0);
+  result.log_jacobian = static_cast<double>(count_u + powers) * u + other_jacobian;
+
+  auto snapshot = tree_;
+  for (const auto& node : index_order_traversal(tree_)) {
+    auto& n = tree_.at(node);
+    if (n.parent == k_no_node || not moved[n.parent] || n.mutations.empty()) { continue; }
+    auto p = n.parent;
+    auto same_scale = moved[node] ? anchor[node] == anchor[p] : age[node] == anchor[p];
+    if (same_scale) {
+      for (auto& m : n.mutations) { m.t = t_ref - (anchor[p] + lambda[p] * ((t_ref - m.t) - anchor[p])); }
+    } else {
+      auto t_parent = t_ref - new_age[p];
+      auto t_child = t_ref - new_age[node];
+      auto ratio = (new_age[p] - new_age[node]) / (age[p] - age[node]);
+      for (auto& m : n.mutations) {
+        m.t = std::clamp(t_child - ((t_ref - age[node]) - m.t) * ratio, t_parent, t_child);
+      }
+    }
+  }
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (moved[node]) { tree_.at(node).t = t_ref - new_age[node]; }
+  }
+
+  const auto old_mu = mu();
+  if (scale_mu) { set_mu(old_mu / s); }
+  if (is_exp) {
+    const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
+    pop_model_ = std::make_shared<Exp_pop_model>(
+        exp_pop_model.t0(), scale_n0 ? s * exp_pop_model.pop_at_t0() : exp_pop_model.pop_at_t0(), new_g,
+        exp_pop_model.min_pop());
+  } else {
+    const auto& skygrid = static_cast<const Skygrid_pop_model&>(raw_pop_model);
+    pop_model_ = std::make_shared<Skygrid_pop_model>(skygrid.x(), std::move(new_gamma), skygrid.type());
+  }
+  coalescent_prior_.pop_model_changed(pop_model_);
+  invalidate_derived_quantities();
+  validate_derived_quantities();
+
+  const auto new_log_coal = log_coalescent_prior_ + log_coal_exact_correction_;
+  const auto new_target = log_G_ + new_log_coal + log_other_priors_ + log_calibration_prior_;
+  result.delta_log_G = log_G_ - old_log_G;
+  result.delta_log_coalescent = new_log_coal - old_log_coal;
+  result.delta_log_other_priors = log_other_priors_ - old_log_other;
+  result.delta_log_calibration = log_calibration_prior_ - old_log_calib;
   result.log_alpha = std::isfinite(new_target)
       ? (new_target - old_target) + result.log_jacobian
       : -std::numeric_limits<double>::infinity();

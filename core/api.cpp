@@ -387,7 +387,11 @@ auto run_to_api_params(const Run& run) -> flatbuffers::DetachedBuffer {
     if (run.global_scale_move_enabled()) {
       params_builder.add_global_scale_move_window(run.global_scale_move_window());
       params_builder.add_global_scale_moves_per_global_move(run.global_scale_moves_per_global_move());
+      if (run.global_scale_anchors() != Run::Global_scale_anchors::youngest_sample) {
+        params_builder.add_global_scale_anchors(static_cast<int32_t>(run.global_scale_anchors()));
+      }
     }
+    if (run.fast_global_step()) { params_builder.add_fast_global_step(true); }
     params_builder.add_prng_state(api_prng_state);
     params_builder.add_sub_prng_states(api_sub_prng_states);
     if (not api_stencil_cut_points.IsNull()) { params_builder.add_partition_stencil_cut_points(api_stencil_cut_points); }
@@ -601,8 +605,14 @@ auto apply_api_params_to_run(const uint8_t* params_fb, Run& run) -> void {
     }
     run.set_global_scale_move_window(api_params->global_scale_move_window());
     run.set_global_scale_moves_per_global_move(api_params->global_scale_moves_per_global_move());
+    auto anchors = api_params->global_scale_anchors();
+    if (anchors < 0 || anchors > 2) {
+      throw std::invalid_argument(absl::StrFormat("Unknown anchors %d of the joint time-scale move", anchors));
+    }
+    run.set_global_scale_anchors(static_cast<Run::Global_scale_anchors>(anchors));
     run.set_global_scale_move_enabled(true);
   }
+  run.set_fast_global_step(api_params->fast_global_step());
 
   // Mpox hack
   run.set_mpox_hack_enabled(api_params->mpox_hack_enabled());

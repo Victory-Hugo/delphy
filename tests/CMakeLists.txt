@@ -39,6 +39,7 @@ add_executable(tests
   pop_model_tests.cpp
   pop_moves_prior_recovery_tests.cpp
   posterior_stats_tests.cpp
+  ratio_moves_tests.cpp
   ref_site_stats_tests.cpp
   run_diagnostics_tests.cpp
   safe_gamma_math_tests.cpp
