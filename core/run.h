@@ -594,11 +594,21 @@ class Run {
   auto set_marginal_node_time_weight(double weight) -> void;
   auto marginal_node_time_window() const -> double { return marginal_node_time_window_; }
   auto set_marginal_node_time_window(double window) -> void;
+  // The local ratio move (doc/extended/ratio_moves.md, section 3).  Off (weight zero) by default.
+  auto ratio_move_weight() const -> double { return ratio_move_weight_; }
+  auto set_ratio_move_weight(double weight) -> void;
+  auto ratio_move_window() const -> double { return ratio_move_window_; }
+  auto set_ratio_move_window(double window) -> void;
+  auto ratio_move_anchor_calibrated() const -> bool { return ratio_move_anchor_calibrated_; }
+  auto set_ratio_move_anchor_calibrated(bool val) -> void { ratio_move_anchor_calibrated_ = val; }
   // Cumulative diagnostics of all three updates (not serialized)
   auto history_gibbs_stats() const -> const History_gibbs_stats& { return history_gibbs_stats_; }
 
   // The parts of the current tree partition (for diagnostics and tests)
   auto subruns() const -> const std::vector<Subrun>& { return subruns_; }
+  // For tests of single local proposals: a part changed through this is out of step with the run until the next
+  // repartition
+  auto subruns_for_testing() -> std::vector<Subrun>& { return subruns_; }
   // How the parts re-identify calibration targets after a topology proposal; see
   // `Subrun::set_incremental_calibration_targets`.  Both ways give the same targets, hence the same chain.
   auto incremental_calibration_targets() const -> bool { return incremental_calibration_targets_; }
@@ -821,6 +831,9 @@ class Run {
   int site_history_refreshes_per_global_move_ = 0;
   double marginal_node_time_weight_ = 0.0;
   double marginal_node_time_window_ = 0.5;
+  double ratio_move_weight_ = 0.0;
+  double ratio_move_window_ = 0.5;
+  bool ratio_move_anchor_calibrated_ = false;
   History_gibbs_stats history_gibbs_stats_{};
   int64_t pop_size_proposed_ = 0;
   int64_t pop_size_accepted_ = 0;

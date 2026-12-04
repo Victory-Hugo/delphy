@@ -1598,6 +1598,38 @@ TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_
   EXPECT_NE(states[0], states[3]);
 }
 
+// The same with the local ratio move in the batches, with and without calibrated anchors
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_a_chain_with_the_local_ratio_move) {
+  auto g = std::mt19937_64{33};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 1.5 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto anchored : {false, true}) {
+    for (auto threads : {1, 2, 5}) {
+      auto pool = ctpl::thread_pool{threads};
+      auto run = make_run(pool, tree, 9, c);
+      run->set_ratio_move_weight(20.0);
+      run->set_ratio_move_anchor_calibrated(anchored);
+      run->do_mcmc_steps(c.batch * 300);
+      EXPECT_GT(run->move_counts()[static_cast<int>(Move_kind::ratio)].accepted, 500);
+      auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+      for (const auto& node : index_order_traversal(run->tree())) {
+        state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+      }
+      states.push_back(state);
+    }
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+  EXPECT_EQ(states[3], states[4]);
+  EXPECT_EQ(states[3], states[5]);
+  EXPECT_NE(states[0], states[3]);
+}
+
 // Control for the two tests above: the same chains without the age prior of the clade are detected
 TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_are_detected) {
   if (estd::is_debug_enabled) { GTEST_SKIP() << "statistical control, Release only"; }
@@ -1844,6 +1876,9 @@ struct Scale_case {
   bool threshold = false;
   bool smoothness_and_barrier = false;         // Skygrid with the smoothness sampled and the low-population barrier on
   Run::Global_scale_anchors anchors = Run::Global_scale_anchors::youngest_sample;
+  bool scale_move = true;                      // propose the joint time-scale move between batches
+  double local_ratio_weight = 0.0;             // weight of the local ratio move in the batches
+  bool local_ratio_anchor_calibrated = false;
 };
 
 // Gamma prior of the sampled smoothness, and a barrier high enough to carry weight at these population sizes
@@ -1961,6 +1996,8 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
     }
 
     run->set_global_scale_anchors(sc.anchors);
+    run->set_ratio_move_weight(sc.local_ratio_weight);
+    run->set_ratio_move_anchor_calibrated(sc.local_ratio_anchor_calibrated);
     auto move = [&](double u, double draw) {
       return sc.anchors == Run::Global_scale_anchors::youngest_sample ? run->global_scale_move_with(u, draw)
                                                                       : run->ratio_root_move_with(u, draw);
@@ -1969,7 +2006,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
     auto before = features(*run);
     for (auto it = 0; it != iterations; ++it) {
       run->do_mcmc_steps(c.batch);
-      for (auto k = 0; k != 4; ++k) {
+      for (auto k = 0; k != (sc.scale_move ? 4 : 0); ++k) {
         auto u = 0.6 * uniform(g) - 0.3;
         auto n_internal = 0, n_mutations = 0;
         for (const auto& node : index_order_traversal(run->tree())) {
@@ -2005,7 +2042,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
   }
 
   auto result = Scale_stationarity{};
-  result.acceptance = static_cast<double>(accepted) / static_cast<double>(proposed);
+  result.acceptance = proposed > 0 ? static_cast<double>(accepted) / static_cast<double>(proposed) : 1.0;
   for (auto i = size_t{0}; i != names.size(); ++i) {
     auto mean = 0.0, square = 0.0;
     for (auto d : differences[i]) { mean += d; square += d * d; }
@@ -2113,6 +2150,54 @@ TEST(Ratio_root_move_stationarity, dated_exponential_with_calibrations_as_anchor
 TEST(Ratio_root_move_stationarity, dated_exponential_on_several_parts) {
   auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
   check_scale_stationarity("ratio, dated, three parts", {.tips = tips, .threshold = true, .anchors = k_ratio}, 416);
+}
+
+// The local ratio move, given most of the weight of the local mix (the other moves add up to 32), without the joint
+// time-scale move
+namespace {
+auto twelve_dated_tips() -> std::vector<double> {
+  return {0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+}
+}  // namespace
+
+TEST(Local_ratio_move_stationarity, one_date_exponential_free_topology) {
+  check_scale_stationarity("local ratio, one date", {.tips = one_date_tips(), .scale_move = false,
+                                                     .local_ratio_weight = 60.0}, 421);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_free_topology) {
+  check_scale_stationarity("local ratio, dated", {.tips = dated_tips(), .scale_move = false,
+                                                  .local_ratio_weight = 60.0}, 422);
+}
+
+TEST(Local_ratio_move_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("local ratio, dated, staircase",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .scale_move = false,
+                            .local_ratio_weight = 60.0}, 423);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_with_calibrations) {
+  check_scale_stationarity("local ratio, dated, calibrated",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false,
+                            .local_ratio_weight = 60.0}, 425);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_with_calibrations_as_anchors) {
+  check_scale_stationarity("local ratio, dated, calibrated anchors",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false,
+                            .local_ratio_weight = 60.0, .local_ratio_anchor_calibrated = true}, 428);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_on_three_parts_with_calibrations) {
+  check_scale_stationarity("local ratio, dated, three parts, calibrated",
+                           {.tips = twelve_dated_tips(), .cals = scale_cals(), .threshold = true, .scale_move = false,
+                            .local_ratio_weight = 60.0}, 426);
+}
+
+TEST(Local_ratio_move_stationarity, together_with_the_ratio_root_move_on_three_parts) {
+  check_scale_stationarity("local ratio + ratio root move, dated, three parts, calibrated",
+                           {.tips = twelve_dated_tips(), .cals = scale_cals(), .threshold = true, .anchors = k_ratio,
+                            .local_ratio_weight = 30.0}, 427);
 }
 
 TEST(Ratio_root_move_stationarity, a_missing_root_term_of_the_jacobian_is_detected) {

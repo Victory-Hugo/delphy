@@ -380,7 +380,8 @@ auto Subrun::mcmc_sub_iteration() -> void {
     // zero the total below, and so the draw from the random stream, is what it has always been.
     auto branch_gibbs_end = spr_end + 0.5 * history_gibbs_weight_;
     auto node_gibbs_end = spr_end + history_gibbs_weight_;
-    auto total_weight = node_gibbs_end + marginal_node_time_weight_;
+    auto marginal_end = node_gibbs_end + marginal_node_time_weight_;
+    auto total_weight = marginal_end + ratio_move_weight_;
     auto r = absl::Uniform(bitgen_, 0.0, total_weight);
     if (r < inner_end) { run_move(Move_kind::inner_node_displace, [this] { inner_node_displace_move(); }); }
     else if (r < tip_end) { run_move(Move_kind::tip_displace, [this] { tip_displace_move(); }); }
@@ -391,8 +392,10 @@ auto Subrun::mcmc_sub_iteration() -> void {
       run_move(Move_kind::branch_history_gibbs, [this] { branch_history_gibbs_move(); });
     } else if (r < node_gibbs_end) {
       run_move(Move_kind::node_state_gibbs, [this] { node_state_gibbs_move(); });
-    } else {
+    } else if (r < marginal_end) {
       run_move(Move_kind::node_time_marginal, [this] { node_time_marginal_move(); });
+    } else {
+      run_move(Move_kind::ratio, [this] { ratio_move(); });
     }
   }
 
@@ -824,6 +827,194 @@ auto Subrun::node_time_marginal_move() -> void {
   history_gibbs_stats_.events_removed += refresh.num_old_events;
   history_gibbs_stats_.events_created += refresh.num_new_events;
   move_accepted_ = true;
+}
+
+auto Subrun::is_ratio_anchor(Node_index node) const -> bool {
+  if (tree_.at(node).is_tip()) { return true; }
+  if (node == tree_.root) { return not includes_run_root_; }
+  if (ratio_move_anchor_calibrated_) {
+    for (const auto& c : calibrations_) {
+      if (c.node == node) { return true; }
+    }
+  }
+  return false;
+}
+
+// Local ratio move: doc/extended/ratio_moves.md, section 3.  Times are used directly: with t_m(w) the time of the
+// oldest anchor below w, the height of w above its anchor is t_m(w) - t_w and its ratio is
+// (t_m(w) - t_w) / (t_m(w) - t_parent).
+auto Subrun::ratio_move() -> void {
+  if (std::ssize(tree_) < 3) { return; }
+
+  // Pick v with probability proportional to 1 / |S(v)|, S(v) the nodes the move changes: v and the inner nodes below
+  // it down to the anchors.  This depends only on the topology and the anchors, which the move leaves alone.  A uniform
+  // draw of v is kept with probability 1/|S(v)| (U <= 1/|S(v)|), so the walk that collects S(v) can stop as soon as
+  // it is larger than 1/U.
+  constexpr auto k_max_attempts = 100;
+  auto moved = Scratch_vector<Node_index>{};
+  auto stack = Scratch_vector<Node_index>{};
+  auto picked = false;
+  for (auto attempt = 0; attempt != k_max_attempts && not picked; ++attempt) {
+    auto v = pick_random_inner_node();
+    if (is_ratio_anchor(v)) { continue; }
+    auto limit = 1.0 / absl::Uniform(bitgen_, 0.0, 1.0);
+    moved.clear();
+    stack.clear();
+    stack.push_back(v);
+    picked = true;
+    while (not stack.empty()) {
+      auto w = stack.back();
+      stack.pop_back();
+      moved.push_back(w);
+      if (static_cast<double>(std::ssize(moved)) > limit) { picked = false; break; }
+      for (auto c : tree_.at(w).children) {
+        if (not is_ratio_anchor(c)) { stack.push_back(c); }
+      }
+    }
+  }
+  if (not picked) { return; }
+  auto u = absl::Uniform(bitgen_, -ratio_move_window_, ratio_move_window_);
+  auto log_uniform = std::log(absl::Uniform(bitgen_, 0.0, 1.0));
+  if (ratio_move_with(moved.front(), u, log_uniform).accepted) { move_accepted_ = true; }
+}
+
+auto Subrun::ratio_move_with(Node_index v, double u, double log_uniform) -> Ratio_move_result {
+  auto result = Ratio_move_result{};
+  CHECK(tree_.at(v).is_inner_node() && not is_ratio_anchor(v));
+  auto is_top = (v == tree_.root);  // only when this part holds the root of the whole tree
+  auto moved = Scratch_vector<Node_index>{};
+  auto stack = Scratch_vector<Node_index>{v};
+  while (not stack.empty()) {
+    auto w = stack.back();
+    stack.pop_back();
+    moved.push_back(w);
+    for (auto c : tree_.at(w).children) {
+      if (not is_ratio_anchor(c)) { stack.push_back(c); }
+    }
+  }
+
+  // Position of every moved node in `moved` (pre-order), and the time of its anchor
+  auto pos = Scratch_flat_hash_map<Node_index, int>{};
+  for (auto i = 0; i != std::ssize(moved); ++i) { pos[moved[i]] = i; }
+  auto t_m = Scratch_vector<double>(std::ssize(moved), +std::numeric_limits<double>::infinity());
+  for (auto i = std::ssize(moved) - 1; i >= 0; --i) {
+    for (auto c : tree_.at(moved[i]).children) {
+      auto it = pos.find(c);
+      t_m[i] = std::min(t_m[i], it == pos.end() ? tree_.at(c).t : t_m[it->second]);
+    }
+  }
+
+  // Propose
+  auto new_t = Scratch_vector<double>(std::ssize(moved));
+  auto log_jac = 0.0;
+  {
+    auto t_v = tree_.at(v).t;
+    auto d = t_m[0] - t_v;
+    if (not (d > 0.0)) { return result; }
+    if (is_top) {
+      new_t[0] = t_m[0] - d * std::exp(u);
+      log_jac += u;
+    } else {
+      auto t_p = tree_.at_parent_of(v).t;
+      auto e = t_v - t_p;
+      auto D = t_m[0] - t_p;
+      if (not (e > 0.0)) { return result; }
+      auto y2 = std::log(d) - std::log(e) + u;
+      auto log_r2 = -std::log1p(std::exp(-y2));
+      auto log_1mr2 = -std::log1p(std::exp(y2));
+      new_t[0] = t_m[0] - std::exp(log_r2) * D;
+      log_jac += (log_r2 + log_1mr2 + std::log(D)) - (std::log(d) + std::log(e) - std::log(D));
+    }
+  }
+  for (auto i = 1; i < std::ssize(moved); ++i) {
+    auto w = moved[i];
+    auto p = tree_.at(w).parent;
+    auto t_p = tree_.at(p).t;
+    auto t_p2 = new_t[pos.at(p)];
+    auto r = (t_m[i] - tree_.at(w).t) / (t_m[i] - t_p);
+    new_t[i] = t_m[i] - r * (t_m[i] - t_p2);
+    log_jac += std::log(t_m[i] - t_p2) - std::log(t_m[i] - t_p);
+  }
+  auto new_time_of = [&](Node_index node) {
+    auto it = pos.find(node);
+    return it == pos.end() ? tree_.at(node).t : new_t[it->second];
+  };
+
+  // Calibrations
+  auto delta_log_calibration_prior = 0.0;
+  if (not calibrations_.empty()) {
+    for (auto i = 0; i != std::ssize(moved); ++i) {
+      delta_log_calibration_prior += calc_delta_log_calibration_prior(moved[i], tree_.at(moved[i]).t, new_t[i]);
+    }
+    if (not std::isfinite(delta_log_calibration_prior)) { return result; }
+  }
+
+  // Branches whose length changes: above every moved node (except the root of the whole tree), and from every moved
+  // node to its anchor children.  Mutations keep their relative positions on their branch.
+  auto branches = Scratch_vector<Node_index>{};  // identified by the lower node
+  for (auto w : moved) {
+    if (w != tree_.root) { branches.push_back(w); }
+    for (auto c : tree_.at(w).children) {
+      if (not pos.contains(c)) { branches.push_back(c); }
+    }
+  }
+  auto new_mutations = Scratch_vector<Scratch_mutation_list>{};
+  new_mutations.reserve(branches.size());
+  auto delta_log_G = 0.0;
+  for (auto c : branches) {
+    const auto& node = tree_.at(c);
+    auto t_p = tree_.at(node.parent).t, t_c = node.t;
+    auto t_p2 = new_time_of(node.parent), t_c2 = new_time_of(c);
+    if (not (t_p2 < t_c2)) { return result; }
+    auto L = t_c - t_p, L2 = t_c2 - t_p2;
+    auto& muts = new_mutations.emplace_back();
+    muts.reserve(node.mutations.size());
+    auto prev_old = t_p, prev_new = t_p2;
+    for (const auto& m : node.mutations) {
+      auto m2 = m;
+      m2.t = t_p2 + ((m.t - t_p) / L) * L2;
+      if (not (m2.t > t_p2 && m2.t < t_c2)) { return result; }
+      if (m.t > prev_old && not (m2.t > prev_new)) { return result; }
+      prev_old = m.t;
+      prev_new = m2.t;
+      muts.push_back(m2);
+    }
+    log_jac += static_cast<double>(std::ssize(node.mutations)) * (std::log(L2) - std::log(L));
+    delta_log_G += calc_branch_log_G(t_p2, t_c2, lambda_i_[c], *evo_, muts)
+        - calc_branch_log_G(t_p, t_c, lambda_i_[c], *evo_, node.mutations);
+  }
+
+  // Coalescent prior: the moved coalescences are displaced one after the other
+  auto delta_log_prior = 0.0;
+  for (auto i = 0; i != std::ssize(moved); ++i) {
+    auto old_t = tree_.at(moved[i]).t;
+    delta_log_prior += coalescent_prior_part_->calc_delta_partial_log_prior_after_displace_coalescence(old_t, new_t[i]);
+    coalescent_prior_part_->coalescence_displaced(old_t, new_t[i]);
+  }
+
+  result.proposed = true;
+  result.log_jacobian = log_jac;
+  result.delta_log_G = delta_log_G;
+  result.delta_log_coalescent_prior = delta_log_prior;
+  result.delta_log_calibration_prior = delta_log_calibration_prior;
+  result.log_alpha = delta_log_G + delta_log_prior + delta_log_calibration_prior + log_jac;
+  result.moved_nodes = static_cast<int>(std::ssize(moved));
+  if (result.log_alpha >= log_uniform) {
+    result.accepted = true;
+    for (auto i = 0; i != std::ssize(moved); ++i) { tree_.at(moved[i]).t = new_t[i]; }
+    for (auto b = 0; b != std::ssize(branches); ++b) {
+      auto& muts = tree_.at(branches[b]).mutations;
+      for (auto j = 0; j != std::ssize(muts); ++j) { muts[j].t = new_mutations[b][j].t; }
+    }
+    log_G_ += delta_log_G;
+    log_augmented_coalescent_prior_ += delta_log_prior;
+    log_calibration_prior_ += delta_log_calibration_prior;
+  } else {
+    for (auto i = std::ssize(moved) - 1; i >= 0; --i) {
+      coalescent_prior_part_->coalescence_displaced(new_t[i], tree_.at(moved[i]).t);
+    }
+  }
+  return result;
 }
 
 // Enumerate all branches that straddle time tree and are at or below the branch ending at P,

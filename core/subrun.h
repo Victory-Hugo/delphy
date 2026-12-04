@@ -49,6 +49,7 @@ enum class Move_kind : int {
   branch_history_gibbs,
   node_state_gibbs,
   node_time_marginal,
+  ratio,
   num_kinds
 };
 inline constexpr auto k_num_move_kinds = static_cast<int>(Move_kind::num_kinds);
@@ -125,6 +126,18 @@ struct Local_calibration {
   auto log_density_at(double t) const -> double { return prior.log_density(age_of(t)); }
 };
 
+// Outcome of one proposal of the local ratio move (`Subrun::ratio_move_with`)
+struct Ratio_move_result {
+  bool proposed = false;  // false: the proposal fell outside the support (or was degenerate) and nothing changed
+  bool accepted = false;
+  int moved_nodes = 0;
+  double log_jacobian = 0.0;
+  double delta_log_G = 0.0;
+  double delta_log_coalescent_prior = 0.0;
+  double delta_log_calibration_prior = 0.0;
+  double log_alpha = 0.0;
+};
+
 class Subrun {
  public:
   Subrun(absl::BitGenRef bitgen, Phylo_tree tree, bool includes_run_root, Global_evo_model evo);
@@ -186,6 +199,22 @@ class Subrun {
   // Half width of the uniform proposal of the log of the root's depth below its oldest child.
   auto marginal_node_time_window() const -> double { return marginal_node_time_window_; }
   auto set_marginal_node_time_window(double val) -> void { marginal_node_time_window_ = val; }
+  // Weight of the local ratio move (doc/extended/ratio_moves.md, section 3) in the local move mix.  Zero, the
+  // default, leaves the mix and the random number stream exactly as they were.
+  auto ratio_move_weight() const -> double { return ratio_move_weight_; }
+  auto set_ratio_move_weight(double val) -> void { ratio_move_weight_ = val; }
+  // Half width of the uniform proposal of the moved node's coordinate (logit of its ratio, or log of the root's
+  // height above its anchor).
+  auto ratio_move_window() const -> double { return ratio_move_window_; }
+  auto set_ratio_move_window(double val) -> void { ratio_move_window_ = val; }
+  // Whether the calibrated nodes of this part other than the root of the whole tree are anchors of the ratio move
+  auto ratio_move_anchor_calibrated() const -> bool { return ratio_move_anchor_calibrated_; }
+  auto set_ratio_move_anchor_calibrated(bool val) -> void { ratio_move_anchor_calibrated_ = val; }
+  // One proposal of the local ratio move at the inner node `v` (not an anchor) with step `u`, accepted when
+  // log alpha >= `log_uniform`.  For tests; the move mix draws v, u and the uniform itself.
+  auto ratio_move_with(Node_index v, double u, double log_uniform) -> Ratio_move_result;
+  // Whether the ratio move keeps the age of `node` (and of everything below it) fixed
+  auto is_ratio_anchor(Node_index node) const -> bool;
 
   // Age calibrations whose node can move inside this part.  Calibrated nodes that are cut points are
   // frozen for the whole local batch and are deliberately not listed here; `Run` keeps their constant
@@ -290,6 +319,9 @@ class Subrun {
   int history_gibbs_sites_per_move_ = 1;
   double marginal_node_time_weight_ = 0.0;
   double marginal_node_time_window_ = 0.5;
+  double ratio_move_weight_ = 0.0;
+  double ratio_move_window_ = 0.5;
+  bool ratio_move_anchor_calibrated_ = false;
   History_gibbs_stats history_gibbs_stats_{};
   std::optional<Site_history_sampler> history_sampler_;
   mutable int has_movable_tip_ = -1;  // -1 unknown, 0 no, 1 yes; tip bounds never change in a Subrun
@@ -379,6 +411,7 @@ class Subrun {
   auto branch_history_gibbs_move() -> void;
   auto node_state_gibbs_move() -> void;
   auto node_time_marginal_move() -> void;
+  auto ratio_move() -> void;
   // The per-partition bridge samplers for the current `evo_`, built on first use.
   auto history_sampler() -> Site_history_sampler&;
   auto wilson_balding_move() -> void;

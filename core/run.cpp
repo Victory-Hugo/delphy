@@ -705,6 +705,9 @@ auto Run::push_global_params_to_subruns() -> void {
     subrun.set_history_gibbs_sites_per_move(history_gibbs_sites_per_move_);
     subrun.set_marginal_node_time_weight(marginal_node_time_weight_);
     subrun.set_marginal_node_time_window(marginal_node_time_window_);
+    subrun.set_ratio_move_weight(ratio_move_weight_);
+    subrun.set_ratio_move_window(ratio_move_window_);
+    subrun.set_ratio_move_anchor_calibrated(ratio_move_anchor_calibrated_);
     subrun.set_evo(shared_evo);
     DCHECK(subrun.tree().ref_sequence == tree_.ref_sequence);  // the tables below describe this reference
     subrun.set_ref_site_tables(ref_cum_Q_l, state_frequencies);
@@ -2146,6 +2149,24 @@ auto Run::set_marginal_node_time_weight(double weight) -> void {
         weight));
   }
   marginal_node_time_weight_ = weight;
+}
+
+auto Run::set_ratio_move_weight(double weight) -> void {
+  if (not(weight >= 0.0) || not std::isfinite(weight)) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The weight of the local ratio move must be a finite non-negative number (got %g)", weight));
+  }
+  ratio_move_weight_ = weight;
+}
+
+auto Run::set_ratio_move_window(double window) -> void {
+  // The window bounds the factor by which one proposal can stretch the root's height above its anchor (e^window),
+  // and so the grid the coalescent prior must cover
+  if (not(window > 0.0) || not(window <= 3.0)) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The window of the local ratio move must be in (0, 3] (got %g)", window));
+  }
+  ratio_move_window_ = window;
 }
 
 auto Run::set_marginal_node_time_window(double window) -> void {

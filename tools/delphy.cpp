@@ -307,7 +307,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
   {
     static constexpr const char* k_move_names[k_num_move_kinds] = {
         "inner_node_displace", "tip_displace", "branch_reform", "subtree_slide", "spr1",
-        "branch_history_gibbs", "node_state_gibbs", "node_time_marginal"};
+        "branch_history_gibbs", "node_state_gibbs", "node_time_marginal", "ratio"};
     std::cerr << "\nLocal move diagnostics (" << (c.run->topology_moves_enabled() ? "topology moves enabled"
                                                                                 : "topology fixed") << "):\n";
     for (auto k = 0; k != k_num_move_kinds; ++k) {

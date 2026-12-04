@@ -468,9 +468,20 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "See doc/extended/ratio_moves.md.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
       ("v0-ratio-anchor-calibrated",
-       "[--v0-ratio-root-move] Also anchor at the calibrated nodes other than the root: they keep their ages, and so does "
-       "everything below them.  Default: off.",
+       "[--v0-ratio-root-move or --v0-ratio-move-weight] Also anchor at the calibrated nodes other than the root: they "
+       "keep their ages, and so does everything below them.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-ratio-move-weight",
+       "[--v0-human-mode only, experimental] Weight of the local ratio move in the local move mix (the existing node-time "
+       "moves have 7.5 each): a node v is picked with probability proportional to 1/|S(v)|, S(v) being v and the inner "
+       "nodes below it down to the samples and the cut points of its part; the logit of v's relative position between "
+       "its anchor and its parent (the log of its height above its anchor at the root) moves by a uniform step, every "
+       "other node of S(v) keeps its relative position and mutations keep theirs on their branches.  "
+       "See doc/extended/ratio_moves.md.  Default 0 (off).",
+       cxxopts::value<double>()->default_value("0"))
+      ("v0-ratio-move-window",
+       "[--v0-ratio-move-weight] Half width of the uniform step of the local ratio move, at most 3.  Default 0.5.",
+       cxxopts::value<double>()->default_value("0.5"))
       ("v0-history-gibbs",
        "[--v0-human-mode only, experimental] Add the single-site mutational-history Gibbs updates to every batch of "
        "local moves.  Delphy's existing history proposal redraws every site of a path at once from a Jukes-Cantor "
@@ -920,7 +931,9 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-global-scale-moves-per-global-move",
                                "v0-history-gibbs", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
                                "v0-site-history-refreshes", "v0-marginal-node-time-move",
-                               "v0-marginal-node-time-weight", "v0-marginal-node-time-window"}) {
+                               "v0-marginal-node-time-weight", "v0-marginal-node-time-window",
+                               "v0-ratio-root-move", "v0-ratio-anchor-calibrated", "v0-ratio-move-weight",
+                               "v0-ratio-move-window"}) {
         if (opts.count(name) > 0) {
           std::cerr << "ERROR: --" << name << " is only valid together with --v0-human-mode\n";
           std::exit(EXIT_FAILURE);
@@ -2439,8 +2452,26 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::cerr << "ERROR: --v0-ratio-root-move replaces --v0-global-scale-move; give only one of them\n";
       std::exit(EXIT_FAILURE);
     }
-    if (opts["v0-ratio-anchor-calibrated"].as<bool>() && not ratio_root_move) {
-      std::cerr << "ERROR: --v0-ratio-anchor-calibrated needs --v0-ratio-root-move\n";
+    auto ratio_local_move = opts.count("v0-ratio-move-weight") > 0;
+    if (opts["v0-ratio-anchor-calibrated"].as<bool>() && not ratio_root_move && not ratio_local_move) {
+      std::cerr << "ERROR: --v0-ratio-anchor-calibrated needs --v0-ratio-root-move or --v0-ratio-move-weight\n";
+      std::exit(EXIT_FAILURE);
+    }
+    if (ratio_local_move) {
+      try {
+        run->set_ratio_move_weight(opts["v0-ratio-move-weight"].as<double>());
+        run->set_ratio_move_window(opts["v0-ratio-move-window"].as<double>());
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-ratio-move-weight: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      run->set_ratio_move_anchor_calibrated(opts["v0-ratio-anchor-calibrated"].as<bool>());
+      std::cerr << "Local ratio move: ON (weight " << opts["v0-ratio-move-weight"].as<double>() << ", window "
+                << opts["v0-ratio-move-window"].as<double>()
+                << (opts["v0-ratio-anchor-calibrated"].as<bool>() ? ", calibrated anchors" : "")
+                << "; experimental, see doc/extended/ratio_moves.md)\n";
+    } else if (opts.count("v0-ratio-move-window") > 0) {
+      std::cerr << "ERROR: --v0-ratio-move-window needs --v0-ratio-move-weight\n";
       std::exit(EXIT_FAILURE);
     }
     if (ratio_root_move) {
