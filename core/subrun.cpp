@@ -349,6 +349,7 @@ auto Subrun::mcmc_sub_iteration() -> void {
     move_accepted_ = false;
     move_blocked_ = false;
     move_blocked_by_partition_ = false;
+    auto muts_before = mutation_flux_enabled_ ? count_part_mutations() : int64_t{0};
     if (timing_enabled_) {
       auto start = std::chrono::steady_clock::now();
       move();
@@ -361,6 +362,12 @@ auto Subrun::mcmc_sub_iteration() -> void {
     if (move_accepted_) { ++counts.accepted; }
     if (move_blocked_) { ++counts.blocked_by_fixed_topology; }
     if (move_blocked_by_partition_) { ++counts.blocked_by_partition; }
+    if (mutation_flux_enabled_) {
+      auto delta = count_part_mutations() - muts_before;
+      if (delta != 0) { ++counts.num_muts_changed; }
+      counts.num_muts_abs_delta += std::abs(delta);
+      counts.num_muts_net_delta += delta;
+    }
   };
 
   if (only_displacing_inner_nodes_) {
@@ -400,6 +407,14 @@ auto Subrun::mcmc_sub_iteration() -> void {
   }
 
   check_derived_quantities();
+}
+
+auto Subrun::count_part_mutations() const -> int64_t {
+  auto total = int64_t{0};
+  for (auto node = Node_index{0}; node != std::ssize(tree_); ++node) {
+    if (node != tree_.root) { total += std::ssize(tree_.at(node).mutations); }
+  }
+  return total;
 }
 
 auto Subrun::has_movable_tip() const -> bool {

@@ -165,6 +165,7 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
     std::cerr << absl::StreamFormat("    %-26s %12.3f us per population move, %d moves\n", "",
                                     1e6 * secs(t.global_pop_nanos) / t.global_pop_moves, t.global_pop_moves);
   }
+  stage("whole-site history refresh", t.global_site_refresh_nanos);
   stage("node-age HMC", t.global_node_hmc_nanos);
   stage("joint time-scale move", t.global_scale_nanos);
   stage("rest of the global step", t.global_rest_nanos);
@@ -318,6 +319,22 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
           k_move_names[k], counts.proposed, counts.accepted,
           counts.proposed > 0 ? 100.0 * counts.accepted / counts.proposed : 0.0,
           counts.blocked_by_fixed_topology);
+    }
+
+    if (c.run->mutation_flux_enabled()) {
+      std::cerr << "\nMutation flux (changes in the number of mutations):\n";
+      for (auto k = 0; k != k_num_move_kinds; ++k) {
+        const auto& counts = c.run->move_counts()[k];
+        if (counts.proposed == 0) { continue; }
+        std::cerr << absl::StreamFormat("  %-20s moves changing it %12d, sum |change| %12d, net change %12d\n",
+                                        k_move_names[k], counts.num_muts_changed, counts.num_muts_abs_delta,
+                                        counts.num_muts_net_delta);
+      }
+      const auto& f = c.run->global_mutation_flux();
+      std::cerr << absl::StreamFormat("  %-20s steps changing it %12d, sum |change| %12d, net change %12d\n",
+                                      "site_refresh (C3)", f.site_refresh_steps_changed, f.site_refresh_abs_delta,
+                                      f.site_refresh_net_delta);
+      std::cerr << absl::StreamFormat("  %-20s sum |change| %12d\n", "other global moves", f.other_abs_delta);
     }
 
     if (c.run->node_hmc_stats().proposed > 0) {

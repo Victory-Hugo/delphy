@@ -175,7 +175,7 @@ TEST(Run_diagnostics_test, the_diagnostics_change_no_sampled_value) {
     EXPECT_EQ(plain->timing().batches, 0);
     EXPECT_GT(t.global_validate_nanos, 0);
     EXPECT_LE(t.global_validate_nanos + t.global_mu_nanos + t.global_subst_nanos + t.global_retarget_nanos
-              + t.global_pop_nanos + t.global_node_hmc_nanos + t.global_scale_nanos + t.global_rest_nanos, t.global_moves_nanos);
+              + t.global_pop_nanos + t.global_site_refresh_nanos + t.global_node_hmc_nanos + t.global_scale_nanos + t.global_rest_nanos, t.global_moves_nanos);
   }
 }
 

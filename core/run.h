@@ -57,6 +57,7 @@ struct Run_timing {
   int64_t global_pop_moves = 0;          // number of population model moves
   int64_t global_node_hmc_nanos = 0;     // node-age HMC
   int64_t global_scale_nanos = 0;        // joint time-scale move
+  int64_t global_site_refresh_nanos = 0; // whole-site history refreshes (C3)
   int64_t global_rest_nanos = 0;         // everything after the joint time-scale move
   Local_move_timing moves{};
 };
@@ -600,6 +601,16 @@ class Run {
   // draws no random numbers and changes no state that the chain depends on.
   auto timing_enabled() const -> bool { return timing_enabled_; }
   auto set_timing_enabled(bool enabled) -> void { timing_enabled_ = enabled; }
+  // Diagnostics of how the number of mutations changes: per local move kind (`Move_counts`) and per global stage
+  auto mutation_flux_enabled() const -> bool { return mutation_flux_enabled_; }
+  auto set_mutation_flux_enabled(bool enabled) -> void { mutation_flux_enabled_ = enabled; }
+  struct Global_mutation_flux {
+    int64_t site_refresh_abs_delta = 0;  // per global step, |change| over the whole-site refreshes
+    int64_t site_refresh_net_delta = 0;
+    int64_t site_refresh_steps_changed = 0;
+    int64_t other_abs_delta = 0;         // per global step, |change| over every other global move (expected 0)
+  };
+  auto global_mutation_flux() const -> const Global_mutation_flux& { return global_mutation_flux_; }
   auto timing() const -> const Run_timing& { return timing_; }
 
   // log P_exact - log P_cell of the current genealogy: the exact Kingman density minus the cell prior on the
@@ -623,6 +634,23 @@ class Run {
   auto site_history_refreshes_per_global_move() const -> int {
     return site_history_refreshes_per_global_move_; }
   auto set_site_history_refreshes_per_global_move(int count) -> void;
+  // How C3 runs.  Serial (the default): N sites drawn uniformly with replacement from the run's stream and refreshed
+  // one after another.  Parallel: the N draws are made the same way, repeated sites are refreshed once, and the
+  // distinct sites are refreshed concurrently on the run's thread pool, each from its own stream derived from the
+  // seed, the step and the site, so the chain does not depend on the number of threads.
+  auto site_history_refresh_parallel() const -> bool { return site_history_refresh_parallel_; }
+  auto set_site_history_refresh_parallel(bool parallel) -> void { site_history_refresh_parallel_ = parallel; }
+  // Which sites C3 visits.  Uniform (the default), or a mixture of a uniform draw (with probability
+  // `uniform_fraction`) and a uniform draw among the sites that vary in the alignment.  The weights depend only on the
+  // data, never on the current state, so the update stays a random-scan Gibbs step (doc/extended/history_gibbs.md).
+  enum class Site_refresh_weights { uniform, alignment_variable };
+  auto site_history_refresh_weights() const -> Site_refresh_weights { return site_history_refresh_weights_; }
+  auto set_site_history_refresh_weights(Site_refresh_weights weights, double uniform_fraction) -> void;
+  auto site_history_refresh_uniform_fraction() const -> double { return site_history_refresh_uniform_fraction_; }
+  // The sites at which the tips do not all have the same observed state (the variable sites of the alignment)
+  auto alignment_variable_sites() const -> const std::vector<Site_index>&;
+  // Draws the sites of one global step's C3 from the run's stream
+  auto draw_site_history_refresh_sites() -> std::vector<Site_index>;
   // The locally marginalized node-time move of Phase F: it integrates the histories of the branches
   // incident on a node out, proposes the node time free of the mutation times that otherwise bound
   // it, and draws the histories back from their exact conditional.  Off by default.
@@ -865,6 +893,13 @@ class Run {
   double history_gibbs_weight_ = 0.0;
   int history_gibbs_sites_per_move_ = 1;
   int site_history_refreshes_per_global_move_ = 0;
+  bool site_history_refresh_parallel_ = false;
+  bool mutation_flux_enabled_ = false;
+  Global_mutation_flux global_mutation_flux_{};
+  Site_refresh_weights site_history_refresh_weights_ = Site_refresh_weights::uniform;
+  double site_history_refresh_uniform_fraction_ = 1.0;
+  mutable std::vector<Site_index> alignment_variable_sites_;
+  mutable bool alignment_variable_sites_known_ = false;
   double marginal_node_time_weight_ = 0.0;
   double marginal_node_time_window_ = 0.5;
   double ratio_move_weight_ = 0.0;

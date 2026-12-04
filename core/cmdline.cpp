@@ -398,6 +398,12 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "re-identifying calibration targets after topology proposals, and the time per batch of repartitioning, "
        "reassembly, global moves and recomputing derived quantities.  It changes no sampled value.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-report-mutation-flux",
+       "At the end of the run, report for every local move type how often it changed the number of mutations, the sum "
+       "of the absolute changes and the net change, and the same for the whole-site history refreshes of the global "
+       "step.  It counts the mutations of a part before and after every local move, which costs time, so it is meant "
+       "for diagnostic runs.  It changes no sampled value.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-batch-aligned-output",
        "Advance the chain one whole batch of local moves (one global move step) at a time and write the .log, "
        ".trees and .dphy entries at the first batch boundary at or after each multiple of their intervals.  "
@@ -523,6 +529,21 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "bridge on every branch.  This is the update that mixes the root state.  It costs a pass over the tree per site "
        "and rebuilds the tree parts, so it belongs at a low rate.  Default 0, which is off.",
        cxxopts::value<int>()->default_value("0"))
+      ("v0-site-history-refresh-mode",
+       "[--v0-site-history-refreshes, experimental] 'serial' (default): the sites are refreshed one after another on "
+       "the run's random number stream.  'parallel': the distinct sites of a global step are refreshed concurrently on "
+       "the run's threads, each from its own stream derived from the seed, the step and the site, so the chain does "
+       "not depend on --v0-threads.  The two modes sample the same distribution but give different chains.",
+       cxxopts::value<std::string>()->default_value("serial"))
+      ("v0-site-history-refresh-weights",
+       "[--v0-site-history-refreshes, experimental] 'uniform' (default): every site equally likely.  "
+       "'alignment-variable': with probability --v0-site-history-refresh-uniform-fraction a uniform site, otherwise a "
+       "uniform site among those whose observed states differ between samples.  The weights depend only on the data.",
+       cxxopts::value<std::string>()->default_value("uniform"))
+      ("v0-site-history-refresh-uniform-fraction",
+       "[--v0-site-history-refresh-weights alignment-variable] Probability, in (0, 1], that a refreshed site is drawn "
+       "uniformly from all sites.  Default 0.25.",
+       cxxopts::value<double>()->default_value("0.25"))
       ("v0-marginal-node-time-move",
        "[--v0-human-mode only, experimental] Add a node-time move that integrates the mutational history of the "
        "branches incident on a node out, proposes the node time free of the mutation times that bound the existing "
@@ -944,7 +965,9 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-threshold-partition-params", "v0-global-scale-move", "v0-global-scale-window",
                                "v0-global-scale-moves-per-global-move",
                                "v0-history-gibbs", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
-                               "v0-site-history-refreshes", "v0-marginal-node-time-move",
+                               "v0-site-history-refreshes", "v0-site-history-refresh-mode",
+                               "v0-site-history-refresh-weights", "v0-site-history-refresh-uniform-fraction",
+                               "v0-marginal-node-time-move",
                                "v0-marginal-node-time-weight", "v0-marginal-node-time-window",
                                "v0-ratio-root-move", "v0-ratio-anchor-calibrated", "v0-ratio-move-weight",
                                "v0-ratio-move-window", "v0-node-hmc-trajectories", "v0-node-hmc-dt-scale",
@@ -2440,6 +2463,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::exit(EXIT_FAILURE);
     }
     run->set_timing_enabled(opts["v0-report-timing"].as<bool>());
+    run->set_mutation_flux_enabled(opts["v0-report-mutation-flux"].as<bool>());
     run->set_fast_global_step(opts["v0-fast-global-step"].as<bool>());
     run->set_skip_redundant_repartition(opts["v0-skip-redundant-repartition"].as<bool>());
     run->set_incremental_calibration_targets(not opts["v0-full-calibration-target-search"].as<bool>());
@@ -2566,10 +2590,45 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
         std::cerr << "ERROR: --v0-site-history-refreshes: " << e.what() << "\n";
         std::exit(EXIT_FAILURE);
       }
-      if (refreshes > 0) {
-        std::cerr << "Whole-site history refresh: ON (" << refreshes
-                  << " site(s) per global step; experimental, see doc/extended/history_gibbs.md)\n";
+      auto mode = opts["v0-site-history-refresh-mode"].as<std::string>();
+      auto weights = opts["v0-site-history-refresh-weights"].as<std::string>();
+      if (mode != "serial" && mode != "parallel") {
+        std::cerr << "ERROR: --v0-site-history-refresh-mode must be 'serial' or 'parallel', not '" << mode << "'\n";
+        std::exit(EXIT_FAILURE);
       }
+      if (weights != "uniform" && weights != "alignment-variable") {
+        std::cerr << "ERROR: --v0-site-history-refresh-weights must be 'uniform' or 'alignment-variable', not '"
+                  << weights << "'\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (weights == "uniform" && opts.count("v0-site-history-refresh-uniform-fraction") > 0) {
+        std::cerr << "ERROR: --v0-site-history-refresh-uniform-fraction needs "
+                  << "--v0-site-history-refresh-weights alignment-variable\n";
+        std::exit(EXIT_FAILURE);
+      }
+      run->set_site_history_refresh_parallel(mode == "parallel");
+      try {
+        run->set_site_history_refresh_weights(
+            weights == "uniform" ? Run::Site_refresh_weights::uniform : Run::Site_refresh_weights::alignment_variable,
+            opts["v0-site-history-refresh-uniform-fraction"].as<double>());
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-site-history-refresh-uniform-fraction: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (refreshes > 0) {
+        std::cerr << "Whole-site history refresh: ON (" << refreshes << " site(s) per global step, " << mode
+                  << ", " << weights;
+        if (weights != "uniform") {
+          std::cerr << " with uniform fraction " << run->site_history_refresh_uniform_fraction() << ", "
+                    << std::ssize(run->alignment_variable_sites()) << " variable sites";
+        }
+        std::cerr << "; experimental, see doc/extended/history_gibbs.md)\n";
+      }
+    } else if (opts.count("v0-site-history-refresh-mode") > 0 || opts.count("v0-site-history-refresh-weights") > 0
+               || opts.count("v0-site-history-refresh-uniform-fraction") > 0) {
+      std::cerr << "ERROR: --v0-site-history-refresh-mode, --v0-site-history-refresh-weights and "
+                << "--v0-site-history-refresh-uniform-fraction need --v0-site-history-refreshes\n";
+      std::exit(EXIT_FAILURE);
     }
 
     if (opts["v0-marginal-node-time-move"].as<bool>()) {

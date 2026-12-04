@@ -1,7 +1,9 @@
 #include "run.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -599,6 +601,9 @@ auto Run::reassemble() -> void {
       move_counts_[k].accepted += subrun.move_counts()[k].accepted;
       move_counts_[k].blocked_by_fixed_topology += subrun.move_counts()[k].blocked_by_fixed_topology;
       move_counts_[k].blocked_by_partition += subrun.move_counts()[k].blocked_by_partition;
+      move_counts_[k].num_muts_changed += subrun.move_counts()[k].num_muts_changed;
+      move_counts_[k].num_muts_abs_delta += subrun.move_counts()[k].num_muts_abs_delta;
+      move_counts_[k].num_muts_net_delta += subrun.move_counts()[k].num_muts_net_delta;
     }
     subrun.reset_move_counts();
     timing_.moves += subrun.timing();
@@ -716,6 +721,7 @@ auto Run::push_global_params_to_subruns() -> void {
     subrun.set_skip_fixed_tip_moves(skip_fixed_tip_moves_);
     subrun.set_root_displace_scale_factor(root_displace_scale_factor_);
     subrun.set_timing_enabled(timing_enabled_);
+    subrun.set_mutation_flux_enabled(mutation_flux_enabled_);
   }
   reset_very_scalable_coalescent_parts();  // TODO: Should only push kbars and k(t)?
   if (timing_enabled_) { timing_.push_global_params_nanos += nanos_since(start); }
@@ -1498,6 +1504,7 @@ auto Run::run_global_moves() -> void {
   invalidate_derived_quantities_same_reference();
   validate_derived_quantities();
   lap(timing_.global_validate_nanos);
+  auto flux_start = mutation_flux_enabled_ ? int64_t{calc_cur_num_muts()} : int64_t{0};
 
   // Each group of global moves below is fully independent of the others and is practically a Gibbs sampling
   // of one of the global parameters, so there's no point in doing lots of these moves
@@ -1614,6 +1621,13 @@ auto Run::run_global_moves() -> void {
   }
   lap(timing_.global_pop_nanos);
 
+  // 4a. Whole-site mutational-history refresh (opt-in).  It runs before the moves that carry the mutations along with
+  // the node ages, so that those see freshly drawn histories (with no refreshes it does nothing and draws nothing).
+  auto flux_before_refresh = mutation_flux_enabled_ ? int64_t{calc_cur_num_muts()} : int64_t{0};
+  site_history_refresh_moves();
+  lap(timing_.global_site_refresh_nanos);
+  auto flux_after_refresh = mutation_flux_enabled_ ? int64_t{calc_cur_num_muts()} : int64_t{0};
+
   // 4b. Node-age HMC (opt-in)
   for (auto i = 0; i < node_hmc_trajectories_; ++i) {
     node_hmc_move();
@@ -1626,9 +1640,15 @@ auto Run::run_global_moves() -> void {
     for (auto i = 0; i != global_scale_moves_per_global_move_; ++i) { global_scale_move(); }
   }
   lap(timing_.global_scale_nanos);
-
-  // 6. Whole-site mutational-history refresh (opt-in)
-  site_history_refresh_moves();
+  if (mutation_flux_enabled_) {
+    auto& f = global_mutation_flux_;
+    auto refresh_delta = flux_after_refresh - flux_before_refresh;
+    f.site_refresh_abs_delta += std::abs(refresh_delta);
+    f.site_refresh_net_delta += refresh_delta;
+    if (refresh_delta != 0) { ++f.site_refresh_steps_changed; }
+    f.other_abs_delta += std::abs(flux_before_refresh - flux_start)
+                         + std::abs(int64_t{calc_cur_num_muts()} - flux_after_refresh);
+  }
   lap(timing_.global_rest_nanos);
 }
 
@@ -2418,27 +2438,138 @@ auto Run::set_site_history_refreshes_per_global_move(int count) -> void {
   site_history_refreshes_per_global_move_ = count;
 }
 
+auto Run::set_site_history_refresh_weights(Site_refresh_weights weights, double uniform_fraction) -> void {
+  if (weights == Site_refresh_weights::uniform) {
+    uniform_fraction = 1.0;
+  } else if (not (uniform_fraction > 0.0 && uniform_fraction <= 1.0)) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The uniform fraction of the whole-site history refresh weights must be in (0, 1] (got %g): without a "
+        "uniform part the sites that do not vary in the alignment would never be refreshed", uniform_fraction));
+  }
+  site_history_refresh_weights_ = weights;
+  site_history_refresh_uniform_fraction_ = uniform_fraction;
+}
+
+// The tips' states are data and never change, so this is computed once from the current tree
+auto Run::alignment_variable_sites() const -> const std::vector<Site_index>& {
+  if (alignment_variable_sites_known_) { return alignment_variable_sites_; }
+  auto L = tree_.num_sites();
+  auto cur = std::vector<Real_seq_letter>(tree_.ref_sequence.begin(), tree_.ref_sequence.end());
+  for (const auto& m : tree_.at_root().mutations) { cur[m.site] = m.to; }
+  auto seen = std::vector<uint8_t>(L, 0);
+  // Iterative depth-first walk: (node, entered)
+  auto stack = std::vector<std::pair<Node_index, bool>>{{tree_.root, false}};
+  while (not stack.empty()) {
+    auto [node, entered] = stack.back();
+    stack.pop_back();
+    const auto& muts = tree_.at(node).mutations;
+    if (entered) {
+      if (node != tree_.root) { for (auto it = muts.rbegin(); it != muts.rend(); ++it) { cur[it->site] = it->from; } }
+      continue;
+    }
+    if (node != tree_.root) { for (const auto& m : muts) { cur[m.site] = m.to; } }
+    if (tree_.at(node).is_tip()) {
+      auto missing = reconstruct_missing_sites_at(tree_, node);
+      auto l = Site_index{0};
+      for (const auto& [start, end] : missing) {
+        for (; l < start; ++l) { seen[l] |= uint8_t(1u << static_cast<int>(cur[l])); }
+        l = std::max(l, end);
+      }
+      for (; l < L; ++l) { seen[l] |= uint8_t(1u << static_cast<int>(cur[l])); }
+    }
+    stack.emplace_back(node, true);
+    for (auto C : tree_.at(node).children) { stack.emplace_back(C, false); }
+  }
+  alignment_variable_sites_.clear();
+  for (auto l = Site_index{0}; l != L; ++l) {
+    if (std::popcount(static_cast<unsigned>(seen[l])) >= 2) { alignment_variable_sites_.push_back(l); }
+  }
+  alignment_variable_sites_known_ = true;
+  return alignment_variable_sites_;
+}
+
+auto Run::draw_site_history_refresh_sites() -> std::vector<Site_index> {
+  auto L = tree_.num_sites();
+  auto sites = std::vector<Site_index>{};
+  sites.reserve(site_history_refreshes_per_global_move_);
+  if (site_history_refresh_weights_ == Site_refresh_weights::uniform) {
+    for (auto i = 0; i != site_history_refreshes_per_global_move_; ++i) {
+      sites.push_back(absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L));
+    }
+    return sites;
+  }
+  const auto& variable = alignment_variable_sites();
+  for (auto i = 0; i != site_history_refreshes_per_global_move_; ++i) {
+    auto uniform = variable.empty() || absl::Uniform(bitgen_, 0.0, 1.0) < site_history_refresh_uniform_fraction_;
+    if (uniform) {
+      sites.push_back(absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L));
+    } else {
+      sites.push_back(variable[absl::Uniform<size_t>(absl::IntervalClosedOpen, bitgen_, 0, variable.size())]);
+    }
+  }
+  return sites;
+}
+
 // C3.  Redraws the whole history of a few sites over the whole tree: Felsenstein pruning for the one
 // site, then the root state from the root prior times the root partial likelihood, then every
 // internal state from the root down, then an exact conditional bridge on every branch.  Each refresh
-// is a Gibbs step on the block of everything the site owns, so it is always accepted.
-//
-// This runs on the whole tree, so it has to happen between batches of local moves, and the parts have
-// to be rebuilt from the changed tree afterwards.  The sites are drawn uniformly and independently of
-// the current history.
+// is a Gibbs step on the history of one site, and the sites are chosen with weights that do not depend on the state.
 auto Run::site_history_refresh_moves() -> void {
   if (site_history_refreshes_per_global_move_ <= 0) { return; }
   auto L = tree_.num_sites();
   if (L == 0) { return; }
 
-  auto sampler = Site_history_sampler{evo_};
-  for (auto i = 0; i != site_history_refreshes_per_global_move_; ++i) {
-    auto l = absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L);
-    auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_);
+  auto count = [this](int old_events, int new_events, int states_changed) {
     ++history_gibbs_stats_.site_refreshes;
-    history_gibbs_stats_.events_removed += result.num_old_events;
-    history_gibbs_stats_.events_created += result.num_new_events;
-    history_gibbs_stats_.node_states_changed += result.num_states_changed;
+    history_gibbs_stats_.events_removed += old_events;
+    history_gibbs_stats_.events_created += new_events;
+    history_gibbs_stats_.node_states_changed += states_changed;
+  };
+
+  if (not site_history_refresh_parallel_) {
+    auto sampler = Site_history_sampler{evo_};
+    if (site_history_refresh_weights_ == Site_refresh_weights::uniform) {
+      // The original interleaving of site draws and refreshes on one stream
+      for (auto i = 0; i != site_history_refreshes_per_global_move_; ++i) {
+        auto l = absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L);
+        auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_);
+        count(result.num_old_events, result.num_new_events, result.num_states_changed);
+      }
+    } else {
+      for (auto l : draw_site_history_refresh_sites()) {
+        auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_);
+        count(result.num_old_events, result.num_new_events, result.num_states_changed);
+      }
+    }
+  } else {
+    // A refresh of a set of distinct sites, chosen independently of the state, is a Gibbs step on their joint
+    // history; the sites' conditionals are independent, so they are drawn concurrently and written back together.
+    auto sites = draw_site_history_refresh_sites();
+    std::ranges::sort(sites);
+    auto unique_end = std::ranges::unique(sites);
+    sites.erase(unique_end.begin(), unique_end.end());
+    auto plans = std::vector<Site_refresh_plan>(sites.size());
+    auto num_chunks = std::min<int64_t>(std::ssize(sites), std::max(1, thread_pool_->size()));
+    auto step = static_cast<uint64_t>(step_);
+    auto plan_chunk = [&](int /*thread_id*/, int64_t chunk) {
+      auto sampler = Site_history_sampler{evo_};
+      for (auto i = chunk; i < std::ssize(sites); i += num_chunks) {
+        auto l = sites[i];
+        // One stream per (seed, step, site): the draws do not depend on the thread or on the other sites
+        auto seq = std::seed_seq{prng_seed_, static_cast<uint32_t>(step), static_cast<uint32_t>(step >> 32),
+                                 static_cast<uint32_t>(l), 0x43335245u};
+        auto gen = std::mt19937{seq};
+        plans[i] = plan_site_history_refresh(tree_, l, sampler, gen);
+      }
+    };
+    auto futures = std::vector<std::future<void>>{};
+    for (auto c = int64_t{1}; c < num_chunks; ++c) { futures.push_back(thread_pool_->push(plan_chunk, c)); }
+    if (num_chunks > 0) { plan_chunk(0, 0); }
+    for (auto& f : futures) { f.get(); }
+    apply_site_history_refreshes(tree_, plans);
+    for (const auto& plan : plans) {
+      count(plan.counts.num_old_events, plan.counts.num_new_events, plan.counts.num_states_changed);
+    }
   }
 
   // The tree changed outside the parts, so the parts and every derived quantity are stale.

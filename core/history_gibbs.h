@@ -174,6 +174,39 @@ auto gibbs_refresh_site_history(
     absl::BitGenRef bitgen)
     -> Site_refresh_result;
 
+// C3 in two phases, for refreshing many sites in parallel.  Given the tree and the parameters the
+// histories of different sites are conditionally independent and each reads only its own mutations,
+// so `plan_site_history_refresh` draws the new history of one site from a tree it does not modify,
+// and any number of plans for distinct sites, drawn concurrently, can then be written back together
+// by `apply_site_history_refreshes`.  For one site, planning and applying with a given stream gives
+// exactly the tree that `gibbs_refresh_site_history` gives with the same stream.
+struct Site_refresh_plan {
+  Site_index site = -1;
+  bool performed = false;  // false when the site is missing at the root (then nothing changes)
+  Real_seq_letter root_state = Real_seq_letter::A;
+  // The new `from_state` of the site's missation at each child where the site goes missing
+  std::vector<std::pair<Node_index, Real_seq_letter>> missation_from_states;
+  // The new mutations at the site, branch by branch in pre-order, each branch's in time order
+  std::vector<std::pair<Node_index, Mutation>> mutations;
+  Site_refresh_result counts;
+  // Change in calc_log_root_prior + calc_log_G_below_root that writing the plan back makes
+  double delta_log_G = 0.0;
+};
+
+auto plan_site_history_refresh(
+    const Phylo_tree& tree,
+    Site_index l,
+    Site_history_sampler& sampler,
+    absl::BitGenRef bitgen)
+    -> Site_refresh_plan;
+
+// Writes back plans for pairwise distinct sites, drawn from the same tree.  The result does not
+// depend on the order of `plans`.
+auto apply_site_history_refreshes(
+    Phylo_tree& tree,
+    std::span<const Site_refresh_plan> plans)
+    -> void;
+
 // Local marginalization, for a node-time move
 // ===========================================
 //

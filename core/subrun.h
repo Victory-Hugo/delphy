@@ -58,11 +58,16 @@ inline constexpr auto k_num_move_kinds = static_cast<int>(Move_kind::num_kinds);
 // Metropolis-Hastings decision (for example, because the proposal fell outside its support).
 // `blocked_by_fixed_topology` counts proposals discarded because accepting them would change the topology.
 // `blocked_by_partition` counts proposals discarded because they would change the threshold partition of the batch.
+// The last three count changes in the number of mutations of the part and are only collected while
+// `Subrun::set_mutation_flux_enabled(true)`: moves that changed it, the sum of |change| and the net change.
 struct Move_counts {
   int64_t proposed = 0;
   int64_t accepted = 0;
   int64_t blocked_by_fixed_topology = 0;
   int64_t blocked_by_partition = 0;
+  int64_t num_muts_changed = 0;
+  int64_t num_muts_abs_delta = 0;
+  int64_t num_muts_net_delta = 0;
 };
 
 // Wall time spent in each local move type, and in re-identifying the calibration targets of a proposed
@@ -244,6 +249,10 @@ class Subrun {
   auto reset_move_counts() -> void { move_counts_ = {}; }
   auto timing_enabled() const -> bool { return timing_enabled_; }
   auto set_timing_enabled(bool enabled) -> void { timing_enabled_ = enabled; }
+  auto mutation_flux_enabled() const -> bool { return mutation_flux_enabled_; }
+  auto set_mutation_flux_enabled(bool enabled) -> void { mutation_flux_enabled_ = enabled; }
+  // Mutations on the branches of the part (the deltas above the part's root are not mutations of the part)
+  auto count_part_mutations() const -> int64_t;
   auto timing() const -> const Local_move_timing& { return timing_; }
   auto reset_timing() -> void { timing_ = {}; }
 
@@ -327,6 +336,7 @@ class Subrun {
   mutable int has_movable_tip_ = -1;  // -1 unknown, 0 no, 1 yes; tip bounds never change in a Subrun
   std::array<Move_counts, k_num_move_kinds> move_counts_{};
   bool timing_enabled_ = false;
+  bool mutation_flux_enabled_ = false;
   Local_move_timing timing_{};
   std::vector<Local_calibration> calibrations_;
   Node_vector<int> leaf_sample_counts_;  // Empty means one sample per leaf
