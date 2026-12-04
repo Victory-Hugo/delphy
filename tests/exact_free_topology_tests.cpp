@@ -11,6 +11,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <numbers>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -1630,6 +1631,31 @@ TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_
   EXPECT_NE(states[0], states[3]);
 }
 
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_a_chain_with_node_hmc) {
+  auto g = std::mt19937_64{34};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 1.5 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto threads : {1, 2, 5}) {
+    auto pool = ctpl::thread_pool{threads};
+    auto run = make_run(pool, tree, 9, c);
+    run->set_node_hmc_trajectories(2);
+    run->do_mcmc_steps(c.batch * 300);
+    EXPECT_GT(run->node_hmc_stats().accepted, 100);
+    auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+    for (const auto& node : index_order_traversal(run->tree())) {
+      state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+    }
+    states.push_back(state);
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+}
+
 // Control for the two tests above: the same chains without the age prior of the clade are detected
 TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_are_detected) {
   if (estd::is_debug_enabled) { GTEST_SKIP() << "statistical control, Release only"; }
@@ -1879,6 +1905,8 @@ struct Scale_case {
   bool scale_move = true;                      // propose the joint time-scale move between batches
   double local_ratio_weight = 0.0;             // weight of the local ratio move in the batches
   bool local_ratio_anchor_calibrated = false;
+  int node_hmc = 0;                            // node-age HMC trajectories in every global step
+  bool node_hmc_only = false;                  // no batches: 4 trajectories per iteration and nothing else
 };
 
 // Gamma prior of the sampled smoothness, and a barrier high enough to carry weight at these population sizes
@@ -1998,6 +2026,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
     run->set_global_scale_anchors(sc.anchors);
     run->set_ratio_move_weight(sc.local_ratio_weight);
     run->set_ratio_move_anchor_calibrated(sc.local_ratio_anchor_calibrated);
+    run->set_node_hmc_trajectories(sc.node_hmc);
     auto move = [&](double u, double draw) {
       return sc.anchors == Run::Global_scale_anchors::youngest_sample ? run->global_scale_move_with(u, draw)
                                                                       : run->ratio_root_move_with(u, draw);
@@ -2005,6 +2034,16 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
     run->do_mcmc_steps(0);
     auto before = features(*run);
     for (auto it = 0; it != iterations; ++it) {
+      if (sc.node_hmc_only) {
+        for (auto k = 0; k != 4; ++k) {
+          auto dt = std::exponential_distribution<double>{100.0 / (2.0 * std::numbers::pi)}(g);
+          auto momenta = std::vector<double>(std::ssize(run->tree()) + 4);
+          for (auto& p : momenta) { p = std::normal_distribution<double>{}(g); }
+          ++proposed;
+          accepted += run->node_hmc_move_with(dt, momenta, uniform(g)).accepted ? 1 : 0;
+        }
+        continue;
+      }
       run->do_mcmc_steps(c.batch);
       for (auto k = 0; k != (sc.scale_move ? 4 : 0); ++k) {
         auto u = 0.6 * uniform(g) - 0.3;
@@ -2199,6 +2238,121 @@ TEST(Local_ratio_move_stationarity, together_with_the_ratio_root_move_on_three_p
                            {.tips = twelve_dated_tips(), .cals = scale_cals(), .threshold = true, .anchors = k_ratio,
                             .local_ratio_weight = 30.0}, 427);
 }
+
+// Node-age HMC trajectories in every global step (6.2 d), and trajectories alone with nothing else moving (6.2 e)
+TEST(Node_hmc_stationarity, one_date_exponential) {
+  check_scale_stationarity("node HMC, one date", {.tips = one_date_tips(), .scale_move = false, .node_hmc = 2}, 431);
+}
+
+TEST(Node_hmc_stationarity, dated_exponential_with_calibrations) {
+  check_scale_stationarity("node HMC, dated, calibrated", {.tips = dated_tips(), .cals = scale_cals(),
+                                                           .scale_move = false, .node_hmc = 2}, 432);
+}
+
+TEST(Node_hmc_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("node HMC, dated, staircase", {.tips = dated_tips(), .skygrid_x = staircase_knots(),
+                                                          .scale_move = false, .node_hmc = 2}, 433);
+}
+
+TEST(Node_hmc_stationarity, twenty_dated_tips_with_calibrations_on_three_parts) {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  check_scale_stationarity("node HMC, 20 dated tips, three parts, calibrated",
+                           {.tips = tips, .cals = scale_cals(), .threshold = true, .scale_move = false, .node_hmc = 2},
+                           434);
+}
+
+TEST(Node_hmc_stationarity, trajectories_alone_one_date_exponential) {
+  check_scale_stationarity("node HMC alone, one date", {.tips = one_date_tips(), .scale_move = false,
+                                                         .node_hmc_only = true}, 435);
+}
+
+TEST(Node_hmc_stationarity, trajectories_alone_dated_with_calibrations) {
+  check_scale_stationarity("node HMC alone, dated, calibrated", {.tips = dated_tips(), .cals = scale_cals(),
+                                                                  .scale_move = false, .node_hmc_only = true}, 436);
+}
+
+TEST(Node_hmc_stationarity, trajectories_alone_dated_log_linear_skygrid) {
+  check_scale_stationarity("node HMC alone, dated, log-linear",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .type = Type::k_log_linear,
+                            .scale_move = false, .node_hmc_only = true}, 437);
+}
+
+// Prior recovery (6.2 c): without mutations and with a negligible clock rate the posterior is the Kingman prior.
+// Chains start from exact draws and take only node-age HMC trajectories; the final root age is compared with exact
+// draws (two-sample Kolmogorov-Smirnov) and the last coalescent interval with its exponential law (one-sample).
+namespace {
+auto kolmogorov_p(double d, double effective_n) -> double {
+  auto sqrt_n = std::sqrt(effective_n);
+  auto lambda = (sqrt_n + 0.12 + 0.11 / sqrt_n) * d;
+  auto p = 0.0;
+  for (auto k = 1; k != 200; ++k) { p += 2.0 * ((k % 2) ? 1.0 : -1.0) * std::exp(-2.0 * k * k * lambda * lambda); }
+  return std::clamp(p, 0.0, 1.0);
+}
+
+auto check_node_hmc_prior_recovery(int num_tips, uint64_t seed) -> void {
+  auto chains = estd::is_debug_enabled ? 100 : 1500;
+  auto pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0);
+  auto c = Chain_config{.pop = pop, .t_step = 0.05 * k_n0};
+  auto pool = ctpl::thread_pool{1};
+  auto g = std::mt19937_64{seed};
+  auto uniform = std::uniform_real_distribution<double>{0.0, 1.0};
+  auto root_ages = std::vector<double>{}, last_intervals = std::vector<double>{};
+  auto proposed = 0, accepted = 0;
+  for (auto chain = 0; chain != chains; ++chain) {
+    auto tree = ref_kingman_tree(std::vector<double>(num_tips, 0.0), *pop, g);
+    auto run = make_run(pool, tree, static_cast<uint32_t>(g()), c);
+    for (auto k = 0; k != 30; ++k) {
+      auto dt = std::exponential_distribution<double>{100.0 / (2.0 * std::numbers::pi)}(g);
+      auto momenta = std::vector<double>(std::ssize(run->tree()) + 4);
+      for (auto& p : momenta) { p = std::normal_distribution<double>{}(g); }
+      ++proposed;
+      accepted += run->node_hmc_move_with(dt, momenta, uniform(g)).accepted ? 1 : 0;
+    }
+    auto ages = std::vector<double>{};
+    for (const auto& node : index_order_traversal(run->tree())) {
+      if (not run->tree().at(node).is_tip()) { ages.push_back(-run->tree().at(node).t); }
+    }
+    std::ranges::sort(ages);
+    root_ages.push_back(ages.back());
+    last_intervals.push_back(ages.back() - ages[ages.size() - 2]);
+  }
+
+  auto reference = std::vector<double>{};
+  for (auto i = 0; i != 100000; ++i) {
+    auto age = 0.0;
+    for (auto k = 2; k <= num_tips; ++k) { age += std::exponential_distribution<double>{k * (k - 1) / (2.0 * k_n0)}(g); }
+    reference.push_back(age);
+  }
+  std::ranges::sort(root_ages);
+  std::ranges::sort(reference);
+  auto d_root = 0.0;
+  for (auto i = size_t{0}, j = size_t{0}; i != root_ages.size() || j != reference.size();) {
+    if (j == reference.size() || (i != root_ages.size() && root_ages[i] <= reference[j])) { ++i; } else { ++j; }
+    d_root = std::max(d_root, std::abs(static_cast<double>(i) / std::ssize(root_ages)
+                                       - static_cast<double>(j) / std::ssize(reference)));
+  }
+  auto p_root = kolmogorov_p(d_root, 1.0 / (1.0 / root_ages.size() + 1.0 / reference.size()));
+
+  std::ranges::sort(last_intervals);
+  auto d_last = 0.0;
+  for (auto i = size_t{0}; i != last_intervals.size(); ++i) {
+    auto cdf = 1.0 - std::exp(-last_intervals[i] / k_n0);
+    d_last = std::max({d_last, std::abs(cdf - static_cast<double>(i) / last_intervals.size()),
+                       std::abs(cdf - static_cast<double>(i + 1) / last_intervals.size())});
+  }
+  auto p_last = kolmogorov_p(d_last, static_cast<double>(last_intervals.size()));
+  std::cerr << absl::StreamFormat("PRIOR %d tips: root age KS p %.4f, last interval KS p %.4f, HMC acceptance %.3f\n",
+                                  num_tips, p_root, p_last, static_cast<double>(accepted) / proposed);
+  EXPECT_GT(p_root, 1e-3);
+  EXPECT_GT(p_last, 1e-3);
+  EXPECT_GT(accepted, proposed / 10);
+}
+}  // namespace
+
+TEST(Node_hmc_prior_recovery, ten_tips) { check_node_hmc_prior_recovery(10, 441); }
+
+TEST(Node_hmc_prior_recovery, fifty_tips) { check_node_hmc_prior_recovery(50, 442); }
 
 TEST(Ratio_root_move_stationarity, a_missing_root_term_of_the_jacobian_is_detected) {
   auto wrong = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips(), .anchors = k_ratio}, 412,

@@ -165,6 +165,7 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
     std::cerr << absl::StreamFormat("    %-26s %12.3f us per population move, %d moves\n", "",
                                     1e6 * secs(t.global_pop_nanos) / t.global_pop_moves, t.global_pop_moves);
   }
+  stage("node-age HMC", t.global_node_hmc_nanos);
   stage("joint time-scale move", t.global_scale_nanos);
   stage("rest of the global step", t.global_rest_nanos);
   if (run.global_scale_move_enabled() && run.global_scale_moves_proposed() > 0) {
@@ -317,6 +318,17 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
           k_move_names[k], counts.proposed, counts.accepted,
           counts.proposed > 0 ? 100.0 * counts.accepted / counts.proposed : 0.0,
           counts.blocked_by_fixed_topology);
+    }
+
+    if (c.run->node_hmc_stats().proposed > 0) {
+      const auto& h = c.run->node_hmc_stats();
+      auto reached = h.proposed - h.outside;
+      std::cerr << absl::StreamFormat(
+          "\nNode-age HMC: %d trajectories, accepted %d (%.4f), abandoned at a support boundary %d (%.4f), "
+          "mean |dH| %.4g, %.3f ms per trajectory\n",
+          h.proposed, h.accepted, static_cast<double>(h.accepted) / h.proposed, h.outside,
+          static_cast<double>(h.outside) / h.proposed, reached > 0 ? h.sum_abs_delta_H / reached : 0.0,
+          1e-6 * static_cast<double>(h.nanos) / h.proposed);
     }
 
     if (c.run->pop_size_moves_proposed() > 0 || c.run->pop_growth_rate_moves_proposed() > 0) {

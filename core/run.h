@@ -12,6 +12,7 @@
 #include "calibration.h"
 #include "coalescent_grid.h"
 #include "exact_coalescent.h"
+#include "node_hmc.h"
 #include "evo_hky.h"
 #include "evo_subst_model.h"
 #include "phylo_tree.h"
@@ -54,6 +55,7 @@ struct Run_timing {
   int64_t global_retarget_nanos = 0;     // coalescent grid resolution
   int64_t global_pop_nanos = 0;          // population model moves
   int64_t global_pop_moves = 0;          // number of population model moves
+  int64_t global_node_hmc_nanos = 0;     // node-age HMC
   int64_t global_scale_nanos = 0;        // joint time-scale move
   int64_t global_rest_nanos = 0;         // everything after the joint time-scale move
   Local_move_timing moves{};
@@ -265,6 +267,39 @@ class Run {
   // One proposal with a given log scale and a given uniform draw for the accept test (for tests); the
   // scheduled move draws both from the run's generator.
   auto global_scale_move_with(double log_scale, double uniform_draw) -> Global_scale_move_result;
+
+  // Node-age HMC (doc/extended/node_hmc.md): `node_hmc_trajectories` randomized HMC trajectories in every global
+  // step, after the population moves, over every inner-node age, mu and the population parameters in ratio
+  // coordinates.  Zero (the default) turns it off.  Needs the exact coalescent correction, a pinned grid and the
+  // exponential, constant or Skygrid population model; `check_node_hmc_supported` throws std::invalid_argument
+  // otherwise.
+  auto node_hmc_trajectories() const -> int { return node_hmc_trajectories_; }
+  auto set_node_hmc_trajectories(int count) -> void;
+  auto node_hmc_dt_scale() const -> double { return node_hmc_dt_scale_; }
+  auto set_node_hmc_dt_scale(double scale) -> void;
+  auto node_hmc_steps() const -> int { return node_hmc_steps_; }
+  auto set_node_hmc_steps(int steps) -> void;
+  auto check_node_hmc_supported() const -> void;
+  // The coordinates and target of a trajectory started from the current state
+  auto make_node_hmc() -> Node_hmc;
+  struct Node_hmc_result {
+    bool accepted = false;
+    bool outside = false;          // abandoned: a point of the trajectory was outside the support
+    Node_hmc_outside why = Node_hmc_outside::none;
+    double delta_H = 0.0;          // H(end) - H(start); NaN when abandoned
+    double log_alpha = 0.0;
+    std::vector<double> final_momenta;  // at the end of the trajectory, in the units of `momenta` (p / sqrt(m))
+  };
+  // One trajectory with the given step size and initial momenta (for tests; the scheduled move draws both)
+  auto node_hmc_move_with(double dt, const std::vector<double>& momenta, double uniform_draw) -> Node_hmc_result;
+  struct Node_hmc_stats {
+    int64_t proposed = 0;
+    int64_t accepted = 0;
+    int64_t outside = 0;
+    double sum_abs_delta_H = 0.0;  // over trajectories that reached their end
+    int64_t nanos = 0;
+  };
+  auto node_hmc_stats() const -> const Node_hmc_stats& { return node_hmc_stats_; }
 
   auto coal_prior_grid_tolerance() const -> double { return coal_prior_grid_tolerance_; }
   auto set_coal_prior_grid_tolerance(double tolerance) -> void { coal_prior_grid_tolerance_ = tolerance; }
@@ -844,6 +879,11 @@ class Run {
   int64_t global_scale_accepted_ = 0;
   double global_scale_abs_u_accepted_ = 0.0;
   double global_scale_max_abs_residual_ = 0.0;
+  int node_hmc_trajectories_ = 0;
+  double node_hmc_dt_scale_ = 1.0;
+  int node_hmc_steps_ = 25;
+  double node_hmc_eta_mass_ = std::numeric_limits<double>::quiet_NaN();  // fixed at the first trajectory
+  Node_hmc_stats node_hmc_stats_{};
   int64_t exact_batches_proposed_ = 0;
   int64_t exact_batches_accepted_ = 0;
   bool timing_enabled_ = false;
@@ -952,6 +992,7 @@ class Run {
   auto pop_growth_rate_move() -> void;
   auto fast_exp_pop_moves() -> void;
   auto global_scale_move() -> void;
+  auto node_hmc_move() -> void;
   auto site_history_refresh_moves() -> void;
   auto check_global_scale_move_supported() const -> void;
   auto skygrid_tau_move() -> void;

@@ -1614,6 +1614,13 @@ auto Run::run_global_moves() -> void {
   }
   lap(timing_.global_pop_nanos);
 
+  // 4b. Node-age HMC (opt-in)
+  for (auto i = 0; i < node_hmc_trajectories_; ++i) {
+    node_hmc_move();
+    check_derived_quantities();
+  }
+  lap(timing_.global_node_hmc_nanos);
+
   // 5. Joint time-scale move (opt-in)
   if (global_scale_move_enabled_) {
     for (auto i = 0; i != global_scale_moves_per_global_move_; ++i) { global_scale_move(); }
@@ -1718,6 +1725,206 @@ auto Run::check_global_scale_move_supported() const -> void {
   if (typeid(raw_pop_model) != typeid(Exp_pop_model) && typeid(raw_pop_model) != typeid(Skygrid_pop_model)) {
     refuse("only the exponential and Skygrid population models are supported");
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node-age HMC (doc/extended/node_hmc.md)
+// ---------------------------------------------------------------------------------------------
+
+auto Run::set_node_hmc_trajectories(int count) -> void {
+  if (count < 0) { throw std::invalid_argument("The number of node-age HMC trajectories cannot be negative"); }
+  node_hmc_trajectories_ = count;
+}
+
+auto Run::set_node_hmc_dt_scale(double scale) -> void {
+  if (not (scale > 0.0) || not std::isfinite(scale)) {
+    throw std::invalid_argument("The step scale of the node-age HMC must be positive and finite");
+  }
+  node_hmc_dt_scale_ = scale;
+}
+
+auto Run::set_node_hmc_steps(int steps) -> void {
+  if (steps < 1) { throw std::invalid_argument("A node-age HMC trajectory needs at least one step"); }
+  node_hmc_steps_ = steps;
+}
+
+auto Run::check_node_hmc_supported() const -> void {
+  auto refuse = [](const std::string& why) {
+    throw std::invalid_argument("The node-age HMC is not supported here: " + why);
+  };
+  if (not exact_coalescent_correction_) { refuse("it needs the exact coalescent correction"); }
+  if (not (coal_prior_fixed_t_step_ > 0.0)) { refuse("it needs a pinned coalescent grid (a fixed t_step)"); }
+  if (mpox_hack_enabled_) { refuse("the mpox hack is not supported"); }
+  if (not pop_model_supports_exact_correction(*pop_model_)) {
+    refuse("only the exponential, constant and Skygrid population models are supported");
+  }
+}
+
+auto Run::make_node_hmc() -> Node_hmc {
+  validate_derived_quantities();
+  const Pop_model& raw_pop_model = *pop_model_;
+  const auto is_exp = typeid(raw_pop_model) == typeid(Exp_pop_model);
+  auto params = Node_hmc_params{};
+  params.mu = mu();
+  params.sample_mu = mu_move_enabled_;
+  params.mu_prior_alpha = mu_prior_alpha_;
+  params.mu_prior_beta = mu_prior_beta_;
+  params.pop_model = pop_model_;
+  params.sample_n0 = is_exp && final_pop_size_move_enabled_;
+  params.sample_g = is_exp && pop_growth_rate_move_enabled_;
+  params.inv_n0_prior_alpha = pop_inv_n0_prior_alpha_;
+  params.inv_n0_prior_beta = pop_inv_n0_prior_beta_;
+  params.g_prior_mu = pop_g_prior_mu_;
+  params.g_prior_scale = pop_g_prior_scale_;
+  params.g_min = pop_g_min_;
+  params.g_max = pop_g_max_;
+  params.sample_skygrid_level = pop_model_is_skygrid(raw_pop_model);
+  params.skygrid_inv_nbar_prior_alpha = skygrid_inv_nbar_prior_alpha_;
+  params.skygrid_inv_nbar_prior_beta = skygrid_inv_nbar_prior_beta_;
+  params.skygrid_barrier_enabled = skygrid_low_gamma_barrier_enabled_;
+  params.skygrid_barrier_loc = skygrid_low_gamma_barrier_loc_;
+  params.skygrid_barrier_scale = skygrid_low_gamma_barrier_scale_;
+  params.max_abs_gamma = k_max_representable_gamma;
+  if (not calibrations_.empty()) {
+    params.calibrations = &calibrations_;
+    params.calibration_nodes = calibration_nodes_;
+  }
+  params.max_root_age = coalescent_prior_.cell_growth() != 1.0
+      ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_, coalescent_prior_.cell_growth())
+      : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_);
+
+  // The mass of eta is a constant of the run: 1 plus the precision, relative to the age, of every calibration
+  if (std::isnan(node_hmc_eta_mass_)) {
+    node_hmc_eta_mass_ = 1.0;
+    for (const auto& c : calibrations_.calibrations) {
+      const auto& prior = c.prior;
+      auto width = 1.0;
+      switch (prior.distribution) {
+        case Calibration_distribution::lognormal: width = prior.sigma; break;
+        case Calibration_distribution::normal: width = prior.stddev / std::max(prior.mean, prior.stddev); break;
+        case Calibration_distribution::uniform:
+          width = (prior.oldest_age - prior.youngest_age)
+              / (std::sqrt(12.0) * std::max(0.5 * (prior.oldest_age + prior.youngest_age), 1e-300));
+          break;
+      }
+      if (width > 0.0 && std::isfinite(width)) { node_hmc_eta_mass_ += 1.0 / (width * width); }
+    }
+  }
+
+  auto lambda_i = calc_lambda_i(tree_, evo_, *cur_ref_cum_Q_l());
+  return Node_hmc{tree_, evo_, lambda_i, std::move(params), node_hmc_eta_mass_};
+}
+
+auto Run::node_hmc_move() -> void {
+  check_node_hmc_supported();
+  // The mass matrix is built inside `node_hmc_move_with`; momenta are drawn in units of the masses there
+  auto dt = absl::Exponential(bitgen_, 1.0 / (node_hmc_dt_scale_ * 2.0 * std::numbers::pi / 100.0));
+  auto num_coordinates = 0;
+  for (const auto& node : index_order_traversal(tree_)) { if (not tree_.at(node).is_tip()) { ++num_coordinates; } }
+  num_coordinates += 4;  // at most psi, phi1, phi2 and phi0; unused entries are ignored
+  auto momenta = std::vector<double>(num_coordinates);
+  for (auto& p : momenta) { p = absl::Gaussian(bitgen_, 0.0, 1.0); }
+  auto uniform_draw = absl::Uniform(bitgen_, 0.0, 1.0);
+  node_hmc_move_with(dt, momenta, uniform_draw);
+}
+
+// `momenta` holds standard normal draws, one per coordinate in the order of `Node_hmc` (extra entries are ignored);
+// they are scaled by the square roots of the masses here
+auto Run::node_hmc_move_with(double dt, const std::vector<double>& momenta, double uniform_draw) -> Node_hmc_result {
+  auto start = std::chrono::steady_clock::now();
+  check_node_hmc_supported();
+  if (not tree_.at_root().mutations.empty()) {
+    normalize_root();
+    invalidate_derived_quantities();
+  }
+  validate_derived_quantities();
+  auto result = Node_hmc_result{};
+  ++node_hmc_stats_.proposed;
+
+  auto hmc = make_node_hmc();
+  auto d = hmc.dimension();
+  CHECK_GE(std::ssize(momenta), d);
+  const auto& m = hmc.masses();
+  auto q = hmc.initial_q();
+  auto p = std::vector<double>(d);
+  for (auto i = 0; i != d; ++i) { p[i] = momenta[i] * std::sqrt(m[i]); }
+  auto kinetic = [&] {
+    auto k = 0.0;
+    for (auto i = 0; i != d; ++i) { k += 0.5 * p[i] * p[i] / m[i]; }
+    return k;
+  };
+
+  const auto old_target = log_G_ + log_coalescent_prior_ + log_coal_exact_correction_ + log_other_priors_
+      + log_calibration_prior_;
+  const auto H_start = -(old_target + hmc.log_extra(q)) + kinetic();
+
+  // Position Verlet: half drift, kick, half drift
+  auto gradient = std::vector<double>{};
+  auto inside = true;
+  for (auto step = 0; step != node_hmc_steps_ && inside; ++step) {
+    for (auto i = 0; i != d; ++i) { q[i] += 0.5 * dt * p[i] / m[i]; }
+    auto why = Node_hmc_outside::none;
+    if (not hmc.log_density(q, &gradient, &why)) { inside = false; result.why = why; break; }
+    for (auto i = 0; i != d; ++i) { p[i] += dt * gradient[i]; }
+    for (auto i = 0; i != d; ++i) { q[i] += 0.5 * dt * p[i] / m[i]; }
+  }
+  if (inside) {
+    auto why = Node_hmc_outside::none;
+    if (not hmc.log_density(q, nullptr, &why)) { inside = false; result.why = why; }
+  }
+  if (not inside) {
+    result.outside = true;
+    result.delta_H = std::numeric_limits<double>::quiet_NaN();
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    ++node_hmc_stats_.outside;
+    node_hmc_stats_.nanos += nanos_since(start);
+    return result;
+  }
+
+  result.final_momenta.resize(d);
+  for (auto i = 0; i != d; ++i) { result.final_momenta[i] = p[i] / std::sqrt(m[i]); }
+
+  // The end point: the run's own target, recomputed from scratch
+  auto snapshot = tree_;
+  const auto old_mu = mu();
+  const auto old_pop_model = pop_model_;
+  auto values = hmc.apply(q, tree_);
+  ++ref_version_;
+  if (mu_move_enabled_) { set_mu(values.mu); }
+  pop_model_ = values.pop_model;
+  coalescent_prior_.pop_model_changed(pop_model_);
+  invalidate_derived_quantities();
+  validate_derived_quantities();
+  const auto new_target = log_G_ + log_coalescent_prior_ + log_coal_exact_correction_ + log_other_priors_
+      + log_calibration_prior_;
+  const auto H_end = -(new_target + hmc.log_extra(q)) + kinetic();
+#ifndef NDEBUG
+  // The q-space density and the recomputed target differ by the same constant at both ends
+  {
+    auto offset_start = *hmc.log_density(hmc.initial_q(), nullptr) - hmc.log_extra(hmc.initial_q()) - old_target;
+    auto offset_end = *hmc.log_density(q, nullptr) - hmc.log_extra(q) - new_target;
+    CHECK_LE(std::abs(offset_end - offset_start), 1e-9 * (1.0 + std::abs(old_target) + std::abs(new_target)));
+  }
+#endif
+  result.delta_H = H_end - H_start;
+  result.log_alpha = std::isfinite(new_target) ? -result.delta_H : -std::numeric_limits<double>::infinity();
+  if (std::isfinite(result.delta_H)) { node_hmc_stats_.sum_abs_delta_H += std::abs(result.delta_H); }
+
+  if (result.log_alpha >= 0.0 || uniform_draw < std::exp(result.log_alpha)) {
+    result.accepted = true;
+    ++node_hmc_stats_.accepted;
+    repartition();
+  } else {
+    tree_ = std::move(snapshot);
+    ++ref_version_;
+    set_mu(old_mu);
+    pop_model_ = old_pop_model;
+    coalescent_prior_.pop_model_changed(pop_model_);
+    invalidate_derived_quantities();
+    validate_derived_quantities();
+  }
+  node_hmc_stats_.nanos += nanos_since(start);
+  return result;
 }
 
 auto Run::global_scale_move() -> void {

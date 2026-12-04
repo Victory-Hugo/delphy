@@ -65,6 +65,8 @@ struct Age_prior {
 
   // log f(age), with age in years.  -infinity outside the support.
   auto log_density(double age_years) const -> double;
+  // d log f / d age, with age in years; 0 for `uniform`.  Only meaningful inside the support.
+  auto d_log_density(double age_years) const -> double;
 
   // Support of the density, in years of age, after hard bounds.
   auto support_youngest_age() const -> double;

@@ -41,6 +41,7 @@ add_executable(tests
   posterior_stats_tests.cpp
   ratio_moves_tests.cpp
   local_ratio_move_tests.cpp
+  node_hmc_tests.cpp
   ref_site_stats_tests.cpp
   run_diagnostics_tests.cpp
   safe_gamma_math_tests.cpp

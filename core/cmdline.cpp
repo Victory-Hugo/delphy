@@ -479,6 +479,20 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "other node of S(v) keeps its relative position and mutations keep theirs on their branches.  "
        "See doc/extended/ratio_moves.md.  Default 0 (off).",
        cxxopts::value<double>()->default_value("0"))
+      ("v0-node-hmc-trajectories",
+       "[--v0-human-mode only, experimental] Number of node-age HMC trajectories in every global step: randomized "
+       "Hamiltonian Monte Carlo over every inner-node age, mu and the population parameters together, in coordinates in "
+       "which the time-scale ridge is one coordinate (the log of the root's height above its oldest sample; every other "
+       "node by the logit of its relative position between its anchor and its parent).  Mutations keep their relative "
+       "positions.  The acceptance uses the full target of the run.  Needs --v0-exact-coalescent-correction.  "
+       "See doc/extended/node_hmc.md.  Default 0 (off).",
+       cxxopts::value<int>()->default_value("0"))
+      ("v0-node-hmc-dt-scale",
+       "[--v0-node-hmc-trajectories] Multiplies the mean step size 2 pi / 100 of the trajectories.  Default 1.",
+       cxxopts::value<double>()->default_value("1"))
+      ("v0-node-hmc-steps",
+       "[--v0-node-hmc-trajectories] Steps per trajectory.  Default 25.",
+       cxxopts::value<int>()->default_value("25"))
       ("v0-ratio-move-window",
        "[--v0-ratio-move-weight] Half width of the uniform step of the local ratio move, at most 3.  Default 0.5.",
        cxxopts::value<double>()->default_value("0.5"))
@@ -933,7 +947,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-site-history-refreshes", "v0-marginal-node-time-move",
                                "v0-marginal-node-time-weight", "v0-marginal-node-time-window",
                                "v0-ratio-root-move", "v0-ratio-anchor-calibrated", "v0-ratio-move-weight",
-                               "v0-ratio-move-window"}) {
+                               "v0-ratio-move-window", "v0-node-hmc-trajectories", "v0-node-hmc-dt-scale",
+                               "v0-node-hmc-steps"}) {
         if (opts.count(name) > 0) {
           std::cerr << "ERROR: --" << name << " is only valid together with --v0-human-mode\n";
           std::exit(EXIT_FAILURE);
@@ -2474,6 +2489,32 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::cerr << "ERROR: --v0-ratio-move-window needs --v0-ratio-move-weight\n";
       std::exit(EXIT_FAILURE);
     }
+
+    if (opts["v0-node-hmc-trajectories"].as<int>() > 0) {
+      try {
+        run->set_node_hmc_trajectories(opts["v0-node-hmc-trajectories"].as<int>());
+        run->set_node_hmc_dt_scale(opts["v0-node-hmc-dt-scale"].as<double>());
+        run->set_node_hmc_steps(opts["v0-node-hmc-steps"].as<int>());
+        run->check_node_hmc_supported();
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-node-hmc-trajectories: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << "Node-age HMC: ON (" << opts["v0-node-hmc-trajectories"].as<int>() << " trajectories per global step, "
+                << opts["v0-node-hmc-steps"].as<int>() << " steps, step scale " << opts["v0-node-hmc-dt-scale"].as<double>()
+                << "; experimental, see doc/extended/node_hmc.md)\n";
+    } else if (opts.count("v0-node-hmc-dt-scale") > 0 || opts.count("v0-node-hmc-steps") > 0
+               || opts.count("v0-node-hmc-trajectories") > 0) {
+      if (opts["v0-node-hmc-trajectories"].as<int>() < 0) {
+        std::cerr << "ERROR: --v0-node-hmc-trajectories cannot be negative\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (opts.count("v0-node-hmc-dt-scale") > 0 || opts.count("v0-node-hmc-steps") > 0) {
+        std::cerr << "ERROR: --v0-node-hmc-dt-scale and --v0-node-hmc-steps need --v0-node-hmc-trajectories\n";
+        std::exit(EXIT_FAILURE);
+      }
+    }
+
     if (ratio_root_move) {
       run->set_global_scale_anchors(opts["v0-ratio-anchor-calibrated"].as<bool>()
                                     ? Run::Global_scale_anchors::ratio_with_calibrations
