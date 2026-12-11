@@ -26,6 +26,7 @@ add_library(delphy_core
   io.cpp
   mcc_tree.cpp
   newick.cpp
+  node_hmc.cpp
   phylo_tree.cpp
   phylo_tree_calc.cpp
   pop_model.cpp

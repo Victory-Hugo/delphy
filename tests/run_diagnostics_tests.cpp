@@ -13,6 +13,7 @@
 #include "beasty_output.h"
 #include "calibration.h"
 #include "coalescent_grid.h"
+#include "dates.h"
 #include "phylo_tree.h"
 #include "pop_model.h"
 #include "run.h"
@@ -172,6 +173,9 @@ TEST(Run_diagnostics_test, the_diagnostics_change_no_sampled_value) {
       EXPECT_EQ(t.moves.calibration_target_calls, 0);
     }
     EXPECT_EQ(plain->timing().batches, 0);
+    EXPECT_GT(t.global_validate_nanos, 0);
+    EXPECT_LE(t.global_validate_nanos + t.global_mu_nanos + t.global_subst_nanos + t.global_retarget_nanos
+              + t.global_pop_nanos + t.global_site_refresh_nanos + t.global_node_hmc_nanos + t.global_scale_nanos + t.global_rest_nanos, t.global_moves_nanos);
   }
 }
 
@@ -220,6 +224,39 @@ TEST(Run_diagnostics_test, the_delta_column_is_appended_and_the_rest_of_the_log_
     }
     EXPECT_EQ(rows, 5) << version;
   }
+}
+
+// The LTT ages against a hand-built tree with two sampling dates: tips at 0 (four) and at -100 (one)
+TEST(Run_diagnostics_test, ltt_quantile_ages_of_a_tree_with_two_sampling_dates) {
+  // Root 8 at -1000 has children 7 (-500) and 5 (-50); 7 has children 6 (-200) and tip 4 (sampled at -100);
+  // 6 has tips 0 and 1, 5 has tips 2 and 3, all four at 0.
+  auto tree = Phylo_tree{9};
+  tree.ref_sequence = Real_sequence(1, Real_seq_letter::A);
+  auto link = [&](Node_index p, Node_index a, Node_index b) {
+    tree.at(p).children = {a, b};
+    tree.at(a).parent = p;
+    tree.at(b).parent = p;
+  };
+  for (auto i = 0; i != 4; ++i) { tree.at(i).t = 0.0; }
+  tree.at(4).t = -100.0;
+  tree.at(5).t = -50.0;
+  tree.at(6).t = -200.0;
+  tree.at(7).t = -500.0;
+  tree.at(8).t = -1000.0;
+  link(5, 2, 3);
+  link(6, 0, 1);
+  link(7, 6, 4);
+  link(8, 7, 5);
+  tree.root = 8;
+  tree.at(8).parent = k_no_node;
+  auto ages = calc_ltt_quantile_ages(tree);
+  ASSERT_EQ(std::ssize(ages), std::ssize(k_ltt_quantile_counts));
+  // Backwards: 4 lineages; 5 at 50 days -> 3; tip 4 at 100 -> 4; 6 at 200 -> 3; 7 at 500 -> 2; 8 at 1000 -> 1.
+  auto years = [](double days_back) { return to_linear_year(0.0) - to_linear_year(-days_back); };
+  EXPECT_NEAR(ages[0], years(500.0), 1e-9);  // k = 2
+  EXPECT_NEAR(ages[1], years(50.0), 1e-9);   // k = 3: first reached at the first coalescence
+  EXPECT_NEAR(ages[2], years(50.0), 1e-9);   // k = 4: not smaller than 5 samples, already at most 4 after it
+  for (auto i = 3; i != std::ssize(ages); ++i) { EXPECT_TRUE(std::isnan(ages[i])) << k_ltt_quantile_counts[i]; }
 }
 
 }  // namespace delphy

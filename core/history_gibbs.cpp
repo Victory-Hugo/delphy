@@ -444,6 +444,165 @@ auto gibbs_refresh_site_history(
   return result;
 }
 
+// The same draws, in the same order, as `gibbs_refresh_site_history`, recorded instead of written.
+auto plan_site_history_refresh(
+    const Phylo_tree& tree,
+    Site_index l,
+    Site_history_sampler& sampler,
+    absl::BitGenRef bitgen)
+    -> Site_refresh_plan {
+
+  static thread_local auto events = std::vector<Ctmc_bridge_event>{};
+  static thread_local auto site_muts = std::vector<Mutation>{};
+
+  auto plan = Site_refresh_plan{};
+  plan.site = l;
+  auto& result = plan.counts;
+  const auto& evo = sampler.evo();
+  auto num_nodes = std::ssize(tree);
+
+  if (tree.at_root().missations.contains(l)) { return plan; }
+
+  auto old_state = Node_vector<Real_seq_letter>(num_nodes, Real_seq_letter::A);
+  auto missing = Node_vector<char>(num_nodes, 0);
+  auto transition = Node_vector<Seq_matrix<double>>(num_nodes);
+  old_state[tree.root] = calc_root_site_state(tree, l);
+  for (const auto& node : pre_order_traversal(tree)) {
+    if (node != tree.root) {
+      auto parent = tree.at(node).parent;
+      if (missing[parent] || tree.at(node).missations.contains(l)) {
+        missing[node] = 1;
+      } else {
+        old_state[node] = calc_site_state_below_branch(tree, node, l, old_state[parent]);
+        transition[node] = sampler.calc_transition_probs(l, tree.at(node).t - tree.at(parent).t);
+        for (const auto& m : tree.at(node).mutations) { if (m.site == l) { ++result.num_old_events; } }
+      }
+    }
+  }
+
+  auto partial = Node_vector<Seq_vector<double>>(num_nodes, Seq_vector<double>{1.0});
+  for (const auto& node : post_order_traversal(tree)) {
+    if (missing[node]) { continue; }
+    if (tree.at(node).is_tip()) {
+      for (auto s : k_all_real_seq_letters) { partial[node][s] = (s == old_state[node]) ? 1.0 : 0.0; }
+      continue;
+    }
+    auto value = Seq_vector<double>{1.0};
+    for (auto C : tree.at(node).children) {
+      if (missing[C]) { continue; }
+      for (auto s : k_all_real_seq_letters) {
+        auto sum = 0.0;
+        for (auto s_c : k_all_real_seq_letters) { sum += transition[C][s][s_c] * partial[C][s_c]; }
+        value[s] *= sum;
+      }
+    }
+    auto scale = 0.0;
+    for (auto s : k_all_real_seq_letters) { scale = std::max(scale, value[s]); }
+    if (scale > 0.0) {
+      for (auto s : k_all_real_seq_letters) { value[s] /= scale; }
+    }
+    partial[node] = value;
+  }
+
+  auto new_state = Node_vector<Real_seq_letter>(num_nodes, Real_seq_letter::A);
+  {
+    const auto& pi_a = evo.partition_evo_model[evo.partition_for_site[l]].pi_a;
+    auto weight = Seq_vector<double>{};
+    auto total = 0.0;
+    for (auto s : k_all_real_seq_letters) { weight[s] = pi_a[s] * partial[tree.root][s]; total += weight[s]; }
+    if (not(total > 0.0)) { result.num_old_events = 0; return plan; }
+    new_state[tree.root] = pick_weighted(weight, bitgen);
+  }
+  plan.performed = true;
+  plan.root_state = new_state[tree.root];
+  {
+    const auto& pi_a = evo.partition_evo_model[evo.partition_for_site[l]].pi_a;
+    plan.delta_log_G += std::log(pi_a[new_state[tree.root]]) - std::log(pi_a[old_state[tree.root]]);
+  }
+  result.root_state_changed = (new_state[tree.root] != old_state[tree.root]);
+  if (result.root_state_changed) { ++result.num_states_changed; }
+
+  for (const auto& node : pre_order_traversal(tree)) {
+    if (missing[node]) { continue; }
+    for (auto C : tree.at(node).children) {
+      if (missing[C]) {
+        plan.missation_from_states.emplace_back(C, new_state[node]);
+        continue;
+      }
+      if (tree.at(C).is_tip()) {
+        new_state[C] = old_state[C];
+      } else {
+        auto weight = Seq_vector<double>{};
+        for (auto s : k_all_real_seq_letters) {
+          weight[s] = transition[C][new_state[node]][s] * partial[C][s];
+        }
+        new_state[C] = pick_weighted(weight, bitgen);
+        if (new_state[C] != old_state[C]) { ++result.num_states_changed; }
+      }
+      auto t_P = tree.at(node).t;
+      auto t_C = tree.at(C).t;
+      events.clear();
+      sampler.sample_bridge(l, new_state[node], new_state[C], t_C - t_P, bitgen, events);
+      site_muts.clear();
+      for (const auto& m : tree.at(C).mutations) { if (m.site == l) { site_muts.push_back(m); } }
+      plan.delta_log_G -= calc_site_branch_log_G(t_P, t_C, old_state[node], evo, l, site_muts);
+      site_muts.clear();
+      auto state = new_state[node];
+      for (const auto& e : events) {
+        site_muts.push_back(Mutation{state, l, e.to, t_P + e.t});
+        plan.mutations.emplace_back(C, site_muts.back());
+        state = e.to;
+      }
+      plan.delta_log_G += calc_site_branch_log_G(t_P, t_C, new_state[node], evo, l, site_muts);
+      result.num_new_events += static_cast<int>(std::ssize(events));
+    }
+  }
+  return plan;
+}
+
+auto apply_site_history_refreshes(
+    Phylo_tree& tree,
+    std::span<const Site_refresh_plan> plans)
+    -> void {
+
+  auto refreshed = std::vector<char>(tree.num_sites(), 0);
+  auto num_new = 0;
+  for (const auto& plan : plans) {
+    if (not plan.performed) { continue; }
+    CHECK(not refreshed[plan.site]) << "site " << plan.site << " planned twice";
+    refreshed[plan.site] = 1;
+    num_new += static_cast<int>(std::ssize(plan.mutations));
+  }
+
+  // Every mutation of a refreshed site below the root is replaced
+  for (auto node = Node_index{0}; node != std::ssize(tree); ++node) {
+    if (node == tree.root) { continue; }
+    std::erase_if(tree.at(node).mutations, [&](const Mutation& m) { return refreshed[m.site] != 0; });
+  }
+
+  auto incoming = std::vector<std::pair<Node_index, Mutation>>{};
+  incoming.reserve(num_new);
+  for (const auto& plan : plans) {
+    if (not plan.performed) { continue; }
+    set_root_site_state(tree, plan.site, plan.root_state);
+    for (auto [C, from] : plan.missation_from_states) {
+      tree.at(C).missations.set_from_state(plan.site, from, tree.ref_sequence);
+    }
+    incoming.insert(incoming.end(), plan.mutations.begin(), plan.mutations.end());
+  }
+  std::ranges::sort(incoming, [](const auto& a, const auto& b) {
+    return a.first != b.first ? a.first < b.first : mutations_on_branch_less(a.second, b.second);
+  });
+  for (auto i = std::ssize(incoming), j = i; i > 0; i = j) {
+    auto C = incoming[i - 1].first;
+    for (j = i - 1; j > 0 && incoming[j - 1].first == C; --j) {}
+    auto& muts = tree.at(C).mutations;
+    auto split = std::ssize(muts);
+    for (auto k = j; k != i; ++k) { muts.push_back(incoming[k].second); }
+    std::inplace_merge(muts.begin(), muts.begin() + split, muts.end(), mutations_on_branch_less);
+  }
+}
+
 
 namespace {
 

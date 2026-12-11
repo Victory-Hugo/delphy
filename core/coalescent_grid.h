@@ -168,6 +168,38 @@ auto calc_exact_coalescent_log_prior(
     const Pop_model& pop_model)
     -> double;
 
+// Sufficient statistics of a genealogy for the exact Kingman density under an exponential population
+// N(t) = n0 exp(g (t - t0)) without a floor.  With c_j = C(k_j, 2) over the event intervals [lo_j, lo_j + len_j)
+// that hold at least two lineages,
+//
+//   log P_exact = -(1/n0) S(g) - n_coal log n0 - g sum_coal_dt,
+//   S(g)        = sum_j c_j int_{lo_j}^{lo_j + len_j} exp(-g (t - t0)) dt,
+//
+// with sum_coal_dt = sum over the coalescences of (t_i - t0).  Built once per genealogy (O(n log n)); after that
+// a change of n0 costs O(1) given S(g) and a change of g costs O(n).
+struct Exp_coalescent_stats {
+  double t0 = 0.0;
+  std::vector<double> lo;
+  std::vector<double> len;
+  std::vector<double> c;
+  int n_coal = 0;
+  double sum_coal_dt = 0.0;
+  double t_min = 0.0;  // oldest event
+  double t_max = 0.0;  // youngest event
+};
+
+auto calc_exp_coalescent_stats(const Coalescent_event_times& events, double t0) -> Exp_coalescent_stats;
+
+// S(g) of `Exp_coalescent_stats`
+auto exp_coalescent_intensity_sum(const Exp_coalescent_stats& stats, double g) -> double;
+
+// log P_exact from the statistics, with `S` = S(g)
+auto exp_coalescent_log_prior(const Exp_coalescent_stats& stats, double n0, double g, double S) -> double;
+
+// Whether n0 exp(g (t - t0)) >= min_pop over the whole span of the genealogy, so that a floored exponential model
+// equals the unfloored one there and the statistics apply
+auto exp_coalescent_floor_inactive(const Exp_coalescent_stats& stats, double n0, double g, double min_pop) -> bool;
+
 // The same quantity evaluated the way Delphy's samplers do, on a grid of fixed-width cells.
 // Provided so that the two can be compared without constructing a `Scalable_coalescent_prior`.
 auto calc_cell_coalescent_log_prior(
