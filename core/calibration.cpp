@@ -126,6 +126,20 @@ auto Age_prior::log_density(double age_years) const -> double {
   return -k_inf;
 }
 
+auto Age_prior::d_log_density(double age_years) const -> double {
+  switch (distribution) {
+    case Calibration_distribution::normal:
+      return -(age_years - mean) / (stddev * stddev);
+    case Calibration_distribution::lognormal: {
+      auto z = (std::log(age_years) - std::log(median)) / sigma;
+      return (-1.0 - z / sigma) / age_years;
+    }
+    case Calibration_distribution::uniform:
+      return 0.0;
+  }
+  return 0.0;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Configuration file
 // ---------------------------------------------------------------------------------------------

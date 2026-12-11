@@ -49,6 +49,7 @@ enum class Move_kind : int {
   branch_history_gibbs,
   node_state_gibbs,
   node_time_marginal,
+  ratio,
   num_kinds
 };
 inline constexpr auto k_num_move_kinds = static_cast<int>(Move_kind::num_kinds);
@@ -57,11 +58,16 @@ inline constexpr auto k_num_move_kinds = static_cast<int>(Move_kind::num_kinds);
 // Metropolis-Hastings decision (for example, because the proposal fell outside its support).
 // `blocked_by_fixed_topology` counts proposals discarded because accepting them would change the topology.
 // `blocked_by_partition` counts proposals discarded because they would change the threshold partition of the batch.
+// The last three count changes in the number of mutations of the part and are only collected while
+// `Subrun::set_mutation_flux_enabled(true)`: moves that changed it, the sum of |change| and the net change.
 struct Move_counts {
   int64_t proposed = 0;
   int64_t accepted = 0;
   int64_t blocked_by_fixed_topology = 0;
   int64_t blocked_by_partition = 0;
+  int64_t num_muts_changed = 0;
+  int64_t num_muts_abs_delta = 0;
+  int64_t num_muts_net_delta = 0;
 };
 
 // Wall time spent in each local move type, and in re-identifying the calibration targets of a proposed
@@ -125,6 +131,35 @@ struct Local_calibration {
   auto log_density_at(double t) const -> double { return prior.log_density(age_of(t)); }
 };
 
+// Outcome of one proposal of the local ratio move (`Subrun::ratio_move_with`)
+struct Ratio_move_result {
+  bool proposed = false;  // false: the proposal fell outside the support (or was degenerate) and nothing changed
+  bool accepted = false;
+  int moved_nodes = 0;
+  double log_jacobian = 0.0;
+  double delta_log_G = 0.0;
+  double delta_log_coalescent_prior = 0.0;
+  double delta_log_calibration_prior = 0.0;
+  double log_alpha = 0.0;
+};
+
+// How often each local move is proposed.  None of these depend on the state of the chain, so any mix with positive
+// weights leaves the target distribution unchanged.
+struct Local_move_mix {
+  double inner_node_displace = 7.5;
+  double tip_displace = 7.5;
+  double branch_reform = 15.0;
+  double subtree_slide = 1.0;
+  double spr1 = 1.0;
+
+  // A fraction `spr1_wide_fraction` of the SPR moves studies every region within `spr1_wide_max_muts` mutations of
+  // the old attachment point; the others study those within 1 mutation.
+  double spr1_wide_fraction = 0.01;
+  int spr1_wide_max_muts = std::numeric_limits<int>::max();
+
+  auto operator==(const Local_move_mix& that) const -> bool = default;
+};
+
 class Subrun {
  public:
   Subrun(absl::BitGenRef bitgen, Phylo_tree tree, bool includes_run_root, Global_evo_model evo);
@@ -163,6 +198,10 @@ class Subrun {
   // random stream beyond the choice of the tip: it is the identity kernel.
   auto skip_fixed_tip_moves() const -> bool { return skip_fixed_tip_moves_; }
   auto set_skip_fixed_tip_moves(bool val) -> void { skip_fixed_tip_moves_ = val; }
+
+  // Mix of the local moves; see Local_move_mix.
+  auto local_move_mix() const -> const Local_move_mix& { return local_move_mix_; }
+  auto set_local_move_mix(const Local_move_mix& val) -> void { local_move_mix_ = val; }
   // Multiplies the width of the Gaussian proposal for the time of the root of the whole tree.
   auto root_displace_scale_factor() const -> double { return root_displace_scale_factor_; }
   auto set_root_displace_scale_factor(double val) -> void { root_displace_scale_factor_ = val; }
@@ -186,6 +225,22 @@ class Subrun {
   // Half width of the uniform proposal of the log of the root's depth below its oldest child.
   auto marginal_node_time_window() const -> double { return marginal_node_time_window_; }
   auto set_marginal_node_time_window(double val) -> void { marginal_node_time_window_ = val; }
+  // Weight of the local ratio move (doc/extended/ratio_moves.md, section 3) in the local move mix.  Zero, the
+  // default, leaves the mix and the random number stream exactly as they were.
+  auto ratio_move_weight() const -> double { return ratio_move_weight_; }
+  auto set_ratio_move_weight(double val) -> void { ratio_move_weight_ = val; }
+  // Half width of the uniform proposal of the moved node's coordinate (logit of its ratio, or log of the root's
+  // height above its anchor).
+  auto ratio_move_window() const -> double { return ratio_move_window_; }
+  auto set_ratio_move_window(double val) -> void { ratio_move_window_ = val; }
+  // Whether the calibrated nodes of this part other than the root of the whole tree are anchors of the ratio move
+  auto ratio_move_anchor_calibrated() const -> bool { return ratio_move_anchor_calibrated_; }
+  auto set_ratio_move_anchor_calibrated(bool val) -> void { ratio_move_anchor_calibrated_ = val; }
+  // One proposal of the local ratio move at the inner node `v` (not an anchor) with step `u`, accepted when
+  // log alpha >= `log_uniform`.  For tests; the move mix draws v, u and the uniform itself.
+  auto ratio_move_with(Node_index v, double u, double log_uniform) -> Ratio_move_result;
+  // Whether the ratio move keeps the age of `node` (and of everything below it) fixed
+  auto is_ratio_anchor(Node_index node) const -> bool;
 
   // Age calibrations whose node can move inside this part.  Calibrated nodes that are cut points are
   // frozen for the whole local batch and are deliberately not listed here; `Run` keeps their constant
@@ -215,6 +270,10 @@ class Subrun {
   auto reset_move_counts() -> void { move_counts_ = {}; }
   auto timing_enabled() const -> bool { return timing_enabled_; }
   auto set_timing_enabled(bool enabled) -> void { timing_enabled_ = enabled; }
+  auto mutation_flux_enabled() const -> bool { return mutation_flux_enabled_; }
+  auto set_mutation_flux_enabled(bool enabled) -> void { mutation_flux_enabled_ = enabled; }
+  // Mutations on the branches of the part (the deltas above the part's root are not mutations of the part)
+  auto count_part_mutations() const -> int64_t;
   auto timing() const -> const Local_move_timing& { return timing_; }
   auto reset_timing() -> void { timing_ = {}; }
 
@@ -285,16 +344,21 @@ class Subrun {
   bool only_displacing_inner_nodes_ = false;
   bool topology_moves_enabled_ = true;
   bool skip_fixed_tip_moves_ = false;
+  Local_move_mix local_move_mix_{};
   double root_displace_scale_factor_ = 1.0;
   double history_gibbs_weight_ = 0.0;
   int history_gibbs_sites_per_move_ = 1;
   double marginal_node_time_weight_ = 0.0;
   double marginal_node_time_window_ = 0.5;
+  double ratio_move_weight_ = 0.0;
+  double ratio_move_window_ = 0.5;
+  bool ratio_move_anchor_calibrated_ = false;
   History_gibbs_stats history_gibbs_stats_{};
   std::optional<Site_history_sampler> history_sampler_;
   mutable int has_movable_tip_ = -1;  // -1 unknown, 0 no, 1 yes; tip bounds never change in a Subrun
   std::array<Move_counts, k_num_move_kinds> move_counts_{};
   bool timing_enabled_ = false;
+  bool mutation_flux_enabled_ = false;
   Local_move_timing timing_{};
   std::vector<Local_calibration> calibrations_;
   Node_vector<int> leaf_sample_counts_;  // Empty means one sample per leaf
@@ -379,6 +443,7 @@ class Subrun {
   auto branch_history_gibbs_move() -> void;
   auto node_state_gibbs_move() -> void;
   auto node_time_marginal_move() -> void;
+  auto ratio_move() -> void;
   // The per-partition bridge samplers for the current `evo_`, built on first use.
   auto history_sampler() -> Site_history_sampler&;
   auto wilson_balding_move() -> void;

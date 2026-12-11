@@ -239,3 +239,25 @@ Efficiency at 100 and 1,000 samples (pairs of chains, two seeds, about 1.45 h ea
 at 1,000 samples on one thread, 1.22 with calibrations and the exact correction, 0.97 with those on eight threads.  The
 large factors of section 8 belong to the one-date, fixed-topology case, in which the ridge is a symmetry of the
 likelihood; with several sample dates or a Skygrid on fixed knots it is not, and the gain is much smaller.
+
+## 10. Refitting the Skygrid curve, and batched moves
+
+`--v0-global-scale-refit-skygrid` (off by default, staircase curves only) replaces the rigid shift of the log-population
+curve.  For a genealogy and smoothness tau, let m be the mode and L the Cholesky factor of the negative Hessian of the
+curve's log density given the genealogy under exact Kingman.  With (m, L) before and (m', L') after the time scaling,
+
+    gamma' = m' + L'^-T L^T (gamma - m),    log |d gamma' / d gamma| = log det L - log det L'.
+
+Both fits depend only on the genealogy and on tau, not on the current curve, so the inverse scaling inverts the map.  The
+fit only shapes the proposal: the acceptance ratio uses the full posterior.
+
+`--v0-global-scale-batch` (off by default) carries out the moves of one global step on the coalescence times alone and
+changes the tree once at the end.  Every transition is the same as in the unbatched form; the random numbers consumed
+after an accepted move differ, so the chains differ.
+
+These options, like --v0-local-move-weights, --v0-spr-wide-fraction, --v0-spr-wide-max-muts and
+--v0-substitution-moves-every, are not stored in .dphy files.
+
+Tests: numerical Jacobian, inverse and mode of the refit; equality of batched and unbatched transitions;
+successive-conditional stationarity of the refit and of the batched form (tests/global_scale_move_tests.cpp,
+tests/exact_free_topology_tests.cpp).

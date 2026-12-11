@@ -16,10 +16,13 @@ subtree slide, `Subrun::subtree_slide_move` (`core/subrun.cpp`), weight 1 out of
 `Subrun::mcmc_sub_iteration`.  It resamples the node height and then rebuilds the mutational history
 of the paths around the slid node through `Subrun::spr_move_core` and `Spr_move`.  With a free
 topology the SPR move, `Subrun::spr1_move`, adds one more such opportunity in 32.  The other local
-moves cannot change the event count at all: `Subrun::branch_reform_move` only randomizes the
-**times** of the mutations already on a branch through `randomize_branch_mutation_times`
-(`core/phylo_tree.cpp`), and `Subrun::inner_node_displace_move` and `Subrun::tip_displace_move` only
-move node ages, bounded by the existing mutation times.
+moves cannot change the event count at all, with one exception: `Subrun::branch_reform_move`
+randomizes the **times** of the mutations already on a branch through `randomize_branch_mutation_times`
+(`core/phylo_tree.cpp`), but when the chosen branch hangs from the root it first calls
+`Subrun::spr_move_core` with the root's other child as the target, which redraws the histories of both
+branches below the root and can change their event count (the mutation-flux diagnostics of section 8
+count it).  `Subrun::inner_node_displace_move` and `Subrun::tip_displace_move` only move node ages,
+bounded by the existing mutation times.
 
 The history itself is proposed by `sample_mutational_history` (`core/spr_move.cpp`).  For a closed
 path of duration `T` carrying `L` hot sites it draws, **for every site at once**, a Jukes-Cantor
@@ -258,8 +261,23 @@ matrix of the size of the genome times the tree is ever formed.  It is the updat
 state and every internal state at once, and it is also the small-scale correctness reference for C1
 and C2, because it reaches the same conditional by a completely different route.
 
-It runs on the whole tree, so it belongs between batches of local moves, at the end of
-`Run::run_global_moves`, and the tree parts are rebuilt from the changed tree afterwards.
+It runs on the whole tree, so it belongs between batches of local moves, in `Run::run_global_moves`
+right after the population moves and before the node-age HMC and the joint time-scale move, so that
+those see freshly drawn histories; the tree parts are rebuilt from the changed tree afterwards.  (With
+no refreshes nothing is drawn, so this position leaves every other chain unchanged.)
+
+**Parallel refresh.**  Given the tree and the parameters the sites are conditionally independent, and
+the refresh of site `l` reads and writes only the mutations at `l`.  With
+`--v0-site-history-refresh-mode parallel` the sites of one global step are drawn as in the serial mode,
+repeated sites are refreshed once (a Gibbs update of the joint history of a set of distinct sites,
+chosen independently of the state, is again a random-scan Gibbs step), and the refresh is split in two:
+`plan_site_history_refresh` draws the new history of one site from a tree it does not modify, on the
+run's threads, each site from its own `std::mt19937` seeded with (seed, step, site); then
+`apply_site_history_refreshes` writes all the plans back together, removing the old mutations of the
+refreshed sites and merging the new ones in time order.  The chain therefore does not depend on the
+number of threads.  For one site, planning and applying with a given stream gives the tree the serial
+refresh gives with the same stream, bit for bit, and the plan reports the change in
+`calc_log_root_prior + calc_log_G_below_root` it makes.
 
 ## 6. Site selection, and why it needs no correction
 
@@ -270,6 +288,12 @@ looked at the current number of events at a site, or at which branches currently
 would make the kernel state-dependent and would need its own detailed-balance or
 Metropolis-Hastings correction rederived, and would no longer be an unconditionally accepted Gibbs
 step.  No such rule is used.
+
+`--v0-site-history-refresh-weights alignment-variable` changes the weights of C3 to a mixture: with
+probability `--v0-site-history-refresh-uniform-fraction` (default 0.25) a uniform site, otherwise a
+uniform site among the sites at which the observed tip states are not all the same.  The tip states are
+data, so these weights are computed once and never depend on the current history; the uniform part
+keeps every site reachable, so the scan stays irreducible.
 
 When the chosen site turns out to be missing at the chosen place, the update is the identity.  That is
 not an approximation: the Gibbs kernel for an empty block **is** the identity, and a random scan over
@@ -360,6 +384,9 @@ The command line, all of it requiring `--v0-human-mode` and all of it off by def
 | `--v0-history-gibbs-weight W` | their shared weight in the local mix (default 15, against 7.5 for each node-time move, 15 for the branch reform and 1 each for the slide and the SPR) |
 | `--v0-history-gibbs-sites N` | sites visited by one update (default 1) |
 | `--v0-site-history-refreshes N` | sites refreshed by C3 in every global step (default 0, off) |
+| `--v0-site-history-refresh-mode M` | `serial` (default) or `parallel` (section 5, C3) |
+| `--v0-site-history-refresh-weights W` | `uniform` (default) or `alignment-variable` (section 6) |
+| `--v0-site-history-refresh-uniform-fraction F` | uniform part of the `alignment-variable` weights, in (0, 1] (default 0.25) |
 | `--v0-marginal-node-time-move` | enable the node-time move with the histories integrated out (section 6b) |
 | `--v0-marginal-node-time-weight W` | its weight in the local mix (default 7.5, the same as each existing node-time move) |
 | `--v0-marginal-node-time-window W` | half width of the uniform proposal of the log of the root's depth (default 0.5) |
@@ -385,6 +412,12 @@ changed, how many whole-site refreshes ran, and how many substitution events wer
 created.  `delphy` prints them at the end of a run next to the existing local-move diagnostics.  The
 number that replaces an acceptance rate as the thing to watch is the rate at which node states change
 and the number of substitution events moved per unit of CPU time; both are in the report.
+
+`--v0-report-mutation-flux` adds, for every local move type, how many moves changed the number of
+mutations of their part, the sum of the absolute changes and the net change, and the same for the
+whole-site refreshes of the global step.  It counts the mutations of a part before and after every
+local move, which costs time, so it is for diagnostic runs; it changes no sampled value.  With
+`--v0-report-timing`, the time of the whole-site refreshes is its own stage of the global step.
 
 ## 9. Independent tests
 

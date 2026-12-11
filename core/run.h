@@ -12,6 +12,7 @@
 #include "calibration.h"
 #include "coalescent_grid.h"
 #include "exact_coalescent.h"
+#include "node_hmc.h"
 #include "evo_hky.h"
 #include "evo_subst_model.h"
 #include "phylo_tree.h"
@@ -70,6 +71,17 @@ struct Run_timing {
   int64_t global_moves_nanos = 0;
   int64_t recalc_derived_calls = 0;
   int64_t recalc_derived_nanos = 0;
+  // Stages of `Run::run_global_moves`; together they make up `global_moves_nanos`
+  int64_t global_validate_nanos = 0;     // recomputing every derived quantity at the start of the step
+  int64_t global_mu_nanos = 0;           // mu (or the mpox moves)
+  int64_t global_subst_nanos = 0;        // substitution model, site-partition rates, alpha
+  int64_t global_retarget_nanos = 0;     // coalescent grid resolution
+  int64_t global_pop_nanos = 0;          // population model moves
+  int64_t global_pop_moves = 0;          // number of population model moves
+  int64_t global_node_hmc_nanos = 0;     // node-age HMC
+  int64_t global_scale_nanos = 0;        // joint time-scale move
+  int64_t global_site_refresh_nanos = 0; // whole-site history refreshes (C3)
+  int64_t global_rest_nanos = 0;         // everything after the joint time-scale move
   Local_move_timing moves{};
   int64_t mu_move_calls = 0;
   int64_t mu_move_nanos = 0;
@@ -80,7 +92,6 @@ struct Run_timing {
   int64_t mu_move_last_num_muts = -1;
   int64_t skygrid_hmc_calls = 0;
   int64_t skygrid_hmc_nanos = 0;
-  int64_t site_history_refresh_nanos = 0;
   int64_t warp_nanos = 0;
   Global_scale_move_stats scale{};
 };
@@ -135,10 +146,20 @@ class Run {
   // Opt-in efficiency settings of the local moves; the defaults reproduce the historical behaviour.
   auto skip_fixed_tip_moves() const -> bool { return skip_fixed_tip_moves_; }
   auto set_skip_fixed_tip_moves(bool val) -> void { skip_fixed_tip_moves_ = val; }
+
+  // Mix of the local moves
+  auto local_move_mix() const -> const Local_move_mix& { return local_move_mix_; }
+  auto set_local_move_mix(const Local_move_mix& val) -> void;
   // Number of (population size, growth rate) move pairs made in every global step of an exponential
   // population model; the historical value is 50.
   auto pop_moves_per_global_move() const -> int { return pop_moves_per_global_move_; }
   auto set_pop_moves_per_global_move(int val) -> void { pop_moves_per_global_move_ = val; }
+  // Opt-in cheaper population moves of the exponential model under the exact coalescent correction (see
+  // `fast_exp_pop_moves`): the exact density from sufficient statistics of the genealogy, n0 drawn from its
+  // inverse-gamma full conditional, and the cell prior recomputed once per global step instead of per proposal.
+  // It changes the random number stream, so it is off by default.
+  auto fast_global_step() const -> bool { return fast_global_step_; }
+  auto set_fast_global_step(bool val) -> void { fast_global_step_ = val; }
   auto root_displace_scale_factor() const -> double { return root_displace_scale_factor_; }
   auto set_root_displace_scale_factor(double val) -> void { root_displace_scale_factor_ = val; }
 
@@ -250,8 +271,37 @@ class Run {
     enum class Exit { none, pop_params, grid_span, node_order, mutation_order, non_finite };
     Exit exit = Exit::none;
   };
+  // Anchors of the joint time-scale move.  `youngest_sample` is the move described above.  With `ratio`, every inner
+  // node v is anchored at m_v, the age of the oldest sample below it (`ratio_with_calibrations`: or of the oldest
+  // calibrated node below it, which then stays where it is with everything below it).  The move adds u to
+  // eta = log(a_root - m_root) and keeps every ratio r_v = (a_v - m_v) / (a_parent(v) - m_v) and the relative position
+  // of every mutation on its branch; the global parameters move as above.  Then
+  //   log |Jacobian| = u + sum_{moved v != root} log((a'_p(v) - m_v) / (a_p(v) - m_v))
+  //                    + sum_b M_b log(L_b' / L_b) + ([n0] - [mu] - [g]) u.
+  // With one sampling date and no calibrated anchors every m_v is zero and the move is bit for bit the
+  // `youngest_sample` move.  See doc/extended/ratio_moves.md.
+  enum class Global_scale_anchors { youngest_sample, ratio, ratio_with_calibrations };
+  auto global_scale_anchors() const -> Global_scale_anchors { return global_scale_anchors_; }
+  auto set_global_scale_anchors(Global_scale_anchors anchors) -> void { global_scale_anchors_ = anchors; }
+  auto ratio_root_move_with(double log_scale, double uniform_draw) -> Global_scale_move_result;
+
   auto global_scale_move_enabled() const -> bool { return global_scale_move_enabled_; }
   auto set_global_scale_move_enabled(bool enabled) -> void;
+  // Opt-in: carry out the joint time-scale moves of a global step on the coalescence times alone, where possible, and
+  // change the tree once at the end; see `batched_scale_moves`
+  auto global_scale_batched() const -> bool { return global_scale_batched_; }
+  auto set_global_scale_batched(bool enabled) -> void { global_scale_batched_ = enabled; }
+  auto can_batch_scale_moves() const -> bool;
+  auto batched_scale_moves(int count) -> void;
+  // Opt-in: update the substitution model, alpha and nu in only one of every `count` global steps
+  auto evo_moves_every() const -> int { return evo_moves_every_; }
+  auto set_evo_moves_every(int count) -> void;
+  // Opt-in: the joint time-scale move also refits a staircase Skygrid curve to the scaled genealogy
+  auto global_scale_refits_skygrid() const -> bool { return global_scale_refits_skygrid_; }
+  auto set_global_scale_refits_skygrid(bool enabled) -> void { global_scale_refits_skygrid_ = enabled; }
+  // How many times a global step alternates the Skygrid moves with the joint time-scale moves
+  auto scale_sweeps_per_global_move() const -> int { return scale_sweeps_per_global_move_; }
+  auto set_scale_sweeps_per_global_move(int count) -> void;
   auto global_scale_move_window() const -> double { return global_scale_move_window_; }
   auto set_global_scale_move_window(double window) -> void;
   // Number of proposals made in each global step
@@ -304,6 +354,41 @@ class Run {
   auto global_warp_sq_delta_log_T_accepted() const -> double { return global_warp_sq_dlogT_accepted_; }
   // One proposal with a given log scale and a given uniform draw for the accept test (for tests)
   auto global_warp_move_with(double log_scale, double uniform_draw) -> Global_warp_move_result;
+
+
+  // Node-age HMC (doc/extended/node_hmc.md): `node_hmc_trajectories` randomized HMC trajectories in every global
+  // step, after the population moves, over every inner-node age, mu and the population parameters in ratio
+  // coordinates.  Zero (the default) turns it off.  Needs the exact coalescent correction, a pinned grid and the
+  // exponential, constant or Skygrid population model; `check_node_hmc_supported` throws std::invalid_argument
+  // otherwise.
+  auto node_hmc_trajectories() const -> int { return node_hmc_trajectories_; }
+  auto set_node_hmc_trajectories(int count) -> void;
+  auto node_hmc_dt_scale() const -> double { return node_hmc_dt_scale_; }
+  auto set_node_hmc_dt_scale(double scale) -> void;
+  auto node_hmc_steps() const -> int { return node_hmc_steps_; }
+  auto set_node_hmc_steps(int steps) -> void;
+  auto check_node_hmc_supported() const -> void;
+  // The coordinates and target of a trajectory started from the current state
+  auto make_node_hmc() -> Node_hmc;
+  struct Node_hmc_result {
+    bool accepted = false;
+    bool outside = false;          // abandoned: a point of the trajectory was outside the support
+    Node_hmc_outside why = Node_hmc_outside::none;
+    double delta_H = 0.0;          // H(end) - H(start); NaN when abandoned
+    double log_alpha = 0.0;
+    std::vector<double> final_momenta;  // at the end of the trajectory, in the units of `momenta` (p / sqrt(m))
+  };
+  // One trajectory with the given step size and initial momenta (for tests; the scheduled move draws both)
+  auto node_hmc_move_with(double dt, const std::vector<double>& momenta, double uniform_draw) -> Node_hmc_result;
+  struct Node_hmc_stats {
+    int64_t proposed = 0;
+    int64_t accepted = 0;
+    int64_t outside = 0;
+    std::array<int64_t, 7> outside_by_reason{};  // indexed by Node_hmc_outside
+    double sum_abs_delta_H = 0.0;  // over trajectories that reached their end
+    int64_t nanos = 0;
+  };
+  auto node_hmc_stats() const -> const Node_hmc_stats& { return node_hmc_stats_; }
 
   auto coal_prior_grid_tolerance() const -> double { return coal_prior_grid_tolerance_; }
   auto set_coal_prior_grid_tolerance(double tolerance) -> void { coal_prior_grid_tolerance_ = tolerance; }
@@ -603,6 +688,16 @@ class Run {
   // draws no random numbers and changes no state that the chain depends on.
   auto timing_enabled() const -> bool { return timing_enabled_; }
   auto set_timing_enabled(bool enabled) -> void { timing_enabled_ = enabled; }
+  // Diagnostics of how the number of mutations changes: per local move kind (`Move_counts`) and per global stage
+  auto mutation_flux_enabled() const -> bool { return mutation_flux_enabled_; }
+  auto set_mutation_flux_enabled(bool enabled) -> void { mutation_flux_enabled_ = enabled; }
+  struct Global_mutation_flux {
+    int64_t site_refresh_abs_delta = 0;  // per global step, |change| over the whole-site refreshes
+    int64_t site_refresh_net_delta = 0;
+    int64_t site_refresh_steps_changed = 0;
+    int64_t other_abs_delta = 0;         // per global step, |change| over every other global move (expected 0)
+  };
+  auto global_mutation_flux() const -> const Global_mutation_flux& { return global_mutation_flux_; }
   auto timing() const -> const Run_timing& { return timing_; }
 
   // log P_exact - log P_cell of the current genealogy: the exact Kingman density minus the cell prior on the
@@ -626,6 +721,23 @@ class Run {
   auto site_history_refreshes_per_global_move() const -> int {
     return site_history_refreshes_per_global_move_; }
   auto set_site_history_refreshes_per_global_move(int count) -> void;
+  // How C3 runs.  Serial (the default): N sites drawn uniformly with replacement from the run's stream and refreshed
+  // one after another.  Parallel: the N draws are made the same way, repeated sites are refreshed once, and the
+  // distinct sites are refreshed concurrently on the run's thread pool, each from its own stream derived from the
+  // seed, the step and the site, so the chain does not depend on the number of threads.
+  auto site_history_refresh_parallel() const -> bool { return site_history_refresh_parallel_; }
+  auto set_site_history_refresh_parallel(bool parallel) -> void { site_history_refresh_parallel_ = parallel; }
+  // Which sites C3 visits.  Uniform (the default), or a mixture of a uniform draw (with probability
+  // `uniform_fraction`) and a uniform draw among the sites that vary in the alignment.  The weights depend only on the
+  // data, never on the current state, so the update stays a random-scan Gibbs step (doc/extended/history_gibbs.md).
+  enum class Site_refresh_weights { uniform, alignment_variable };
+  auto site_history_refresh_weights() const -> Site_refresh_weights { return site_history_refresh_weights_; }
+  auto set_site_history_refresh_weights(Site_refresh_weights weights, double uniform_fraction) -> void;
+  auto site_history_refresh_uniform_fraction() const -> double { return site_history_refresh_uniform_fraction_; }
+  // The sites at which the tips do not all have the same observed state (the variable sites of the alignment)
+  auto alignment_variable_sites() const -> const std::vector<Site_index>&;
+  // Draws the sites of one global step's C3 from the run's stream
+  auto draw_site_history_refresh_sites() -> std::vector<Site_index>;
   // The locally marginalized node-time move of Phase F: it integrates the histories of the branches
   // incident on a node out, proposes the node time free of the mutation times that otherwise bound
   // it, and draws the histories back from their exact conditional.  Off by default.
@@ -633,11 +745,21 @@ class Run {
   auto set_marginal_node_time_weight(double weight) -> void;
   auto marginal_node_time_window() const -> double { return marginal_node_time_window_; }
   auto set_marginal_node_time_window(double window) -> void;
+  // The local ratio move (doc/extended/ratio_moves.md, section 3).  Off (weight zero) by default.
+  auto ratio_move_weight() const -> double { return ratio_move_weight_; }
+  auto set_ratio_move_weight(double weight) -> void;
+  auto ratio_move_window() const -> double { return ratio_move_window_; }
+  auto set_ratio_move_window(double window) -> void;
+  auto ratio_move_anchor_calibrated() const -> bool { return ratio_move_anchor_calibrated_; }
+  auto set_ratio_move_anchor_calibrated(bool val) -> void { ratio_move_anchor_calibrated_ = val; }
   // Cumulative diagnostics of all three updates (not serialized)
   auto history_gibbs_stats() const -> const History_gibbs_stats& { return history_gibbs_stats_; }
 
   // The parts of the current tree partition (for diagnostics and tests)
   auto subruns() const -> const std::vector<Subrun>& { return subruns_; }
+  // For tests of single local proposals: a part changed through this is out of step with the run until the next
+  // repartition
+  auto subruns_for_testing() -> std::vector<Subrun>& { return subruns_; }
   // How the parts re-identify calibration targets after a topology proposal; see
   // `Subrun::set_incremental_calibration_targets`.  Both ways give the same targets, hence the same chain.
   auto incremental_calibration_targets() const -> bool { return incremental_calibration_targets_; }
@@ -744,7 +866,9 @@ class Run {
   bool coal_prior_trace_retargets_ = false;
   double coal_prior_fixed_t_step_ = 0.0;
   bool skip_fixed_tip_moves_ = false;
+  Local_move_mix local_move_mix_{};
   int pop_moves_per_global_move_ = 50;
+  bool fast_global_step_ = false;
   double root_displace_scale_factor_ = 1.0;
   double coal_prior_grid_span_at_retarget_ = 0.0;
   std::vector<std::vector<Partition_part_info>> partition_stencils_;
@@ -851,13 +975,29 @@ class Run {
   mutable double log_coal_exact_correction_ = 0.0;
   bool exact_coalescent_correction_ = false;
   bool global_scale_move_enabled_ = false;
+  Global_scale_anchors global_scale_anchors_ = Global_scale_anchors::youngest_sample;
+  bool global_scale_batched_ = false;
+  int evo_moves_every_ = 1;
+  int64_t num_global_steps_ = 0;
+  bool global_scale_refits_skygrid_ = false;
+  int scale_sweeps_per_global_move_ = 1;
   double global_scale_move_window_ = 0.1;
   int global_scale_moves_per_global_move_ = 1;
   double history_gibbs_weight_ = 0.0;
   int history_gibbs_sites_per_move_ = 1;
   int site_history_refreshes_per_global_move_ = 0;
+  bool site_history_refresh_parallel_ = false;
+  bool mutation_flux_enabled_ = false;
+  Global_mutation_flux global_mutation_flux_{};
+  Site_refresh_weights site_history_refresh_weights_ = Site_refresh_weights::uniform;
+  double site_history_refresh_uniform_fraction_ = 1.0;
+  mutable std::vector<Site_index> alignment_variable_sites_;
+  mutable bool alignment_variable_sites_known_ = false;
   double marginal_node_time_weight_ = 0.0;
   double marginal_node_time_window_ = 0.5;
+  double ratio_move_weight_ = 0.0;
+  double ratio_move_window_ = 0.5;
+  bool ratio_move_anchor_calibrated_ = false;
   History_gibbs_stats history_gibbs_stats_{};
   int64_t pop_size_proposed_ = 0;
   int64_t pop_size_accepted_ = 0;
@@ -874,6 +1014,11 @@ class Run {
   int64_t global_scale_accepted_ = 0;
   double global_scale_abs_u_accepted_ = 0.0;
   double global_scale_max_abs_residual_ = 0.0;
+  int node_hmc_trajectories_ = 0;
+  double node_hmc_dt_scale_ = 1.0;
+  int node_hmc_steps_ = 25;
+  double node_hmc_eta_mass_ = std::numeric_limits<double>::quiet_NaN();  // fixed at the first trajectory
+  Node_hmc_stats node_hmc_stats_{};
   int64_t exact_batches_proposed_ = 0;
   int64_t exact_batches_accepted_ = 0;
   bool timing_enabled_ = false;
@@ -980,10 +1125,13 @@ class Run {
   auto site_partition_rate_moves() -> void;
   auto pop_size_move() -> void;
   auto pop_growth_rate_move() -> void;
+  auto fast_exp_pop_moves() -> void;
   auto global_scale_move() -> void;
   auto global_warp_move() -> void;
   auto check_global_warp_move_supported() const -> void;
   auto timed_mu_move() -> void;
+  auto skygrid_moves() -> void;
+  auto node_hmc_move() -> void;
   auto site_history_refresh_moves() -> void;
   auto check_global_scale_move_supported() const -> void;
   auto skygrid_tau_move() -> void;

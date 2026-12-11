@@ -153,6 +153,35 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
   std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per batch\n",
                                   "global moves", secs(t.global_moves_nanos),
                                   pct(t.global_moves_nanos, total_nanos), per_batch_ms(t.global_moves_nanos));
+  auto stage = [&](const char* name, int64_t nanos) {
+    std::cerr << absl::StreamFormat("    %-26s %12.3f s (%6.2f%% of loop), %10.3f ms per global step\n",
+                                    name, secs(nanos), pct(nanos, total_nanos),
+                                    t.global_steps > 0 ? 1e3 * secs(nanos) / t.global_steps : 0.0);
+  };
+  stage("recompute at step start", t.global_validate_nanos);
+  stage("mu", t.global_mu_nanos);
+  stage("substitution model, alpha", t.global_subst_nanos);
+  stage("grid retarget", t.global_retarget_nanos);
+  stage("population moves", t.global_pop_nanos);
+  if (t.global_pop_moves > 0) {
+    std::cerr << absl::StreamFormat("    %-26s %12.3f us per population move, %d moves\n", "",
+                                    1e6 * secs(t.global_pop_nanos) / t.global_pop_moves, t.global_pop_moves);
+  }
+  stage("whole-site history refresh", t.global_site_refresh_nanos);
+  stage("node-age HMC", t.global_node_hmc_nanos);
+  stage("joint time-scale move", t.global_scale_nanos);
+  stage("rest of the global step", t.global_rest_nanos);
+  if (run.global_scale_move_enabled() && run.global_scale_moves_proposed() > 0) {
+    auto accepted = run.global_scale_moves_accepted();
+    std::cerr << absl::StreamFormat(
+        "  joint time-scale move: %d proposed, %d accepted (%.4f), mean accepted |log s| %.5f, "
+        "sum of accepted |log s| %.3f (%.3f per hour of loop)\n",
+        run.global_scale_moves_proposed(), accepted,
+        static_cast<double>(accepted) / run.global_scale_moves_proposed(),
+        accepted > 0 ? run.global_scale_abs_log_scale_accepted() / accepted : 0.0,
+        run.global_scale_abs_log_scale_accepted(),
+        total_nanos > 0 ? run.global_scale_abs_log_scale_accepted() / (secs(total_nanos) / 3600.0) : 0.0);
+  }
   std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls (overlaps the rows above)\n",
                                   "recompute derived quantities", secs(t.recalc_derived_nanos),
                                   pct(t.recalc_derived_nanos, total_nanos), t.recalc_derived_calls);
@@ -184,9 +213,6 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
   std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls\n",
                                   "Skygrid gamma HMC", secs(t.skygrid_hmc_nanos), pct(t.skygrid_hmc_nanos, total_nanos),
                                   t.skygrid_hmc_calls);
-  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop)\n",
-                                  "whole-site history refresh", secs(t.site_history_refresh_nanos),
-                                  pct(t.site_history_refresh_nanos, total_nanos));
 
   if (run.global_warp_move_enabled()) {
     auto wp = run.global_warp_moves_proposed();
@@ -205,6 +231,8 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
                                     run.global_scale_move_enabled() ? "0 proposals" : "off");
     return;
   }
+  // The details below are gathered only by the proposals made one at a time with the uniform scaling
+  if (sc.nanos == 0) { return; }
   auto proposed = run.global_scale_moves_proposed();
   auto accepted = run.global_scale_moves_accepted();
   auto sum_sq = 0.0;
@@ -253,6 +281,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     beasty_log_output = std::make_unique<Beasty_log_output>(os_ptr.get(), c.beast_version, true);
     os_ptr.release();
     beasty_log_output->set_log_coal_exact_delta(c.log_coal_exact_delta);
+    beasty_log_output->set_log_ltt_quantiles(c.log_ltt_quantiles);
     beasty_log_output->output_headers(*c.run);
   }
   auto beasty_trees_output = std::unique_ptr<Beasty_trees_output>{};
@@ -347,7 +376,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
   {
     static constexpr const char* k_move_names[k_num_move_kinds] = {
         "inner_node_displace", "tip_displace", "branch_reform", "subtree_slide", "spr1",
-        "branch_history_gibbs", "node_state_gibbs", "node_time_marginal"};
+        "branch_history_gibbs", "node_state_gibbs", "node_time_marginal", "ratio"};
     std::cerr << "\nLocal move diagnostics (" << (c.run->topology_moves_enabled() ? "topology moves enabled"
                                                                                 : "topology fixed") << "):\n";
     for (auto k = 0; k != k_num_move_kinds; ++k) {
@@ -357,6 +386,42 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
           k_move_names[k], counts.proposed, counts.accepted,
           counts.proposed > 0 ? 100.0 * counts.accepted / counts.proposed : 0.0,
           counts.blocked_by_fixed_topology);
+    }
+
+    if (c.run->mutation_flux_enabled()) {
+      std::cerr << "\nMutation flux (changes in the number of mutations):\n";
+      for (auto k = 0; k != k_num_move_kinds; ++k) {
+        const auto& counts = c.run->move_counts()[k];
+        if (counts.proposed == 0) { continue; }
+        std::cerr << absl::StreamFormat("  %-20s moves changing it %12d, sum |change| %12d, net change %12d\n",
+                                        k_move_names[k], counts.num_muts_changed, counts.num_muts_abs_delta,
+                                        counts.num_muts_net_delta);
+      }
+      const auto& f = c.run->global_mutation_flux();
+      std::cerr << absl::StreamFormat("  %-20s steps changing it %12d, sum |change| %12d, net change %12d\n",
+                                      "site_refresh (C3)", f.site_refresh_steps_changed, f.site_refresh_abs_delta,
+                                      f.site_refresh_net_delta);
+      std::cerr << absl::StreamFormat("  %-20s sum |change| %12d\n", "other global moves", f.other_abs_delta);
+    }
+
+    if (c.run->node_hmc_stats().proposed > 0) {
+      const auto& h = c.run->node_hmc_stats();
+      auto reached = h.proposed - h.outside;
+      std::cerr << absl::StreamFormat(
+          "\nNode-age HMC: %d trajectories, accepted %d (%.4f), abandoned at a support boundary %d (%.4f), "
+          "mean |dH| %.4g, %.3f ms per trajectory\n",
+          h.proposed, h.accepted, static_cast<double>(h.accepted) / h.proposed, h.outside,
+          static_cast<double>(h.outside) / h.proposed, reached > 0 ? h.sum_abs_delta_H / reached : 0.0,
+          1e-6 * static_cast<double>(h.nanos) / h.proposed);
+      if (h.outside > 0) {
+        static constexpr const char* k_reasons[] = {"none", "not finite", "root beyond the grid", "calibration bound",
+                                                    "growth-rate bound", "population floor", "Skygrid range"};
+        std::cerr << "  abandoned:";
+        for (auto k = 1; k != 7; ++k) {
+          if (h.outside_by_reason[k] > 0) { std::cerr << absl::StreamFormat(" %s %d;", k_reasons[k], h.outside_by_reason[k]); }
+        }
+        std::cerr << "\n";
+      }
     }
 
     if (c.run->pop_size_moves_proposed() > 0 || c.run->pop_growth_rate_moves_proposed() > 0) {

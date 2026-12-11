@@ -152,6 +152,45 @@ check "the largest usable marginal window is accepted" $?
 grep -q "need --v0-marginal-node-time-move" "$WORK/bad8.err"
 check "the refusal names the option that is missing" $?
 
+# 8. The parallel whole-site refresh, its site weights and the mutation-flux report.
+"$DELPHY" "${common[@]}" --v0-site-history-refreshes 5 --v0-site-history-refresh-mode serial \
+    --v0-out-log-file "$WORK/serial.log" >"$WORK/serial.out" 2>"$WORK/serial.err"
+check "the explicit serial mode: CLI exits 0" $?
+cmp -s <(body "$WORK/refresh.log") <(body "$WORK/serial.log")
+check "the explicit serial mode is the default chain" $?
+for t in 1 4; do
+  "$DELPHY" "${common[@]}" --v0-threads $t --v0-site-history-refreshes 16 --v0-site-history-refresh-mode parallel \
+      --v0-site-history-refresh-weights alignment-variable --v0-history-gibbs \
+      --v0-out-log-file "$WORK/par$t.log" --v0-out-trees-file "$WORK/par$t.trees" >"$WORK/par$t.out" 2>"$WORK/par$t.err"
+  check "parallel refresh with variable-site weights, $t thread(s): CLI exits 0" $?
+done
+grep -q "Whole-site history refresh: ON (16 site(s) per global step, parallel, alignment-variable with uniform fraction 0.25, [0-9]* variable sites" "$WORK/par1.err"
+check "start-up names the mode, the weights and the number of variable sites" $?
+cmp -s <(body "$WORK/par1.log") <(body "$WORK/par4.log") && cmp -s <(body "$WORK/par1.trees") <(body "$WORK/par4.trees")
+check "the parallel refresh gives the same chain on one and four threads" $?
+"$DELPHY" "${common[@]}" --v0-site-history-refreshes 5 --v0-report-mutation-flux \
+    --v0-out-log-file "$WORK/flux.log" >"$WORK/flux.out" 2>"$WORK/flux.err"
+check "--v0-report-mutation-flux: CLI exits 0" $?
+grep -q "Mutation flux" "$WORK/flux.err"; check "the flux report is printed" $?
+cmp -s <(body "$WORK/refresh.log") <(body "$WORK/flux.log")
+check "the flux report does not change the chain" $?
+grep -q "Mutation flux" "$WORK/refresh.err"; st=$?
+[ $st -ne 0 ]; check "no flux report without the option" $?
+"$DELPHY" "${common[@]}" --v0-site-history-refreshes 5 --v0-site-history-refresh-mode fast \
+    --v0-out-log-file "$WORK/bad10.log" >"$WORK/bad10.out" 2>"$WORK/bad10.err"
+[ $? -ne 0 ]; check "an unknown refresh mode is refused" $?
+"$DELPHY" "${common[@]}" --v0-site-history-refreshes 5 --v0-site-history-refresh-weights alignment-variable \
+    --v0-site-history-refresh-uniform-fraction 0 --v0-out-log-file "$WORK/bad11.log" >"$WORK/bad11.out" 2>"$WORK/bad11.err"
+[ $? -ne 0 ]; check "a zero uniform fraction is refused" $?
+grep -q "must be in (0, 1\]" "$WORK/bad11.err"; check "the refusal names the range" $?
+"$DELPHY" "${common[@]}" --v0-site-history-refreshes 5 --v0-site-history-refresh-uniform-fraction 0.5 \
+    --v0-out-log-file "$WORK/bad12.log" >"$WORK/bad12.out" 2>"$WORK/bad12.err"
+[ $? -ne 0 ]; check "a uniform fraction with uniform weights is refused" $?
+"$DELPHY" "${common[@]}" --v0-site-history-refresh-mode parallel \
+    --v0-out-log-file "$WORK/bad13.log" >"$WORK/bad13.out" 2>"$WORK/bad13.err"
+[ $? -ne 0 ]; check "a refresh mode without refreshes is refused" $?
+grep -q "need --v0-site-history-refreshes" "$WORK/bad13.err"; check "the refusal names the option that is missing" $?
+
 echo
 if [ $fail -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$fail CHECK(S) FAILED"; fi
 exit $fail

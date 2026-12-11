@@ -11,8 +11,11 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <numbers>
+#include <numeric>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -26,8 +29,10 @@
 #include "api.h"
 #include "calibration.h"
 #include "coalescent_grid.h"
+#include "history_gibbs.h"
 #include "estd.h"
 #include "phylo_tree.h"
+#include "phylo_tree_calc.h"
 #include "pop_model.h"
 #include "run.h"
 
@@ -1564,6 +1569,97 @@ TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_
   EXPECT_EQ(states[0], states[2]);
 }
 
+// The same with the ratio form of the joint time-scale move, anchored at the calibrated nodes, in every global step
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_a_chain_with_the_ratio_move) {
+  auto g = std::mt19937_64{32};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 1.5 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto anchors : {Run::Global_scale_anchors::ratio, Run::Global_scale_anchors::ratio_with_calibrations}) {
+    for (auto threads : {1, 2, 5}) {
+      auto pool = ctpl::thread_pool{threads};
+      auto run = make_run(pool, tree, 9, c);
+      run->set_global_scale_anchors(anchors);
+      run->set_global_scale_move_window(0.3);
+      run->set_global_scale_moves_per_global_move(2);
+      run->set_global_scale_move_enabled(true);
+      run->do_mcmc_steps(c.batch * 300);
+      EXPECT_GT(run->global_scale_moves_accepted(), 50);
+      auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+      for (const auto& node : index_order_traversal(run->tree())) {
+        state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+      }
+      states.push_back(state);
+    }
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+  EXPECT_EQ(states[3], states[4]);
+  EXPECT_EQ(states[3], states[5]);
+  EXPECT_NE(states[0], states[3]);
+}
+
+// The same with the local ratio move in the batches, with and without calibrated anchors
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_a_chain_with_the_local_ratio_move) {
+  auto g = std::mt19937_64{33};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 1.5 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto anchored : {false, true}) {
+    for (auto threads : {1, 2, 5}) {
+      auto pool = ctpl::thread_pool{threads};
+      auto run = make_run(pool, tree, 9, c);
+      run->set_ratio_move_weight(20.0);
+      run->set_ratio_move_anchor_calibrated(anchored);
+      run->do_mcmc_steps(c.batch * 300);
+      EXPECT_GT(run->move_counts()[static_cast<int>(Move_kind::ratio)].accepted, 500);
+      auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+      for (const auto& node : index_order_traversal(run->tree())) {
+        state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+      }
+      states.push_back(state);
+    }
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+  EXPECT_EQ(states[3], states[4]);
+  EXPECT_EQ(states[3], states[5]);
+  EXPECT_NE(states[0], states[3]);
+}
+
+TEST(Exact_threshold_partition_calibration_test, the_number_of_threads_does_not_change_a_chain_with_node_hmc) {
+  auto g = std::mt19937_64{34};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 1.5 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  auto cals = twelve_tip_calibrations();
+  auto tree = ref_calibrated_draw(tips, c, cals, g).first;
+  c.calibrations = parse_ref_calibrations(cals);
+  auto states = std::vector<std::string>{};
+  for (auto threads : {1, 2, 5}) {
+    auto pool = ctpl::thread_pool{threads};
+    auto run = make_run(pool, tree, 9, c);
+    run->set_node_hmc_trajectories(2);
+    run->do_mcmc_steps(c.batch * 300);
+    EXPECT_GT(run->node_hmc_stats().accepted, 100);
+    auto state = topology_signature(run->tree()) + absl::StrFormat(" %.17g", run->log_calibration_prior());
+    for (const auto& node : index_order_traversal(run->tree())) {
+      state += absl::StrFormat(" %.17g", run->tree().at(node).t);
+    }
+    states.push_back(state);
+  }
+  EXPECT_EQ(states[0], states[1]);
+  EXPECT_EQ(states[0], states[2]);
+}
+
 // Control for the two tests above: the same chains without the age prior of the clade are detected
 TEST(Exact_threshold_partition_calibration_test, chains_that_drop_a_calibration_are_detected) {
   if (estd::is_debug_enabled) { GTEST_SKIP() << "statistical control, Release only"; }
@@ -1810,6 +1906,24 @@ struct Scale_case {
   bool threshold = false;
   bool smoothness_and_barrier = false;         // Skygrid with the smoothness sampled and the low-population barrier on
   bool warp = false;                           // the intensity-preserving time move instead of the uniform scaling
+  Run::Global_scale_anchors anchors = Run::Global_scale_anchors::youngest_sample;
+  bool refit = false;                          // the joint time-scale move refits the Skygrid curve
+  bool batched = false;                        // ... and runs on the event times alone
+  bool scale_move = true;                      // propose the joint time-scale move between batches
+  double local_ratio_weight = 0.0;             // weight of the local ratio move in the batches
+  bool local_ratio_anchor_calibrated = false;
+  int node_hmc = 0;                            // node-age HMC trajectories in every global step
+  bool node_hmc_only = false;                  // no batches: 4 trajectories per iteration and nothing else
+  // Mutational-history operators (doc/extended/history_gibbs.md); any of them adds the number of mutations to the
+  // compared features
+  double history_gibbs_weight = 0.0;           // C1 and C2 in the batches
+  int site_refreshes = 0;                      // C3 sites in every global step
+  bool parallel_refresh = false;
+  bool variable_site_weights = false;
+  double marginal_node_time_weight = 0.0;      // the node-time move with the histories integrated out (6b)
+  auto has_history_operators() const -> bool {
+    return history_gibbs_weight > 0.0 || site_refreshes > 0 || marginal_node_time_weight > 0.0;
+  }
 };
 
 // Gamma prior of the sampled smoothness, and a barrier high enough to carry weight at these population sizes
@@ -1818,7 +1932,9 @@ constexpr auto k_barrier_scale = 0.5;
 auto barrier_loc() -> double { return std::log(0.8 * k_n0); }
 
 // Mistakes put into the acceptance ratio from outside, for the negative controls
-enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation, uniform_age_jacobian };
+enum class Scale_error {
+  none, rate_not_in_the_jacobian, one_factor_per_mutation, uniform_age_jacobian, ratio_without_the_root_term
+};
 
 struct Scale_stationarity {
   std::vector<std::pair<std::string, double>> z;  // paired z of (final - initial) over the chains
@@ -1850,6 +1966,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
   if (not sc.cals.empty()) { c.calibrations = parse_ref_calibrations(sc.cals); }
   auto uniform = std::uniform_real_distribution<double>{0.0, 1.0};
   auto names = std::vector<std::string>{"log mu", "log root age", "log tree length", "log N", "shape"};
+  if (sc.has_history_operators()) { names.push_back("mutations"); }
   auto differences = std::vector<std::vector<double>>(names.size());
   auto proposed = int64_t{0}, accepted = int64_t{0};
 
@@ -1869,7 +1986,9 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
       size = pop.gamma_bar();
       shape = pop.gamma().back() - pop.gamma().front();
     }
-    return std::vector<double>{std::log(run.mu()), std::log(-tree.at_root().t), std::log(length), size, shape};
+    auto out = std::vector<double>{std::log(run.mu()), std::log(-tree.at_root().t), std::log(length), size, shape};
+    if (sc.has_history_operators()) { out.push_back(run.calc_cur_num_muts()); }
+    return out;
   };
 
   for (auto chain = 0; chain != chains; ++chain) {
@@ -1926,11 +2045,47 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
       run->set_skygrid_low_gamma_barrier_enabled(true);
     }
 
+    run->set_global_scale_anchors(sc.anchors);
+    run->set_global_scale_refits_skygrid(sc.refit);
+    run->set_global_scale_batched(sc.batched);
+    run->set_global_scale_move_window(0.3);
+    run->set_ratio_move_weight(sc.local_ratio_weight);
+    run->set_ratio_move_anchor_calibrated(sc.local_ratio_anchor_calibrated);
+    run->set_node_hmc_trajectories(sc.node_hmc);
+    if (sc.history_gibbs_weight > 0.0) { run->set_history_gibbs_weight(sc.history_gibbs_weight); }
+    run->set_site_history_refreshes_per_global_move(sc.site_refreshes);
+    run->set_site_history_refresh_parallel(sc.parallel_refresh);
+    if (sc.variable_site_weights) {
+      run->set_site_history_refresh_weights(Run::Site_refresh_weights::alignment_variable, 0.25);
+    }
+    if (sc.marginal_node_time_weight > 0.0) { run->set_marginal_node_time_weight(sc.marginal_node_time_weight); }
+    auto move = [&](double u, double draw) {
+      return sc.anchors == Run::Global_scale_anchors::youngest_sample ? run->global_scale_move_with(u, draw)
+                                                                      : run->ratio_root_move_with(u, draw);
+    };
     run->do_mcmc_steps(0);
     auto before = features(*run);
     for (auto it = 0; it != iterations; ++it) {
+      if (sc.node_hmc_only) {
+        for (auto k = 0; k != 4; ++k) {
+          auto dt = std::exponential_distribution<double>{100.0 / (2.0 * std::numbers::pi)}(g);
+          auto momenta = std::vector<double>(std::ssize(run->tree()) + 4);
+          for (auto& p : momenta) { p = std::normal_distribution<double>{}(g); }
+          ++proposed;
+          accepted += run->node_hmc_move_with(dt, momenta, uniform(g)).accepted ? 1 : 0;
+        }
+        continue;
+      }
       run->do_mcmc_steps(c.batch);
-      for (auto k = 0; k != 4; ++k) {
+      if (sc.batched) {
+        CHECK(run->can_batch_scale_moves());
+        auto old_proposed = run->global_scale_moves_proposed(), old_accepted = run->global_scale_moves_accepted();
+        run->batched_scale_moves(4);
+        proposed += run->global_scale_moves_proposed() - old_proposed;
+        accepted += run->global_scale_moves_accepted() - old_accepted;
+        continue;
+      }
+      for (auto k = 0; k != (sc.scale_move ? 4 : 0); ++k) {
         auto u = 0.6 * uniform(g) - 0.3;
         auto n_internal = 0, n_mutations = 0;
         for (const auto& node : index_order_traversal(run->tree())) {
@@ -1956,14 +2111,16 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
           continue;
         }
         if (error == Scale_error::none) {
-          accepted += run->global_scale_move_with(u, draw).accepted ? 1 : 0;
+          accepted += move(u, draw).accepted ? 1 : 0;
           continue;
         }
-        auto result = run->global_scale_move_with(u, 0.0);   // taken whenever it is in the support
+        auto result = move(u, 0.0);   // taken whenever it is in the support
         if (not result.accepted) { continue; }
         auto log_alpha = result.log_alpha;
         if (error == Scale_error::rate_not_in_the_jacobian) {
           log_alpha += u;
+        } else if (error == Scale_error::ratio_without_the_root_term) {
+          log_alpha -= u;
         } else {
           // the exponential model with mu, n0 and g sampled has (n_internal - 1) u besides the mutation terms
           log_alpha += u * n_mutations - (result.log_jacobian - (n_internal - 1) * u);
@@ -1971,7 +2128,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
         if (std::log(draw) < log_alpha) {
           ++accepted;
         } else {
-          CHECK(run->global_scale_move_with(-u, 0.0).accepted);
+          CHECK(move(-u, 0.0).accepted);
         }
       }
     }
@@ -1980,7 +2137,7 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
   }
 
   auto result = Scale_stationarity{};
-  result.acceptance = static_cast<double>(accepted) / static_cast<double>(proposed);
+  result.acceptance = proposed > 0 ? static_cast<double>(accepted) / static_cast<double>(proposed) : 1.0;
   for (auto i = size_t{0}; i != names.size(); ++i) {
     auto mean = 0.0, square = 0.0;
     for (auto d : differences[i]) { mean += d; square += d * d; }
@@ -2034,6 +2191,28 @@ TEST(Global_scale_move_stationarity, dated_skygrid_with_sampled_smoothness_and_b
                            {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true}, 407);
 }
 
+TEST(Global_scale_move_stationarity, dated_staircase_skygrid_refitted) {
+  check_scale_stationarity("dated, staircase, refitted",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .refit = true}, 421);
+}
+
+TEST(Global_scale_move_stationarity, dated_skygrid_refitted_with_sampled_smoothness_and_barrier) {
+  check_scale_stationarity("dated, staircase, smoothness sampled, barrier, refitted",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true,
+                            .refit = true}, 422);
+}
+
+TEST(Global_scale_move_stationarity, one_date_skygrid_batched) {
+  check_scale_stationarity("one date, staircase, batched",
+                           {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .batched = true}, 423);
+}
+
+TEST(Global_scale_move_stationarity, one_date_skygrid_refitted_and_batched_with_smoothness_and_barrier) {
+  check_scale_stationarity("one date, staircase, smoothness sampled, barrier, refitted, batched",
+                           {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true,
+                            .refit = true, .batched = true}, 424);
+}
+
 TEST(Global_scale_move_stationarity, dated_exponential_with_calibrations) {
   auto cals = std::vector<Ref_calibration>{
     {.name = "clade", .taxa = {"S0", "S1", "S3"}, .density = Ref_density::uniform, .a = 0.5, .b = 5.0},
@@ -2066,6 +2245,446 @@ TEST(Global_warp_move_stationarity, a_wrong_age_jacobian_is_detected) {
                                       Scale_error::uniform_age_jacobian);
   print("control: warp with the uniform scaling's age Jacobian", wrong);
   EXPECT_GT(wrong.max_abs_z(), 5.0);
+}
+
+// The ratio form of the move (anchors at the oldest sample below each node; optionally at calibrated nodes)
+namespace {
+constexpr auto k_ratio = Run::Global_scale_anchors::ratio;
+constexpr auto k_ratio_cal = Run::Global_scale_anchors::ratio_with_calibrations;
+auto scale_cals() -> std::vector<Ref_calibration> {
+  return {{.name = "clade", .taxa = {"S0", "S1", "S3"}, .density = Ref_density::uniform, .a = 0.5, .b = 5.0},
+          {.name = "root", .density = Ref_density::uniform, .a = 3.0, .b = 9.0}};
+}
+}  // namespace
+
+TEST(Ratio_root_move_stationarity, one_date_exponential_free_topology) {
+  check_scale_stationarity("ratio, one date, exponential", {.tips = one_date_tips(), .anchors = k_ratio}, 411);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_free_topology) {
+  check_scale_stationarity("ratio, dated, exponential", {.tips = dated_tips(), .anchors = k_ratio}, 412);
+}
+
+TEST(Ratio_root_move_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("ratio, dated, staircase",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .anchors = k_ratio}, 413);
+}
+
+TEST(Ratio_root_move_stationarity, dated_skygrid_with_sampled_smoothness_and_barrier) {
+  check_scale_stationarity("ratio, dated, staircase, smoothness sampled, barrier",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true,
+                            .anchors = k_ratio}, 417);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_with_calibrations) {
+  check_scale_stationarity("ratio, dated, calibrated", {.tips = dated_tips(), .cals = scale_cals(), .anchors = k_ratio},
+                           415);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_with_calibrations_as_anchors) {
+  check_scale_stationarity("ratio, dated, calibrated anchors",
+                           {.tips = dated_tips(), .cals = scale_cals(), .anchors = k_ratio_cal}, 418);
+}
+
+TEST(Ratio_root_move_stationarity, dated_exponential_on_several_parts) {
+  auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+  check_scale_stationarity("ratio, dated, three parts", {.tips = tips, .threshold = true, .anchors = k_ratio}, 416);
+}
+
+// The local ratio move, given most of the weight of the local mix (the other moves add up to 32), without the joint
+// time-scale move
+namespace {
+auto twelve_dated_tips() -> std::vector<double> {
+  return {0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
+}
+}  // namespace
+
+TEST(Local_ratio_move_stationarity, one_date_exponential_free_topology) {
+  check_scale_stationarity("local ratio, one date", {.tips = one_date_tips(), .scale_move = false,
+                                                     .local_ratio_weight = 60.0}, 421);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_free_topology) {
+  check_scale_stationarity("local ratio, dated", {.tips = dated_tips(), .scale_move = false,
+                                                  .local_ratio_weight = 60.0}, 422);
+}
+
+TEST(Local_ratio_move_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("local ratio, dated, staircase",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .scale_move = false,
+                            .local_ratio_weight = 60.0}, 423);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_with_calibrations) {
+  check_scale_stationarity("local ratio, dated, calibrated",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false,
+                            .local_ratio_weight = 60.0}, 425);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_with_calibrations_as_anchors) {
+  check_scale_stationarity("local ratio, dated, calibrated anchors",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false,
+                            .local_ratio_weight = 60.0, .local_ratio_anchor_calibrated = true}, 428);
+}
+
+TEST(Local_ratio_move_stationarity, dated_exponential_on_three_parts_with_calibrations) {
+  check_scale_stationarity("local ratio, dated, three parts, calibrated",
+                           {.tips = twelve_dated_tips(), .cals = scale_cals(), .threshold = true, .scale_move = false,
+                            .local_ratio_weight = 60.0}, 426);
+}
+
+TEST(Local_ratio_move_stationarity, together_with_the_ratio_root_move_on_three_parts) {
+  check_scale_stationarity("local ratio + ratio root move, dated, three parts, calibrated",
+                           {.tips = twelve_dated_tips(), .cals = scale_cals(), .threshold = true, .anchors = k_ratio,
+                            .local_ratio_weight = 30.0}, 427);
+}
+
+// Node-age HMC trajectories in every global step (6.2 d), and trajectories alone with nothing else moving (6.2 e)
+TEST(Node_hmc_stationarity, one_date_exponential) {
+  check_scale_stationarity("node HMC, one date", {.tips = one_date_tips(), .scale_move = false, .node_hmc = 2}, 431);
+}
+
+TEST(Node_hmc_stationarity, dated_exponential_with_calibrations) {
+  check_scale_stationarity("node HMC, dated, calibrated", {.tips = dated_tips(), .cals = scale_cals(),
+                                                           .scale_move = false, .node_hmc = 2}, 432);
+}
+
+TEST(Node_hmc_stationarity, dated_staircase_skygrid) {
+  check_scale_stationarity("node HMC, dated, staircase", {.tips = dated_tips(), .skygrid_x = staircase_knots(),
+                                                          .scale_move = false, .node_hmc = 2}, 433);
+}
+
+TEST(Node_hmc_stationarity, twenty_dated_tips_with_calibrations_on_three_parts) {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  check_scale_stationarity("node HMC, 20 dated tips, three parts, calibrated",
+                           {.tips = tips, .cals = scale_cals(), .threshold = true, .scale_move = false, .node_hmc = 2},
+                           434);
+}
+
+// The mutational-history operators together with the moves of the efficiency arms: exact correction, threshold
+// partition on three parts, one calibration that requires a clade, the ratio root move between batches
+namespace {
+auto one_clade_calibration() -> std::vector<Ref_calibration> {
+  return {{.name = "clade", .taxa = {"S0", "S1", "S3"}, .density = Ref_density::uniform, .a = 0.5, .b = 5.0}};
+}
+auto twenty_dated_tips() -> std::vector<double> {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  return tips;
+}
+}  // namespace
+
+TEST(History_operator_stationarity, twelve_tips_three_parts_calibrated_c1_c2_c3_and_the_marginal_node_time_move) {
+  check_scale_stationarity("C1 + C2 + serial C3 + 6b + ratio root move, 12 dated tips, three parts, calibrated",
+                           {.tips = twelve_dated_tips(), .cals = one_clade_calibration(), .threshold = true,
+                            .anchors = k_ratio, .history_gibbs_weight = 15.0, .site_refreshes = 16,
+                            .marginal_node_time_weight = 7.5}, 451);
+}
+
+TEST(History_operator_stationarity, twenty_tips_three_parts_calibrated_parallel_c3_with_variable_site_weights) {
+  check_scale_stationarity("C1 + C2 + parallel C3 (variable-site weights) + 6b + ratio moves + node HMC, 20 dated "
+                           "tips, three parts, calibrated",
+                           {.tips = twenty_dated_tips(), .cals = one_clade_calibration(), .threshold = true,
+                            .anchors = k_ratio, .local_ratio_weight = 7.5, .node_hmc = 2, .history_gibbs_weight = 15.0,
+                            .site_refreshes = 16, .parallel_refresh = true, .variable_site_weights = true,
+                            .marginal_node_time_weight = 7.5}, 452);
+}
+
+TEST(History_operator_stationarity, whole_site_refreshes_alone_keep_the_history_distribution) {
+  check_scale_stationarity("parallel C3 alone with the clock and population moves, 12 dated tips, three parts",
+                           {.tips = twelve_dated_tips(), .cals = one_clade_calibration(), .threshold = true,
+                            .scale_move = false, .site_refreshes = 32, .parallel_refresh = true}, 453);
+}
+
+namespace {
+
+// A calibrated 20-tip genealogy with a JC history at 300 sites, and a run on three threshold parts
+auto history_test_run(ctpl::thread_pool& pool, uint32_t seed, double mu = 2e-5) -> std::unique_ptr<Run> {
+  auto g = std::mt19937_64{seed};
+  auto c = Chain_config{.pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0), .t_step = 0.05 * k_n0,
+                        .parts = 3, .batch = 30, .threshold = true};
+  auto cals = one_clade_calibration();
+  auto tree = ref_calibrated_draw(twenty_dated_tips(), c, cals, g).first;
+  add_random_mutations(tree, 300, mu * 300, g);
+  c.calibrations = parse_ref_calibrations(cals);
+  auto run = make_run(pool, tree, seed, c);
+  run->set_mu(mu);
+  run->set_mu_move_enabled(true);
+  run->set_mu_prior_alpha(8.0);
+  run->set_mu_prior_beta(8.0 / mu);
+  return run;
+}
+
+auto state_string(const Run& run) -> std::string {
+  auto state = topology_signature(run.tree()) + absl::StrFormat(" mu %.17g", run.mu());
+  for (const auto& node : index_order_traversal(run.tree())) {
+    state += absl::StrFormat(" %.17g", run.tree().at(node).t);
+    for (const auto& m : run.tree().at(node).mutations) {
+      state += absl::StrFormat(" %d%c%c%.17g", m.site, to_char(m.from), to_char(m.to), m.t);
+    }
+  }
+  return state;
+}
+
+}  // namespace
+
+TEST(History_operator_parallel_refresh, the_number_of_threads_does_not_change_the_chain) {
+  for (auto weights : {Run::Site_refresh_weights::uniform, Run::Site_refresh_weights::alignment_variable}) {
+    auto states = std::vector<std::string>{};
+    auto refreshed = std::vector<int64_t>{};
+    for (auto threads : {1, 2, 5, 8}) {
+      auto pool = ctpl::thread_pool{threads};
+      auto run = history_test_run(pool, 61);
+      run->set_history_gibbs_weight(15.0);
+      run->set_marginal_node_time_weight(7.5);
+      run->set_site_history_refreshes_per_global_move(24);
+      run->set_site_history_refresh_parallel(true);
+      run->set_site_history_refresh_weights(weights, 0.25);
+      run->do_mcmc_steps(30 * 200);
+      states.push_back(state_string(*run));
+      refreshed.push_back(run->history_gibbs_stats().site_refreshes);
+    }
+    EXPECT_GT(refreshed[0], 200 * 20);
+    for (auto i = 1; i != std::ssize(states); ++i) {
+      EXPECT_EQ(states[i], states[0]) << i;
+      EXPECT_EQ(refreshed[i], refreshed[0]);
+    }
+  }
+}
+
+// Serial and parallel C3 sample the same conditional distribution of the histories at a fixed genealogy and fixed
+// parameters: 3,000 independent replicates of 30 global steps of C3 alone from one start, the total number of
+// mutations and the number at five sites compared by a two-sample chi-squared test
+TEST(History_operator_parallel_refresh, serial_and_parallel_refreshes_sample_the_same_histories) {
+  auto pool = ctpl::thread_pool{4};
+  auto start = history_test_run(pool, 62, 1e-4);
+  auto tree0 = start->tree();
+  auto L = tree0.num_sites();
+  auto sampler = Site_history_sampler{start->evo()};
+  auto g = std::mt19937_64{63};
+  auto record = [&](const Phylo_tree& tree, std::vector<int>& total,
+                    std::vector<std::map<std::string, int>>& per_site) {
+    auto n = 0;
+    auto at = std::vector<int>(5, 0);
+    for (auto node = Node_index{0}; node != std::ssize(tree); ++node) {
+      if (node == tree.root) { continue; }
+      for (const auto& m : tree.at(node).mutations) {
+        ++n;
+        if (m.site < 5) { ++at[m.site]; }
+      }
+    }
+    total.push_back(n);
+    for (auto l = 0; l != 5; ++l) { ++per_site[l][absl::StrCat(std::min(at[l], 4))]; }
+  };
+  auto serial_n = std::vector<int>{}, parallel_n = std::vector<int>{};
+  auto serial_site = std::vector<std::map<std::string, int>>(5), parallel_site = std::vector<std::map<std::string, int>>(5);
+  for (auto rep = 0; rep != 3000; ++rep) {
+    auto serial = tree0, parallel = tree0;
+    for (auto step = 0; step != 30; ++step) {
+      for (auto i = 0; i != 8; ++i) {
+        gibbs_refresh_site_history(serial, static_cast<Site_index>(g() % L), sampler, g);
+      }
+      auto sites = std::vector<Site_index>{};
+      for (auto i = 0; i != 8; ++i) { sites.push_back(static_cast<Site_index>(g() % L)); }
+      std::ranges::sort(sites);
+      sites.erase(std::ranges::unique(sites).begin(), sites.end());
+      auto plans = std::vector<Site_refresh_plan>{};
+      for (auto l : sites) {
+        auto gen = std::mt19937{static_cast<uint32_t>(g())};
+        plans.push_back(plan_site_history_refresh(parallel, l, sampler, gen));
+      }
+      apply_site_history_refreshes(parallel, plans);
+    }
+    record(serial, serial_n, serial_site);
+    record(parallel, parallel_n, parallel_site);
+  }
+  // The total in ten bins at the deciles of the pooled sample
+  auto pooled = serial_n;
+  pooled.insert(pooled.end(), parallel_n.begin(), parallel_n.end());
+  std::ranges::sort(pooled);
+  auto edges = std::vector<int>{};
+  for (auto k = 1; k != 10; ++k) { edges.push_back(pooled[k * std::ssize(pooled) / 10]); }
+  auto bin = [&](const std::vector<int>& ns) {
+    auto out = std::map<std::string, int>{};
+    for (auto n : ns) { ++out[absl::StrCat(std::ranges::upper_bound(edges, n) - edges.begin())]; }
+    return out;
+  };
+  std::cerr << absl::StreamFormat("C3 serial vs parallel: mean total mutations %.2f vs %.2f\n",
+                                  std::accumulate(serial_n.begin(), serial_n.end(), 0.0) / std::ssize(serial_n),
+                                  std::accumulate(parallel_n.begin(), parallel_n.end(), 0.0) / std::ssize(parallel_n));
+  auto [chi2, df] = two_sample_chi2(bin(serial_n), bin(parallel_n));
+  std::cerr << absl::StreamFormat("C3 serial vs parallel: total mutations chi2 %.1f (df %d, gate %.1f)\n", chi2, df,
+                                  chi2_gate(df));
+  EXPECT_LT(chi2, chi2_gate(df));
+  for (auto l = 0; l != 5; ++l) {
+    auto [c2, d] = two_sample_chi2(serial_site[l], parallel_site[l]);
+    std::cerr << absl::StreamFormat("  site %d: chi2 %.1f (df %d)\n", l, c2, d);
+    if (d > 0) { EXPECT_LT(c2, chi2_gate(d)) << "site " << l; }
+  }
+}
+
+// The variable sites, against the tip states read one by one, leaving out tips at which the site is missing
+TEST(History_operator_parallel_refresh, the_variable_sites_are_those_where_the_tips_differ) {
+  auto pool = ctpl::thread_pool{1};
+  auto run = history_test_run(pool, 64);
+  const auto& tree = std::as_const(*run).tree();
+  auto want = std::vector<Site_index>{};
+  for (auto l = Site_index{0}; l != tree.num_sites(); ++l) {
+    auto states = std::set<Real_seq_letter>{};
+    for (auto node = Node_index{0}; node != std::ssize(tree); ++node) {
+      if (not tree.at(node).is_tip() || is_site_missing_at(tree, node, l)) { continue; }
+      states.insert(calc_site_state_at(tree, tree.node_loc(node), l));
+    }
+    if (std::ssize(states) >= 2) { want.push_back(l); }
+  }
+  EXPECT_EQ(run->alignment_variable_sites(), want);
+  EXPECT_GT(std::ssize(want), 20);
+  EXPECT_LT(std::ssize(want), tree.num_sites());
+  EXPECT_THROW(run->set_site_history_refresh_weights(Run::Site_refresh_weights::alignment_variable, 0.0),
+               std::invalid_argument);
+  EXPECT_THROW(run->set_site_history_refresh_weights(Run::Site_refresh_weights::alignment_variable, 1.5),
+               std::invalid_argument);
+  // The mixture: with a uniform fraction of 0.25, about 75% of the draws (plus the variable share of the uniform
+  // draws) are variable sites
+  run->set_site_history_refreshes_per_global_move(20000);
+  run->set_site_history_refresh_weights(Run::Site_refresh_weights::alignment_variable, 0.25);
+  auto draws = run->draw_site_history_refresh_sites();
+  auto variable = 0;
+  for (auto l : draws) { if (std::ranges::binary_search(want, l)) { ++variable; } }
+  auto p = 0.75 + 0.25 * static_cast<double>(std::ssize(want)) / tree.num_sites();
+  EXPECT_NEAR(static_cast<double>(variable) / std::ssize(draws), p, 5.0 * std::sqrt(p * (1 - p) / std::ssize(draws)));
+}
+
+// The mutation-flux diagnostics: the net changes add up to the change in the number of mutations, the moves that keep
+// every branch's mutation count never change it (not the branch reform: at a child of the root it calls the SPR core
+// and redraws the histories next to the root), and turning the diagnostics on does not change the chain
+TEST(History_operator_parallel_refresh, the_mutation_flux_adds_up_and_changes_nothing) {
+  auto states = std::vector<std::string>{};
+  for (auto flux : {false, true}) {
+    auto pool = ctpl::thread_pool{3};
+    auto run = history_test_run(pool, 65, 1e-4);
+    run->set_history_gibbs_weight(15.0);
+    run->set_site_history_refreshes_per_global_move(8);
+    run->set_ratio_move_weight(7.5);
+    run->set_mutation_flux_enabled(flux);
+    run->do_mcmc_steps(0);
+    auto before = run->calc_cur_num_muts();
+    run->do_mcmc_steps(30 * 100);
+    states.push_back(state_string(*run));
+    if (not flux) { continue; }
+    auto net = run->global_mutation_flux().site_refresh_net_delta;
+    for (const auto& counts : run->move_counts()) { net += counts.num_muts_net_delta; }
+    EXPECT_EQ(net, run->calc_cur_num_muts() - before);
+    EXPECT_EQ(run->global_mutation_flux().other_abs_delta, 0);
+    for (auto kind : {Move_kind::inner_node_displace, Move_kind::tip_displace, Move_kind::ratio}) {
+      EXPECT_EQ(run->move_counts()[static_cast<int>(kind)].num_muts_abs_delta, 0) << static_cast<int>(kind);
+    }
+    for (auto kind : {Move_kind::inner_node_displace, Move_kind::ratio}) {  // the tips here have fixed dates
+      EXPECT_GT(run->move_counts()[static_cast<int>(kind)].accepted, 0) << static_cast<int>(kind);
+    }
+    EXPECT_GT(run->global_mutation_flux().site_refresh_steps_changed, 0);
+  }
+  EXPECT_EQ(states[0], states[1]);
+}
+
+TEST(Node_hmc_stationarity, trajectories_alone_one_date_exponential) {
+  check_scale_stationarity("node HMC alone, one date", {.tips = one_date_tips(), .scale_move = false,
+                                                         .node_hmc_only = true}, 435);
+}
+
+TEST(Node_hmc_stationarity, trajectories_alone_dated_with_calibrations) {
+  check_scale_stationarity("node HMC alone, dated, calibrated", {.tips = dated_tips(), .cals = scale_cals(),
+                                                                  .scale_move = false, .node_hmc_only = true}, 436);
+}
+
+TEST(Node_hmc_stationarity, trajectories_alone_dated_log_linear_skygrid) {
+  check_scale_stationarity("node HMC alone, dated, log-linear",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .type = Type::k_log_linear,
+                            .scale_move = false, .node_hmc_only = true}, 437);
+}
+
+// Prior recovery (6.2 c): without mutations and with a negligible clock rate the posterior is the Kingman prior.
+// Chains start from exact draws and take only node-age HMC trajectories; the final root age is compared with exact
+// draws (two-sample Kolmogorov-Smirnov) and the last coalescent interval with its exponential law (one-sample).
+namespace {
+auto kolmogorov_p(double d, double effective_n) -> double {
+  auto sqrt_n = std::sqrt(effective_n);
+  auto lambda = (sqrt_n + 0.12 + 0.11 / sqrt_n) * d;
+  auto p = 0.0;
+  for (auto k = 1; k != 200; ++k) { p += 2.0 * ((k % 2) ? 1.0 : -1.0) * std::exp(-2.0 * k * k * lambda * lambda); }
+  return std::clamp(p, 0.0, 1.0);
+}
+
+auto check_node_hmc_prior_recovery(int num_tips, uint64_t seed) -> void {
+  auto chains = estd::is_debug_enabled ? 100 : 1500;
+  auto pop = std::make_shared<Exp_pop_model>(0.0, k_n0, 0.0, 0.0);
+  auto c = Chain_config{.pop = pop, .t_step = 0.05 * k_n0};
+  auto pool = ctpl::thread_pool{1};
+  auto g = std::mt19937_64{seed};
+  auto uniform = std::uniform_real_distribution<double>{0.0, 1.0};
+  auto root_ages = std::vector<double>{}, last_intervals = std::vector<double>{};
+  auto proposed = 0, accepted = 0;
+  for (auto chain = 0; chain != chains; ++chain) {
+    auto tree = ref_kingman_tree(std::vector<double>(num_tips, 0.0), *pop, g);
+    auto run = make_run(pool, tree, static_cast<uint32_t>(g()), c);
+    for (auto k = 0; k != 30; ++k) {
+      auto dt = std::exponential_distribution<double>{100.0 / (2.0 * std::numbers::pi)}(g);
+      auto momenta = std::vector<double>(std::ssize(run->tree()) + 4);
+      for (auto& p : momenta) { p = std::normal_distribution<double>{}(g); }
+      ++proposed;
+      accepted += run->node_hmc_move_with(dt, momenta, uniform(g)).accepted ? 1 : 0;
+    }
+    auto ages = std::vector<double>{};
+    for (const auto& node : index_order_traversal(run->tree())) {
+      if (not run->tree().at(node).is_tip()) { ages.push_back(-run->tree().at(node).t); }
+    }
+    std::ranges::sort(ages);
+    root_ages.push_back(ages.back());
+    last_intervals.push_back(ages.back() - ages[ages.size() - 2]);
+  }
+
+  auto reference = std::vector<double>{};
+  for (auto i = 0; i != 100000; ++i) {
+    auto age = 0.0;
+    for (auto k = 2; k <= num_tips; ++k) { age += std::exponential_distribution<double>{k * (k - 1) / (2.0 * k_n0)}(g); }
+    reference.push_back(age);
+  }
+  std::ranges::sort(root_ages);
+  std::ranges::sort(reference);
+  auto d_root = 0.0;
+  for (auto i = size_t{0}, j = size_t{0}; i != root_ages.size() || j != reference.size();) {
+    if (j == reference.size() || (i != root_ages.size() && root_ages[i] <= reference[j])) { ++i; } else { ++j; }
+    d_root = std::max(d_root, std::abs(static_cast<double>(i) / std::ssize(root_ages)
+                                       - static_cast<double>(j) / std::ssize(reference)));
+  }
+  auto p_root = kolmogorov_p(d_root, 1.0 / (1.0 / root_ages.size() + 1.0 / reference.size()));
+
+  std::ranges::sort(last_intervals);
+  auto d_last = 0.0;
+  for (auto i = size_t{0}; i != last_intervals.size(); ++i) {
+    auto cdf = 1.0 - std::exp(-last_intervals[i] / k_n0);
+    d_last = std::max({d_last, std::abs(cdf - static_cast<double>(i) / last_intervals.size()),
+                       std::abs(cdf - static_cast<double>(i + 1) / last_intervals.size())});
+  }
+  auto p_last = kolmogorov_p(d_last, static_cast<double>(last_intervals.size()));
+  std::cerr << absl::StreamFormat("PRIOR %d tips: root age KS p %.4f, last interval KS p %.4f, HMC acceptance %.3f\n",
+                                  num_tips, p_root, p_last, static_cast<double>(accepted) / proposed);
+  EXPECT_GT(p_root, 1e-3);
+  EXPECT_GT(p_last, 1e-3);
+  EXPECT_GT(accepted, proposed / 10);
+}
+}  // namespace
+
+TEST(Node_hmc_prior_recovery, ten_tips) { check_node_hmc_prior_recovery(10, 441); }
+
+TEST(Node_hmc_prior_recovery, fifty_tips) { check_node_hmc_prior_recovery(50, 442); }
+
+TEST(Ratio_root_move_stationarity, a_missing_root_term_of_the_jacobian_is_detected) {
+  auto wrong = run_scale_stationarity(scale_chains(), 40, {.tips = dated_tips(), .anchors = k_ratio}, 412,
+                                      Scale_error::ratio_without_the_root_term);
+  print("control: ratio move without the Jacobian term of eta", wrong);
+  if (not estd::is_debug_enabled) { EXPECT_GT(wrong.max_abs_z(), 5.0); }
 }
 
 TEST(Global_scale_move_stationarity, a_wrong_jacobian_is_detected) {
