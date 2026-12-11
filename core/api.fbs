@@ -204,6 +204,13 @@ table Params {
   // coal_prior_fixed_t_step wide.  1, and every file written before this field existed, means the uniform grid.
   coal_prior_cell_growth: float64 = 1.0 (id: 66);
 
+  // Anchors of the joint time-scale move (doc/extended/ratio_moves.md): 0 measures every age back from the youngest
+  // sample (the move of global_scale_move_enabled), 1 anchors every node at the oldest sample below it, 2 also at the
+  // calibrated nodes below it.  fast_global_step selects the population moves of --v0-fast-global-step.  Written only
+  // when not the default; absent, as in every file written before these fields existed, means 0 and off.
+  global_scale_anchors: int32 = 0 (id: 67);
+  fast_global_step: bool = false (id: 68);
+
   // Mpox hack
   mpox_hack_enabled: bool = false (id: 22);  // If true, use Andrew Rambaut's approximate APOBEC-aware model (see run.h)
   mpox_mu: float64 = 0.0 (id: 23);           // Rate of polymerase-induced mutations [muts/site/day, >0]

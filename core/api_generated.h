@@ -725,7 +725,9 @@ struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_SUBST_FREQUENCY_MODE = 130,
     VT_SUBST_CLASS_RATES = 132,
     VT_SUBST_EXCHANGEABILITY_PRIOR = 134,
-    VT_COAL_PRIOR_CELL_GROWTH = 136
+    VT_COAL_PRIOR_CELL_GROWTH = 136,
+    VT_GLOBAL_SCALE_ANCHORS = 138,
+    VT_FAST_GLOBAL_STEP = 140
   };
   int64_t step() const {
     return GetField<int64_t>(VT_STEP, 0);
@@ -935,6 +937,12 @@ struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   double coal_prior_cell_growth() const {
     return GetField<double>(VT_COAL_PRIOR_CELL_GROWTH, 1.0);
   }
+  int32_t global_scale_anchors() const {
+    return GetField<int32_t>(VT_GLOBAL_SCALE_ANCHORS, 0);
+  }
+  bool fast_global_step() const {
+    return GetField<uint8_t>(VT_FAST_GLOBAL_STEP, 0) != 0;
+  }
   bool Verify(::flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<int64_t>(verifier, VT_STEP, 8) &&
@@ -1017,6 +1025,8 @@ struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyOffset(verifier, VT_SUBST_EXCHANGEABILITY_PRIOR) &&
            verifier.VerifyVector(subst_exchangeability_prior()) &&
            VerifyField<double>(verifier, VT_COAL_PRIOR_CELL_GROWTH, 8) &&
+           VerifyField<int32_t>(verifier, VT_GLOBAL_SCALE_ANCHORS, 4) &&
+           VerifyField<uint8_t>(verifier, VT_FAST_GLOBAL_STEP, 1) &&
            verifier.EndTable();
   }
 };
@@ -1234,6 +1244,12 @@ struct ParamsBuilder {
   void add_coal_prior_cell_growth(double coal_prior_cell_growth) {
     fbb_.AddElement<double>(Params::VT_COAL_PRIOR_CELL_GROWTH, coal_prior_cell_growth, 1.0);
   }
+  void add_global_scale_anchors(int32_t global_scale_anchors) {
+    fbb_.AddElement<int32_t>(Params::VT_GLOBAL_SCALE_ANCHORS, global_scale_anchors, 0);
+  }
+  void add_fast_global_step(bool fast_global_step) {
+    fbb_.AddElement<uint8_t>(Params::VT_FAST_GLOBAL_STEP, static_cast<uint8_t>(fast_global_step), 0);
+  }
   explicit ParamsBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -1313,7 +1329,9 @@ inline ::flatbuffers::Offset<Params> CreateParams(
     ::flatbuffers::Offset<::flatbuffers::String> subst_frequency_mode = 0,
     ::flatbuffers::Offset<::flatbuffers::Vector<double>> subst_class_rates = 0,
     ::flatbuffers::Offset<::flatbuffers::Vector<double>> subst_exchangeability_prior = 0,
-    double coal_prior_cell_growth = 1.0) {
+    double coal_prior_cell_growth = 1.0,
+    int32_t global_scale_anchors = 0,
+    bool fast_global_step = false) {
   ParamsBuilder builder_(_fbb);
   builder_.add_coal_prior_cell_growth(coal_prior_cell_growth);
   builder_.add_site_partition_rate_prior_concentration(site_partition_rate_prior_concentration);
@@ -1354,6 +1372,7 @@ inline ::flatbuffers::Offset<Params> CreateParams(
   builder_.add_mu(mu);
   builder_.add_num_local_moves_per_global_move(num_local_moves_per_global_move);
   builder_.add_step(step);
+  builder_.add_global_scale_anchors(global_scale_anchors);
   builder_.add_subst_exchangeability_prior(subst_exchangeability_prior);
   builder_.add_subst_class_rates(subst_class_rates);
   builder_.add_subst_frequency_mode(subst_frequency_mode);
@@ -1368,6 +1387,7 @@ inline ::flatbuffers::Offset<Params> CreateParams(
   builder_.add_pop_model(pop_model);
   builder_.add_nu(nu);
   builder_.add_num_parts(num_parts);
+  builder_.add_fast_global_step(fast_global_step);
   builder_.add_site_partition_rate_move_enabled(site_partition_rate_move_enabled);
   builder_.add_global_scale_move_enabled(global_scale_move_enabled);
   builder_.add_exact_coalescent_correction(exact_coalescent_correction);
@@ -1453,7 +1473,9 @@ inline ::flatbuffers::Offset<Params> CreateParamsDirect(
     const char *subst_frequency_mode = nullptr,
     const std::vector<double> *subst_class_rates = nullptr,
     const std::vector<double> *subst_exchangeability_prior = nullptr,
-    double coal_prior_cell_growth = 1.0) {
+    double coal_prior_cell_growth = 1.0,
+    int32_t global_scale_anchors = 0,
+    bool fast_global_step = false) {
   auto nu__ = nu ? _fbb.CreateVector<double>(*nu) : 0;
   auto calibration_config__ = calibration_config ? _fbb.CreateString(calibration_config) : 0;
   auto prng_state__ = prng_state ? _fbb.CreateString(prng_state) : 0;
@@ -1533,7 +1555,9 @@ inline ::flatbuffers::Offset<Params> CreateParamsDirect(
       subst_frequency_mode__,
       subst_class_rates__,
       subst_exchangeability_prior__,
-      coal_prior_cell_growth);
+      coal_prior_cell_growth,
+      global_scale_anchors,
+      fast_global_step);
 }
 
 inline bool VerifyPopModel(::flatbuffers::Verifier &verifier, const void *obj, PopModel type) {

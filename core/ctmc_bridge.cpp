@@ -25,6 +25,22 @@ constexpr auto k_series_relative_tolerance = 1e-13;
 
 }  // namespace
 
+namespace {
+
+auto multiply(const Seq_matrix<double>& x, const Seq_matrix<double>& y) -> Seq_matrix<double> {
+  auto result = Seq_matrix<double>{};
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) {
+      auto sum = 0.0;
+      for (auto c : k_all_real_seq_letters) { sum += x[a][c] * y[c][b]; }
+      result[a][b] = sum;
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
 Ctmc_bridge_sampler::Ctmc_bridge_sampler(const Seq_matrix<double>& rate_ab)
     : rate_ab_{rate_ab}, r_ab_{}, omega_{0.0} {
 
@@ -65,6 +81,11 @@ Ctmc_bridge_sampler::Ctmc_bridge_sampler(const Seq_matrix<double>& rate_ab)
     // Clean up the rounding of the diagonal so that R stays a probability matrix exactly.
     r_ab_[a][a] = std::max(r_ab_[a][a], 0.0);
   }
+
+  auto power = Seq_matrix<double>{};
+  for (auto a : k_all_real_seq_letters) { power[a][a] = 1.0; }
+  r_powers_.push_back(power);
+  while (std::ssize(r_powers_) != 16) { r_powers_.push_back(multiply(r_powers_.back(), r_ab_)); }
 }
 
 auto Ctmc_bridge_sampler::calc_transition_probs(double tau) const -> Seq_matrix<double> {
@@ -82,16 +103,18 @@ auto Ctmc_bridge_sampler::calc_transition_probs(double tau) const -> Seq_matrix<
   }
 
   // P = sum_k Pois(k; Omega tau) R^k, accumulated with the running power of R.
-  auto power = Seq_matrix<double>{};
-  for (auto a : k_all_real_seq_letters) {
-    power[a][a] = 1.0;
-  }
+  auto next_power = Seq_matrix<double>{};
   auto accum = Seq_matrix<double>{};
-  auto log_omega_tau = std::log(omega_tau);
+  // Poisson weights: by recurrence where the first one is far from underflowing, otherwise one by one
+  auto by_recurrence = omega_tau < 500.0;
+  auto log_omega_tau = by_recurrence ? 0.0 : std::log(omega_tau);
+  auto p_k = by_recurrence ? std::exp(-omega_tau) : 0.0;
   auto poisson_mass = 0.0;
   for (auto k = 0; k <= k_max_jumps; ++k) {
-    auto p_k = std::exp(-omega_tau + k * log_omega_tau - std::lgamma(k + 1.0));
+    if (k > 0) { p_k *= omega_tau / k; }
+    if (not by_recurrence) { p_k = std::exp(-omega_tau + k * log_omega_tau - std::lgamma(k + 1.0)); }
     poisson_mass += p_k;
+    const auto& power = k < std::ssize(r_powers_) ? r_powers_[k] : next_power;
     auto min_accum = std::numeric_limits<double>::infinity();
     for (auto a : k_all_real_seq_letters) {
       for (auto b : k_all_real_seq_letters) {
@@ -99,22 +122,16 @@ auto Ctmc_bridge_sampler::calc_transition_probs(double tau) const -> Seq_matrix<
         min_accum = std::min(min_accum, accum[a][b]);
       }
     }
+    // The terms left out are below a geometric series in omega_tau / (k + 1); the mass not yet seen is a bound as well,
+    // but rounding keeps it from ever getting very small
+    auto ratio = omega_tau / (k + 1);
     auto tail_bound = std::max(0.0, 1.0 - poisson_mass);
+    if (ratio < 1.0) { tail_bound = std::min(tail_bound, p_k * ratio / (1.0 - ratio)); }
     if (k >= omega_tau
         && (p_k == 0.0 || tail_bound == 0.0 || tail_bound <= k_series_relative_tolerance * min_accum)) {
       return accum;
     }
-    auto next = Seq_matrix<double>{};
-    for (auto a : k_all_real_seq_letters) {
-      for (auto b : k_all_real_seq_letters) {
-        auto sum = 0.0;
-        for (auto c : k_all_real_seq_letters) {
-          sum += power[a][c] * r_ab_[c][b];
-        }
-        next[a][b] = sum;
-      }
-    }
-    power = next;
+    if (k + 1 >= std::ssize(r_powers_)) { next_power = multiply(power, r_ab_); }
   }
 
   throw std::domain_error(absl::StrFormat(
@@ -138,16 +155,24 @@ auto Ctmc_bridge_sampler::build_jump_weights(Real_seq_letter a, Real_seq_letter 
   auto row = Seq_vector<double>{0.0};
   row[a] = 1.0;
 
-  auto log_omega_tau = std::log(omega_tau);
+  // Poisson weights: by recurrence where the first one is far from underflowing, otherwise one by one
+  auto by_recurrence = omega_tau < 500.0;
+  auto log_omega_tau = by_recurrence ? 0.0 : std::log(omega_tau);
+  auto p_k = by_recurrence ? std::exp(-omega_tau) : 0.0;
   auto poisson_mass = 0.0;
   auto total = 0.0;
   for (auto k = 0; k <= k_max_jumps; ++k) {
-    auto p_k = std::exp(-omega_tau + k * log_omega_tau - std::lgamma(k + 1.0));
+    if (k > 0) { p_k *= omega_tau / k; }
+    if (not by_recurrence) { p_k = std::exp(-omega_tau + k * log_omega_tau - std::lgamma(k + 1.0)); }
     poisson_mass += p_k;
     auto w_k = p_k * row[b];
     weights_.push_back(w_k);
     total += w_k;
+    // The terms left out are below a geometric series in omega_tau / (k + 1); the mass not yet seen is a bound as well,
+    // but rounding keeps it from ever getting very small
+    auto ratio = omega_tau / (k + 1);
     auto tail_bound = std::max(0.0, 1.0 - poisson_mass);
+    if (ratio < 1.0) { tail_bound = std::min(tail_bound, p_k * ratio / (1.0 - ratio)); }
     if (k >= omega_tau
         && (p_k == 0.0 || tail_bound == 0.0 || tail_bound <= k_series_relative_tolerance * total)) {
       return total;

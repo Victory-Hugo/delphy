@@ -307,6 +307,68 @@ end
   EXPECT_DOUBLE_EQ(c.prior.sigma, 0.2);
 }
 
+// The time derivative that the node-age HMC uses, against a five-point difference of log_density_at in days, for
+// every distribution and age convention: the year of age_of() and of the derivative must be the same
+TEST(Calibration_config_test, the_time_derivative_of_the_density_matches_a_finite_difference) {
+  auto set = parse_config(R"(
+version 1
+
+calibration a
+  taxa all
+  age_units ka
+  age_reference_year 1950
+  distribution lognormal
+  median 14
+  sigma 0.2
+end
+
+calibration b
+  taxa all
+  age_units years_bp
+  age_reference_year 2020
+  distribution normal
+  mean 3000
+  stddev 400
+  oldest 4000
+end
+
+calibration c
+  taxa all
+  age_units bce
+  distribution normal
+  mean 1200
+  stddev 150
+end
+
+calibration d
+  taxa all
+  age_units cal_bp
+  distribution uniform
+  oldest 5000
+  youngest 1000
+end
+)");
+  ASSERT_EQ(set.size(), 4);
+  EXPECT_EQ(Calibration::k_days_per_year, 365.0);
+  for (const auto& c : set.calibrations) {
+    SCOPED_TRACE(c.name);
+    auto mid = 0.5 * (c.prior.support_youngest_age() + c.prior.support_oldest_age());
+    auto ages = std::isfinite(mid) ? std::vector<double>{0.8 * mid, mid, 1.1 * mid}
+                                   : std::vector<double>{0.7 * c.prior.median, c.prior.median, 1.3 * c.prior.median};
+    if (c.prior.distribution == Calibration_distribution::normal && not std::isfinite(mid)) {
+      ages = {c.prior.mean - c.prior.stddev, c.prior.mean, c.prior.mean + 0.5 * c.prior.stddev};
+    }
+    for (auto age : ages) {
+      auto t = c.time_of_age(age);
+      EXPECT_NEAR(c.age_of(t), age, 1e-9 * age);
+      auto h = 1e-3 * std::max(1.0, std::abs(t - c.reference_t));
+      auto f = [&](double k) { return c.log_density_at(t + k * h); };
+      auto fd = (8.0 * (f(1) - f(-1)) - (f(2) - f(-2))) / (12.0 * h);
+      EXPECT_NEAR(c.d_log_density_at(t), fd, 1e-6 * std::max(1e-9, std::abs(fd)) + 1e-14) << "age " << age;
+    }
+  }
+}
+
 TEST(Calibration_config_test, parses_several_calibrations_and_taxon_lists) {
   auto set = parse_config(R"(
 version 1

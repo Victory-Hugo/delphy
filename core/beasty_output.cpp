@@ -1,6 +1,10 @@
 #include "beasty_output.h"
 
+#include <cmath>
+#include <limits>
 #include <ranges>
+#include <utility>
+#include <vector>
 
 #include "phylo_tree_calc.h"
 #include "io.h"
@@ -23,6 +27,36 @@ static auto delta_linear_years(double t_from, double t_to) -> double {
   return to_linear_year(t_to) - to_linear_year(t_from);
 }
 
+auto calc_ltt_quantile_ages(const Phylo_tree& tree) -> std::vector<double> {
+  // Events from the youngest to the oldest; at equal times the samples come first, since a lineage must exist
+  // before it is sampled
+  auto events = std::vector<std::pair<double, int>>{};
+  auto num_tips = 0;
+  for (const auto& node : index_order_traversal(tree)) {
+    auto is_tip = tree.at(node).is_tip();
+    if (is_tip) { ++num_tips; }
+    events.emplace_back(tree.at(node).t, is_tip ? 0 : 1);
+  }
+  std::ranges::sort(events, [](const auto& a, const auto& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second; });
+  // The reference of rootHeight: the latest tip time
+  auto t_ref = -std::numeric_limits<double>::max();
+  for (const auto& node : index_order_traversal(tree)) {
+    if (tree.at(node).is_tip()) { t_ref = std::max(t_ref, tree.at(node).t); }
+  }
+  auto ages = std::vector<double>(std::ssize(k_ltt_quantile_counts), std::numeric_limits<double>::quiet_NaN());
+  auto lineages = 0;
+  for (const auto& [t, is_coalescence] : events) {
+    if (is_coalescence == 0) { ++lineages; continue; }
+    --lineages;
+    for (auto i = 0; i != std::ssize(k_ltt_quantile_counts); ++i) {
+      auto k = k_ltt_quantile_counts[i];
+      if (k < num_tips && lineages <= k && std::isnan(ages[i])) { ages[i] = delta_linear_years(t, t_ref); }
+    }
+  }
+  return ages;
+}
+
 // Opaque implementer for each BEAST version
 class Beasty_log_output_version_impl {
  public:
@@ -34,13 +68,20 @@ class Beasty_log_output_version_impl {
 
   // Optional diagnostic columns, appended after every standard column; off by default
   bool log_coal_exact_delta = false;
+  bool log_ltt_quantiles = false;
 
  protected:
   auto output_extra_headers(std::ostream& os) const -> void {
     if (log_coal_exact_delta) { os << "coalExactDelta\t"; }
+    if (log_ltt_quantiles) {
+      for (auto k : k_ltt_quantile_counts) { os << "lttAge" << k << "\t"; }
+    }
   }
   auto output_extra_values(std::ostream& os, const Run& run) const -> void {
     if (log_coal_exact_delta) { os << absl::StreamFormat("%.9g\t", run.log_coal_exact_delta()); }
+    if (log_ltt_quantiles) {
+      for (auto age : calc_ltt_quantile_ages(run.tree())) { os << absl::StreamFormat("%.9g\t", age); }
+    }
   }
 };
 
@@ -575,6 +616,10 @@ Beasty_log_output::~Beasty_log_output() {
 
 auto Beasty_log_output::set_log_coal_exact_delta(bool enabled) -> void {
   impl_->log_coal_exact_delta = enabled;
+}
+
+auto Beasty_log_output::set_log_ltt_quantiles(bool enabled) -> void {
+  impl_->log_ltt_quantiles = enabled;
 }
 
 auto Beasty_log_output::output_headers(const Run& run) -> void {

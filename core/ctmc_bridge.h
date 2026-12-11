@@ -87,6 +87,7 @@ class Ctmc_bridge_sampler {
   Seq_matrix<double> rate_ab_;
   Seq_matrix<double> r_ab_;  // I + Q/Omega
   double omega_;
+  std::vector<Seq_matrix<double>> r_powers_;  // R^0, R^1, ..., the first few
 
   // Reused across calls to keep the move free of allocation in steady state.
   std::vector<double> weights_;

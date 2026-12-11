@@ -17,10 +17,12 @@ add_executable(tests
   exact_skygrid_mcmc_tests.cpp
   exact_skygrid_tests.cpp
   external_tree_tests.cpp
+  fast_global_step_tests.cpp
   float32_deep_time_tests.cpp
   free_topology_calibration_tests.cpp
   generic_tree_prober_tests.cpp
   global_scale_move_tests.cpp
+  global_warp_move_tests.cpp
   history_gibbs_mcmc_tests.cpp
   history_gibbs_tests.cpp
   hky_reference_tests.cpp
@@ -38,6 +40,9 @@ add_executable(tests
   pop_model_tests.cpp
   pop_moves_prior_recovery_tests.cpp
   posterior_stats_tests.cpp
+  ratio_moves_tests.cpp
+  local_ratio_move_tests.cpp
+  node_hmc_tests.cpp
   ref_site_stats_tests.cpp
   run_diagnostics_tests.cpp
   safe_gamma_math_tests.cpp

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "absl/random/random.h"
+#include "absl/strings/str_format.h"
 
 #include "history_gibbs.h"
 #include "phylo_tree_calc.h"
@@ -711,6 +712,91 @@ TEST_F(History_gibbs_test, the_node_refresh_reproduces_the_conditional_state_at_
     EXPECT_LT(std::abs(observed - p), tolerance)
         << "state " << to_char(s) << ": refreshed " << observed << ", conditional " << p;
   }
+}
+
+// The two-phase C3 (plan from a tree it does not touch, then write back) used by the parallel whole-site refresh
+// ==============================================================================================================
+
+namespace {
+
+auto expect_same_tree(const Phylo_tree& x, const Phylo_tree& y) -> void {
+  ASSERT_EQ(std::ssize(x), std::ssize(y));
+  for (auto node = Node_index{0}; node != std::ssize(x); ++node) {
+    SCOPED_TRACE(absl::StrFormat("node %d", node));
+    ASSERT_EQ(std::ssize(x.at(node).mutations), std::ssize(y.at(node).mutations));
+    for (auto k = 0; k != std::ssize(x.at(node).mutations); ++k) {
+      const auto& m = x.at(node).mutations[k];
+      const auto& n = y.at(node).mutations[k];
+      EXPECT_EQ(m.site, n.site);
+      EXPECT_EQ(m.from, n.from);
+      EXPECT_EQ(m.to, n.to);
+      EXPECT_EQ(m.t, n.t);  // bit for bit
+    }
+    EXPECT_TRUE(x.at(node).missations == y.at(node).missations);
+  }
+}
+
+}  // namespace
+
+TEST_F(History_gibbs_test, a_planned_refresh_is_the_in_place_refresh) {
+  // Site 1 goes missing below `c`, so that the missation's from_state has to follow as well
+  tree.at(c).mutations = {};
+  tree.at(c).missations.insert(Missation{1, rC}, tree.ref_sequence);
+  assert_phylo_tree_integrity(tree, true);
+  auto sampler = Site_history_sampler{evo};
+  auto chooser = std::mt19937_64{2468};
+  for (auto rep = 0; rep != 3000; ++rep) {
+    auto l = static_cast<Site_index>(chooser() % num_sites);
+    auto seed = chooser();
+    auto in_place = tree;
+    auto gen1 = std::mt19937_64{seed};
+    gibbs_refresh_site_history(in_place, l, sampler, gen1);
+
+    auto gen2 = std::mt19937_64{seed};
+    auto before = full_log_G(tree, evo);
+    auto plans = std::vector<Site_refresh_plan>{plan_site_history_refresh(tree, l, sampler, gen2)};
+    apply_site_history_refreshes(tree, plans);
+    assert_phylo_tree_integrity(tree, true);
+    expect_same_tree(tree, in_place);
+    EXPECT_EQ(gen1(), gen2());  // the same number of draws
+    EXPECT_NEAR(plans[0].delta_log_G, full_log_G(tree, evo) - before, 1e-9);
+    if (HasFailure()) { return; }
+  }
+}
+
+TEST_F(History_gibbs_test, plans_of_several_sites_written_together_equal_the_refreshes_one_after_another) {
+  auto sampler = Site_history_sampler{evo};
+  auto chooser = std::mt19937_64{1357};
+  auto want_tips = site_states_at_tips(tree, num_sites);
+  for (auto rep = 0; rep != 3000; ++rep) {
+    auto seed0 = chooser(), seed1 = chooser();
+    auto one_by_one = tree;
+    {
+      auto g0 = std::mt19937_64{seed0}, g1 = std::mt19937_64{seed1};
+      gibbs_refresh_site_history(one_by_one, 0, sampler, g0);
+      gibbs_refresh_site_history(one_by_one, 1, sampler, g1);
+    }
+    auto before = full_log_G(tree, evo);
+    auto g0 = std::mt19937_64{seed0}, g1 = std::mt19937_64{seed1};
+    // Planned in the other order and written back in that order: the result does not depend on it
+    auto plans = std::vector<Site_refresh_plan>{};
+    plans.push_back(plan_site_history_refresh(tree, 1, sampler, g1));
+    plans.push_back(plan_site_history_refresh(tree, 0, sampler, g0));
+    apply_site_history_refreshes(tree, plans);
+    assert_phylo_tree_integrity(tree, true);
+    EXPECT_EQ(site_states_at_tips(tree, num_sites), want_tips);
+    expect_same_tree(tree, one_by_one);
+    EXPECT_NEAR(plans[0].delta_log_G + plans[1].delta_log_G, full_log_G(tree, evo) - before, 1e-9);
+    if (HasFailure()) { return; }
+  }
+}
+
+TEST_F(History_gibbs_test, the_same_site_cannot_be_written_back_twice) {
+  auto sampler = Site_history_sampler{evo};
+  auto gen = std::mt19937_64{5};
+  auto plans = std::vector<Site_refresh_plan>{plan_site_history_refresh(tree, 0, sampler, gen),
+                                              plan_site_history_refresh(tree, 0, sampler, gen)};
+  EXPECT_DEATH_IF_SUPPORTED(apply_site_history_refreshes(tree, plans), "planned twice");
 }
 
 }  // namespace delphy

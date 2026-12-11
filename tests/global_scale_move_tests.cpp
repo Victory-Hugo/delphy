@@ -15,6 +15,7 @@
 #include "phylo_tree.h"
 #include "pop_model.h"
 #include "run.h"
+#include "skygrid_refit.h"
 
 namespace delphy {
 
@@ -625,6 +626,93 @@ TEST(Global_scale_move_general, an_inner_node_cannot_pass_below_a_sample_under_i
   EXPECT_TRUE(exactly_equal(run->tree(), tree));
 }
 
+TEST(Skygrid_refit_test, the_map_between_genealogies_is_invertible_and_has_the_stated_jacobian) {
+  auto x = std::vector<double>{-2000.0, -900.0, -300.0, 0.0};
+  auto gamma = std::vector<double>{7.2, 6.5, 6.9, 6.1};
+  auto model = Skygrid_pop_model{x, gamma, Skygrid_pop_model::Type::k_staircase};
+  auto events = Coalescent_event_times{{0.0, 0.0, 0.0, -50.0, -400.0, -950.0},
+                                       {-100.0, -310.0, -800.0, -1500.0, -2600.0}};
+  auto scaled = events;
+  for (auto& t : scaled.coalescence_times) { t *= 1.3; }
+  for (auto tau : {1e-3, 0.5, 4.0, 300.0}) {
+    auto a = Skygrid_refit{events, model, tau}, b = Skygrid_refit{scaled, model, tau};
+    ASSERT_TRUE(a.valid());
+    ASSERT_TRUE(b.valid());
+    auto map = [&](const std::vector<double>& g) { return b.restore(a.standardize(g)); };
+    auto back = a.restore(b.standardize(map(gamma)));
+    for (auto k = size_t{0}; k != x.size(); ++k) { EXPECT_NEAR(back[k], gamma[k], 1e-10); }
+
+    auto n = x.size();
+    auto jacobian = std::vector<std::vector<double>>(n, std::vector<double>(n));
+    for (auto j = size_t{0}; j != n; ++j) {
+      auto hi = gamma, lo = gamma;
+      hi[j] += 1e-3;
+      lo[j] -= 1e-3;
+      auto f_hi = map(hi), f_lo = map(lo);
+      for (auto i = size_t{0}; i != n; ++i) { jacobian[i][j] = (f_hi[i] - f_lo[i]) / 2e-3; }
+    }
+    EXPECT_NEAR(log_abs_determinant(jacobian), a.log_det_l() - b.log_det_l(), 1e-7);
+  }
+}
+
+TEST(Skygrid_refit_test, the_mode_maximizes_the_exact_conditional_density) {
+  auto x = std::vector<double>{-2000.0, -900.0, -300.0, 0.0};
+  auto tau = 2.0;
+  auto events = Coalescent_event_times{{0.0, 0.0, 0.0, -50.0, -400.0, -950.0},
+                                       {-100.0, -310.0, -800.0, -1500.0, -2600.0}};
+  auto fit = Skygrid_refit{events, Skygrid_pop_model{x, {7.0, 7.0, 7.0, 7.0}, Skygrid_pop_model::Type::k_staircase}, tau};
+  ASSERT_TRUE(fit.valid());
+  auto density = [&](const std::vector<double>& g) {
+    auto result = calc_exact_coalescent_log_prior(events, Skygrid_pop_model{x, g, Skygrid_pop_model::Type::k_staircase});
+    for (auto k = size_t{1}; k != g.size(); ++k) { result -= 0.5 * tau * std::pow(g[k] - g[k-1], 2); }
+    return result;
+  };
+  for (auto k = size_t{0}; k != x.size(); ++k) {
+    auto hi = fit.mode(), lo = fit.mode();
+    hi[k] += 1e-4;
+    lo[k] -= 1e-4;
+    EXPECT_NEAR((density(hi) - density(lo)) / 2e-4, 0.0, 1e-6) << k;
+  }
+}
+
+TEST(Global_scale_move, a_batched_move_is_the_same_transition) {
+  // One move per global step: after an accepted move the two versions use the random stream differently
+  auto pool = ctpl::thread_pool{1};
+  for (auto refit : {false, true}) {
+    auto accepted = int64_t{0};
+    for (auto trial = 1; trial <= 100; ++trial) {
+      SCOPED_TRACE(trial);
+      auto c = General_case{Population::staircase, false, true, false};
+      auto runs = std::vector<std::unique_ptr<delphy::Run>>{};
+      for (auto batched : {false, true}) {
+        auto run = general_run(pool, general_tree(false), c, true, true);
+        run->set_mu_prior_alpha(3.0);
+        run->set_skygrid_tau(2.0);
+        run->set_skygrid_inv_nbar_prior_alpha(2.0);
+        run->set_skygrid_inv_nbar_prior_beta(2000.0);
+        run->set_global_scale_move_window(0.01 * trial);
+        run->set_global_scale_moves_per_global_move(1);
+        run->set_global_scale_refits_skygrid(refit);
+        run->set_global_scale_batched(batched);
+        run->set_global_scale_move_enabled(true);
+        run->set_local_moves_per_global_move(1);
+        run->do_mcmc_steps(1);
+        EXPECT_EQ(run->can_batch_scale_moves(), batched);
+        runs.push_back(std::move(run));
+      }
+      ASSERT_EQ(runs[0]->global_scale_moves_accepted(), runs[1]->global_scale_moves_accepted());
+      accepted += runs[0]->global_scale_moves_accepted();
+      EXPECT_LT(max_time_diff(runs[0]->tree(), runs[1]->tree()), 1e-7);
+      EXPECT_NEAR(runs[0]->mu(), runs[1]->mu(), 1e-10 * runs[0]->mu());
+      const auto& pa = static_cast<const Skygrid_pop_model&>(runs[0]->pop_model());
+      const auto& pb = static_cast<const Skygrid_pop_model&>(runs[1]->pop_model());
+      for (auto k = 0; k <= pa.M(); ++k) { EXPECT_NEAR(pa.gamma(k), pb.gamma(k), 1e-8); }
+      EXPECT_NEAR(runs[0]->log_posterior(), runs[1]->log_posterior(), 1e-6);
+    }
+    EXPECT_GT(accepted, 3);
+  }
+}
+
 TEST(Global_scale_move, off_by_default_draws_nothing_and_changes_nothing) {
   auto pool = ctpl::thread_pool{1};
   auto tree = make_tree_with_mutations(12, 31);
@@ -652,6 +740,85 @@ TEST(Global_scale_move, scheduled_moves_run_with_the_window_and_count_and_keep_a
   EXPECT_GT(run->global_scale_moves_accepted(), 0);
   auto fresh = scaled_run(pool, *run, 0.0, 99);
   EXPECT_NEAR(fresh->log_posterior(), run->log_posterior(), 1e-8 * (1.0 + std::abs(run->log_posterior())));
+}
+
+// The move statistics read the state and the clock only: with Skygrid, a free rate and calibrations, a run that
+// collects them is the same chain bit for bit, and the counts and the split of the ratio add up
+TEST(Global_scale_move, statistics_change_no_sampled_value_and_add_up) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(16, 43);
+  auto make = [&]() {
+    auto run = make_run(pool, tree, 11);
+    run->set_pop_model(std::make_shared<Skygrid_pop_model>(
+        std::vector<double>{-3000.0, -1500.0, -500.0}, std::vector<double>{6.0, 6.5, 6.8},
+        Skygrid_pop_model::Type::k_staircase));
+    run->set_calibrations(make_calibrations(tree));
+    run->set_global_scale_move_window(0.3);
+    run->set_global_scale_move_enabled(true);
+    return run;
+  };
+  auto plain = make();
+  auto watched = make();
+  watched->set_timing_enabled(true);
+  for (auto i = 0; i != 40; ++i) {
+    plain->do_mcmc_steps(200);
+    watched->do_mcmc_steps(200);
+    ASSERT_EQ(plain->mu(), watched->mu()) << i;
+    ASSERT_EQ(plain->log_posterior(), watched->log_posterior()) << i;
+    ASSERT_EQ(static_cast<const Skygrid_pop_model&>(plain->pop_model()).gamma(),
+              static_cast<const Skygrid_pop_model&>(watched->pop_model()).gamma()) << i;
+    for (auto v = 0; v != std::ssize(plain->tree()); ++v) {
+      ASSERT_EQ(plain->tree().at(v).t, watched->tree().at(v).t) << i << " " << v;
+      ASSERT_EQ(plain->tree().at(v).parent, watched->tree().at(v).parent) << i << " " << v;
+      ASSERT_EQ(plain->tree().at(v).mutations, watched->tree().at(v).mutations) << i << " " << v;
+    }
+  }
+  EXPECT_EQ(plain->global_scale_moves_proposed(), watched->global_scale_moves_proposed());
+  EXPECT_EQ(plain->global_scale_moves_accepted(), watched->global_scale_moves_accepted());
+
+  const auto& t = watched->timing();
+  const auto& sc = t.scale;
+  auto proposed = int64_t{0}, valid = int64_t{0}, accepted = int64_t{0};
+  auto sum_sq = 0.0;
+  for (auto b = 0; b != Global_scale_move_stats::k_num_bins; ++b) {
+    EXPECT_LE(sc.accepted[b], sc.valid[b]);
+    EXPECT_LE(sc.valid[b], sc.proposed[b]);
+    proposed += sc.proposed[b];
+    valid += sc.valid[b];
+    accepted += sc.accepted[b];
+    sum_sq += sc.sum_sq_u_accepted[b];
+  }
+  EXPECT_EQ(proposed, watched->global_scale_moves_proposed());
+  EXPECT_EQ(accepted, watched->global_scale_moves_accepted());
+  EXPECT_GT(accepted, 0);
+  EXPECT_LT(accepted, proposed);
+  EXPECT_EQ(proposed - valid, sc.exit_pop_params + sc.exit_grid_span + sc.exit_node_order + sc.exit_mutation_order
+                                  + sc.exit_non_finite);
+  EXPECT_GT(sum_sq, 0.0);
+  EXPECT_LT(sc.max_abs_decomposition_error, 1e-6);
+  EXPECT_GT(sc.nanos, 0);
+  EXPECT_EQ(t.mu_move_calls, t.global_steps);
+  EXPECT_GT(t.mu_move_sum_sq_delta_log_mu, 0.0);
+  EXPECT_EQ(t.skygrid_hmc_calls, t.global_steps);
+  EXPECT_EQ(plain->timing().scale.proposed[0], 0);
+  EXPECT_EQ(plain->timing().mu_move_calls, 0);
+}
+
+// All samples at one time and a free rate: the mutation-history group vanishes analytically
+TEST(Global_scale_move, the_history_group_vanishes_with_one_sample_time) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(14, 47);
+  auto run = make_run(pool, tree, 13);
+  run->set_global_scale_move_window(0.2);
+  run->set_global_scale_move_enabled(true);
+  run->set_timing_enabled(true);
+  for (auto i = 0; i != 30; ++i) { run->do_mcmc_steps(200); }
+  const auto& sc = run->timing().scale;
+  for (auto b = 0; b != Global_scale_move_stats::k_num_bins; ++b) {
+    auto rejected = sc.valid[b] - sc.accepted[b];
+    if (sc.accepted[b] > 0) { EXPECT_NEAR(sc.sum_groups_accepted[b][0] / sc.accepted[b], 0.0, 1e-6) << b; }
+    if (rejected > 0) { EXPECT_NEAR(sc.sum_groups_rejected[b][0] / rejected, 0.0, 1e-6) << b; }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------

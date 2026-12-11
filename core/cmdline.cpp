@@ -340,6 +340,18 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "with the change that imposes on the coalescent log prior of the current state.  That change is "
        "not part of any Metropolis-Hastings ratio.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-local-move-weights",
+       "[Very Advanced] Relative weights of the local moves, as five positive numbers separated by commas: inner-node "
+       "displacement, tip displacement, branch reform, subtree slide and SPR.",
+       cxxopts::value<std::string>()->default_value("7.5,7.5,15,1,1"))
+      ("v0-spr-wide-fraction",
+       "[Very Advanced] Fraction of the SPR moves that consider attachment points further than 1 mutation away from "
+       "the current one.  Every such move scans the tree twice, which dominates the cost of the SPR moves.",
+       cxxopts::value<double>()->default_value("0.01"))
+      ("v0-spr-wide-max-muts",
+       "[Very Advanced] How many mutations away from the current attachment point those SPR moves may look; 0 for no "
+       "limit.",
+       cxxopts::value<int>()->default_value("0"))
       ("v0-skip-fixed-tip-moves",
        "Leave the tip-date move out of the local move mix in every part of the tree whose tips all have a "
        "fixed sampling date (identical lower and upper date bound), where that move cannot change the "
@@ -375,6 +387,11 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "depends only on the sample times and these two numbers.  Needs --v0-coal-prior-fixed-t-step; not "
        "available with the Skygrid model.  See doc/extended/geometric_grid.md.  The default of 1 is the uniform grid.",
        cxxopts::value<double>()->default_value("1.0"))
+      ("v0-log-ltt-quantiles",
+       "Append the diagnostic columns lttAge<k>, k = 2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128, 256, to the .log file: "
+       "the age in years before the youngest sample of the youngest coalescence after which at most k lineages "
+       "remain (NaN when k is not smaller than the number of samples).  It changes nothing else.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-log-coal-exact-delta",
        "Append the diagnostic column coalExactDelta to the .log file: log P_exact - log P_cells of the logged "
        "genealogy, the exact Kingman density minus the cell prior on the current coalescent grid, whether or not "
@@ -382,10 +399,22 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "of the cell prior and predicts the whole-batch acceptance of the correction.  It changes nothing else.  "
        "Not available with --v0-mpox-hack.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-fast-global-step",
+       "Cheaper population moves of the exponential (and constant) model when --v0-exact-coalescent-correction is on: "
+       "the exact density is read off sufficient statistics of the genealogy, the population size is drawn from its "
+       "inverse-gamma full conditional, and the cell prior is recomputed once per global step.  The target is "
+       "unchanged; the random number stream is not.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-report-timing",
        "At the end of the run, report where the wall time went: the share of each local move type, the time spent "
        "re-identifying calibration targets after topology proposals, and the time per batch of repartitioning, "
        "reassembly, global moves and recomputing derived quantities.  It changes no sampled value.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-report-mutation-flux",
+       "At the end of the run, report for every local move type how often it changed the number of mutations, the sum "
+       "of the absolute changes and the net change, and the same for the whole-site history refreshes of the global "
+       "step.  It counts the mutations of a part before and after every local move, which costs time, so it is meant "
+       "for diagnostic runs.  It changes no sampled value.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
       ("v0-batch-aligned-output",
        "Advance the chain one whole batch of local moves (one global move step) at a time and write the .log, "
@@ -447,6 +476,76 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       ("v0-global-scale-moves-per-global-move",
        "[--v0-global-scale-move] Number of joint time-scale proposals in every global step.  Default 1.",
        cxxopts::value<int>()->default_value("1"))
+      ("v0-global-warp-move",
+       "[--v0-human-mode only, experimental] Add the intensity-preserving time move to every global step: every log "
+       "population size of a staircase Skygrid is shifted by u, u uniform in [-window, +window], and every inner-node age "
+       "is moved so that the coalescent intensity accumulated before it is unchanged; the mutation rate keeps the product "
+       "of rate and summed branch length, and mutations keep their relative positions on their branches.  The Skygrid knots "
+       "stay where they are.  Accepted with the full Metropolis-Hastings ratio; the sampled posterior is unchanged.  Needs "
+       "every sample on one certain date, --v0-pop-model skygrid with the staircase type, a sampled mutation rate, "
+       "--v0-coal-prior-fixed-t-step and --v0-exact-coalescent-correction.  Not saved in .dphy files.  See "
+       "doc/extended/global_warp_move.md.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-global-warp-window",
+       "[--v0-global-warp-move] Half width of the uniform proposal of u.  Default 0.05.",
+       cxxopts::value<double>()->default_value("0.05"))
+      ("v0-global-scale-batch",
+       "[--v0-global-scale-move, experimental] Carry out the joint time-scale moves of a global step on the "
+       "coalescence times alone and change the tree once at the end; the transitions are the same, only faster.  Takes "
+       "effect with a Skygrid model, a sampled mutation rate, --v0-exact-coalescent-correction and a single "
+       "sample date.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-substitution-moves-every",
+       "[Very Advanced] Update the substitution model and the site rates in only one of every so many global steps.  "
+       "Default 1.",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-global-scale-refit-skygrid",
+       "[--v0-global-scale-move, experimental] The joint time-scale move also carries the staircase Skygrid "
+       "curve over to the scaled genealogy, by refitting it; otherwise it only shifts the knot values.  See "
+       "doc/extended/global_scale_move.md.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-global-scale-sweeps",
+       "[--v0-global-scale-move, experimental] How many times every global step alternates the Skygrid moves with "
+       "--v0-global-scale-moves-per-global-move joint time-scale proposals.  Default 1.",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-ratio-root-move",
+       "[--v0-human-mode only, experimental] The ratio form of the joint time-scale move, in place of "
+       "--v0-global-scale-move: every inner node is anchored at the age of the oldest sample below it, the root's "
+       "distance above its anchor is multiplied by s = exp(u), every other inner node keeps its relative position "
+       "between its anchor and its parent, mutations keep their relative positions on their branches, and the global "
+       "parameters move as with --v0-global-scale-move.  Nodes never pass below a sample.  With one sampling date it is "
+       "the same move.  Uses --v0-global-scale-window and --v0-global-scale-moves-per-global-move.  "
+       "See doc/extended/ratio_moves.md.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-ratio-anchor-calibrated",
+       "[--v0-ratio-root-move or --v0-ratio-move-weight] Also anchor at the calibrated nodes other than the root: they "
+       "keep their ages, and so does everything below them.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-ratio-move-weight",
+       "[--v0-human-mode only, experimental] Weight of the local ratio move in the local move mix (the existing node-time "
+       "moves have 7.5 each): a node v is picked with probability proportional to 1/|S(v)|, S(v) being v and the inner "
+       "nodes below it down to the samples and the cut points of its part; the logit of v's relative position between "
+       "its anchor and its parent (the log of its height above its anchor at the root) moves by a uniform step, every "
+       "other node of S(v) keeps its relative position and mutations keep theirs on their branches.  "
+       "See doc/extended/ratio_moves.md.  Default 0 (off).",
+       cxxopts::value<double>()->default_value("0"))
+      ("v0-node-hmc-trajectories",
+       "[--v0-human-mode only, experimental] Number of node-age HMC trajectories in every global step: randomized "
+       "Hamiltonian Monte Carlo over every inner-node age, mu and the population parameters together, in coordinates in "
+       "which the time-scale ridge is one coordinate (the log of the root's height above its oldest sample; every other "
+       "node by the logit of its relative position between its anchor and its parent).  Mutations keep their relative "
+       "positions.  The acceptance uses the full target of the run.  Needs --v0-exact-coalescent-correction.  "
+       "See doc/extended/node_hmc.md.  Default 0 (off).",
+       cxxopts::value<int>()->default_value("0"))
+      ("v0-node-hmc-dt-scale",
+       "[--v0-node-hmc-trajectories] Multiplies the mean step size 2 pi / 100 of the trajectories.  Default 1.",
+       cxxopts::value<double>()->default_value("1"))
+      ("v0-node-hmc-steps",
+       "[--v0-node-hmc-trajectories] Steps per trajectory.  Default 25.",
+       cxxopts::value<int>()->default_value("25"))
+      ("v0-ratio-move-window",
+       "[--v0-ratio-move-weight] Half width of the uniform step of the local ratio move, at most 3.  Default 0.5.",
+       cxxopts::value<double>()->default_value("0.5"))
       ("v0-history-gibbs",
        "[--v0-human-mode only, experimental] Add the single-site mutational-history Gibbs updates to every batch of "
        "local moves.  Delphy's existing history proposal redraws every site of a path at once from a Jukes-Cantor "
@@ -474,6 +573,21 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "bridge on every branch.  This is the update that mixes the root state.  It costs a pass over the tree per site "
        "and rebuilds the tree parts, so it belongs at a low rate.  Default 0, which is off.",
        cxxopts::value<int>()->default_value("0"))
+      ("v0-site-history-refresh-mode",
+       "[--v0-site-history-refreshes, experimental] 'serial' (default): the sites are refreshed one after another on "
+       "the run's random number stream.  'parallel': the distinct sites of a global step are refreshed concurrently on "
+       "the run's threads, each from its own stream derived from the seed, the step and the site, so the chain does "
+       "not depend on --v0-threads.  The two modes sample the same distribution but give different chains.",
+       cxxopts::value<std::string>()->default_value("serial"))
+      ("v0-site-history-refresh-weights",
+       "[--v0-site-history-refreshes, experimental] 'uniform' (default): every site equally likely.  "
+       "'alignment-variable': with probability --v0-site-history-refresh-uniform-fraction a uniform site, otherwise a "
+       "uniform site among those whose observed states differ between samples.  The weights depend only on the data.",
+       cxxopts::value<std::string>()->default_value("uniform"))
+      ("v0-site-history-refresh-uniform-fraction",
+       "[--v0-site-history-refresh-weights alignment-variable] Probability, in (0, 1], that a refreshed site is drawn "
+       "uniformly from all sites.  Default 0.25.",
+       cxxopts::value<double>()->default_value("0.25"))
       ("v0-marginal-node-time-move",
        "[--v0-human-mode only, experimental] Add a node-time move that integrates the mutational history of the "
        "branches incident on a node out, proposes the node time free of the mutation times that bound the existing "
@@ -894,9 +1008,16 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-exact-coalescent-correction", "v0-threshold-partition",
                                "v0-threshold-partition-params", "v0-global-scale-move", "v0-global-scale-window",
                                "v0-global-scale-moves-per-global-move",
+                               "v0-global-scale-batch", "v0-global-scale-sweeps",
+                               "v0-global-scale-refit-skygrid", "v0-global-warp-move", "v0-global-warp-window",
                                "v0-history-gibbs", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
-                               "v0-site-history-refreshes", "v0-marginal-node-time-move",
-                               "v0-marginal-node-time-weight", "v0-marginal-node-time-window"}) {
+                               "v0-site-history-refreshes", "v0-site-history-refresh-mode",
+                               "v0-site-history-refresh-weights", "v0-site-history-refresh-uniform-fraction",
+                               "v0-marginal-node-time-move",
+                               "v0-marginal-node-time-weight", "v0-marginal-node-time-window",
+                               "v0-ratio-root-move", "v0-ratio-anchor-calibrated", "v0-ratio-move-weight",
+                               "v0-ratio-move-window", "v0-node-hmc-trajectories", "v0-node-hmc-dt-scale",
+                               "v0-node-hmc-steps"}) {
         if (opts.count(name) > 0) {
           std::cerr << "ERROR: --" << name << " is only valid together with --v0-human-mode\n";
           std::exit(EXIT_FAILURE);
@@ -1530,6 +1651,39 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       }
       run->set_pop_moves_per_global_move(pop_moves);
       run->set_skip_fixed_tip_moves(opts["v0-skip-fixed-tip-moves"].as<bool>());
+
+      try {
+        run->set_evo_moves_every(opts["v0-substitution-moves-every"].as<int>());
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-substitution-moves-every: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+
+      auto mix = Local_move_mix{};
+      auto weights = std::vector<double>{};
+      for (auto field : absl::StrSplit(opts["v0-local-move-weights"].as<std::string>(), ',')) {
+        auto weight = 0.0;
+        if (not absl::SimpleAtod(field, &weight)) { weights.clear(); break; }
+        weights.push_back(weight);
+      }
+      if (std::ssize(weights) != 5) {
+        std::cerr << "ERROR: --v0-local-move-weights needs five numbers separated by commas\n";
+        std::exit(EXIT_FAILURE);
+      }
+      mix.inner_node_displace = weights[0];
+      mix.tip_displace = weights[1];
+      mix.branch_reform = weights[2];
+      mix.subtree_slide = weights[3];
+      mix.spr1 = weights[4];
+      mix.spr1_wide_fraction = opts["v0-spr-wide-fraction"].as<double>();
+      auto wide_max_muts = opts["v0-spr-wide-max-muts"].as<int>();
+      if (wide_max_muts != 0) { mix.spr1_wide_max_muts = wide_max_muts; }
+      try {
+        run->set_local_move_mix(mix);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
       run->set_root_displace_scale_factor(root_factor);
       if (opts.count("v0-local-moves-per-node-per-global-move") > 0) {
         run->set_local_moves_per_global_move(per_node * static_cast<int>(std::ssize(run->tree())));
@@ -2388,6 +2542,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::exit(EXIT_FAILURE);
     }
     run->set_timing_enabled(opts["v0-report-timing"].as<bool>());
+    run->set_mutation_flux_enabled(opts["v0-report-mutation-flux"].as<bool>());
+    run->set_fast_global_step(opts["v0-fast-global-step"].as<bool>());
     run->set_skip_redundant_repartition(opts["v0-skip-redundant-repartition"].as<bool>());
     run->set_incremental_calibration_targets(not opts["v0-full-calibration-target-search"].as<bool>());
     auto batch_aligned_output = opts["v0-batch-aligned-output"].as<bool>();
@@ -2409,20 +2565,100 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                 << "experimental, see doc/extended/exact_coalescent.md)\n";
     }
 
-    if (opts["v0-global-scale-move"].as<bool>()) {
+    auto ratio_root_move = opts["v0-ratio-root-move"].as<bool>();
+    if (ratio_root_move && opts["v0-global-scale-move"].as<bool>()) {
+      std::cerr << "ERROR: --v0-ratio-root-move replaces --v0-global-scale-move; give only one of them\n";
+      std::exit(EXIT_FAILURE);
+    }
+    auto ratio_local_move = opts.count("v0-ratio-move-weight") > 0;
+    if (opts["v0-ratio-anchor-calibrated"].as<bool>() && not ratio_root_move && not ratio_local_move) {
+      std::cerr << "ERROR: --v0-ratio-anchor-calibrated needs --v0-ratio-root-move or --v0-ratio-move-weight\n";
+      std::exit(EXIT_FAILURE);
+    }
+    if (ratio_local_move) {
+      try {
+        run->set_ratio_move_weight(opts["v0-ratio-move-weight"].as<double>());
+        run->set_ratio_move_window(opts["v0-ratio-move-window"].as<double>());
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-ratio-move-weight: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      run->set_ratio_move_anchor_calibrated(opts["v0-ratio-anchor-calibrated"].as<bool>());
+      std::cerr << "Local ratio move: ON (weight " << opts["v0-ratio-move-weight"].as<double>() << ", window "
+                << opts["v0-ratio-move-window"].as<double>()
+                << (opts["v0-ratio-anchor-calibrated"].as<bool>() ? ", calibrated anchors" : "")
+                << "; experimental, see doc/extended/ratio_moves.md)\n";
+    } else if (opts.count("v0-ratio-move-window") > 0) {
+      std::cerr << "ERROR: --v0-ratio-move-window needs --v0-ratio-move-weight\n";
+      std::exit(EXIT_FAILURE);
+    }
+
+    if (opts["v0-node-hmc-trajectories"].as<int>() > 0) {
+      try {
+        run->set_node_hmc_trajectories(opts["v0-node-hmc-trajectories"].as<int>());
+        run->set_node_hmc_dt_scale(opts["v0-node-hmc-dt-scale"].as<double>());
+        run->set_node_hmc_steps(opts["v0-node-hmc-steps"].as<int>());
+        run->check_node_hmc_supported();
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-node-hmc-trajectories: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << "Node-age HMC: ON (" << opts["v0-node-hmc-trajectories"].as<int>() << " trajectories per global step, "
+                << opts["v0-node-hmc-steps"].as<int>() << " steps, step scale " << opts["v0-node-hmc-dt-scale"].as<double>()
+                << "; experimental, see doc/extended/node_hmc.md)\n";
+    } else if (opts.count("v0-node-hmc-dt-scale") > 0 || opts.count("v0-node-hmc-steps") > 0
+               || opts.count("v0-node-hmc-trajectories") > 0) {
+      if (opts["v0-node-hmc-trajectories"].as<int>() < 0) {
+        std::cerr << "ERROR: --v0-node-hmc-trajectories cannot be negative\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (opts.count("v0-node-hmc-dt-scale") > 0 || opts.count("v0-node-hmc-steps") > 0) {
+        std::cerr << "ERROR: --v0-node-hmc-dt-scale and --v0-node-hmc-steps need --v0-node-hmc-trajectories\n";
+        std::exit(EXIT_FAILURE);
+      }
+    }
+
+    if (ratio_root_move) {
+      run->set_global_scale_anchors(opts["v0-ratio-anchor-calibrated"].as<bool>()
+                                    ? Run::Global_scale_anchors::ratio_with_calibrations
+                                    : Run::Global_scale_anchors::ratio);
+    }
+    if (opts["v0-global-scale-move"].as<bool>() || ratio_root_move) {
       try {
         run->set_global_scale_move_window(opts["v0-global-scale-window"].as<double>());
         run->set_global_scale_moves_per_global_move(opts["v0-global-scale-moves-per-global-move"].as<int>());
+        run->set_global_scale_batched(opts["v0-global-scale-batch"].as<bool>());
+        run->set_global_scale_refits_skygrid(opts["v0-global-scale-refit-skygrid"].as<bool>());
+        run->set_scale_sweeps_per_global_move(opts["v0-global-scale-sweeps"].as<int>());
         run->set_global_scale_move_enabled(true);
       } catch (const std::invalid_argument& e) {
         std::cerr << "ERROR: --v0-global-scale-move: " << e.what() << "\n";
         std::exit(EXIT_FAILURE);
       }
-      std::cerr << "Joint time-scale move: ON (window " << opts["v0-global-scale-window"].as<double>() << ", "
+      std::cerr << (ratio_root_move ? (opts["v0-ratio-anchor-calibrated"].as<bool>()
+                                       ? "Joint time-scale move, ratio form with calibrated anchors: ON (window "
+                                       : "Joint time-scale move, ratio form: ON (window ")
+                                    : "Joint time-scale move: ON (window ")
+                << opts["v0-global-scale-window"].as<double>() << ", "
                 << opts["v0-global-scale-moves-per-global-move"].as<int>() << " proposal(s) per global step; experimental, see "
                 << "doc/extended/global_scale_move.md)\n";
     } else if (opts.count("v0-global-scale-window") > 0 || opts.count("v0-global-scale-moves-per-global-move") > 0) {
       std::cerr << "ERROR: --v0-global-scale-window and --v0-global-scale-moves-per-global-move need --v0-global-scale-move\n";
+      std::exit(EXIT_FAILURE);
+    }
+
+    if (opts["v0-global-warp-move"].as<bool>()) {
+      try {
+        run->set_global_warp_move_window(opts["v0-global-warp-window"].as<double>());
+        run->set_global_warp_move_enabled(true);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-global-warp-move: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << "Intensity-preserving time move: ON (window " << opts["v0-global-warp-window"].as<double>()
+                << ", 1 proposal per global step; experimental, see doc/extended/global_warp_move.md)\n";
+    } else if (opts.count("v0-global-warp-window") > 0) {
+      std::cerr << "ERROR: --v0-global-warp-window needs --v0-global-warp-move\n";
       std::exit(EXIT_FAILURE);
     }
 
@@ -2451,10 +2687,45 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
         std::cerr << "ERROR: --v0-site-history-refreshes: " << e.what() << "\n";
         std::exit(EXIT_FAILURE);
       }
-      if (refreshes > 0) {
-        std::cerr << "Whole-site history refresh: ON (" << refreshes
-                  << " site(s) per global step; experimental, see doc/extended/history_gibbs.md)\n";
+      auto mode = opts["v0-site-history-refresh-mode"].as<std::string>();
+      auto weights = opts["v0-site-history-refresh-weights"].as<std::string>();
+      if (mode != "serial" && mode != "parallel") {
+        std::cerr << "ERROR: --v0-site-history-refresh-mode must be 'serial' or 'parallel', not '" << mode << "'\n";
+        std::exit(EXIT_FAILURE);
       }
+      if (weights != "uniform" && weights != "alignment-variable") {
+        std::cerr << "ERROR: --v0-site-history-refresh-weights must be 'uniform' or 'alignment-variable', not '"
+                  << weights << "'\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (weights == "uniform" && opts.count("v0-site-history-refresh-uniform-fraction") > 0) {
+        std::cerr << "ERROR: --v0-site-history-refresh-uniform-fraction needs "
+                  << "--v0-site-history-refresh-weights alignment-variable\n";
+        std::exit(EXIT_FAILURE);
+      }
+      run->set_site_history_refresh_parallel(mode == "parallel");
+      try {
+        run->set_site_history_refresh_weights(
+            weights == "uniform" ? Run::Site_refresh_weights::uniform : Run::Site_refresh_weights::alignment_variable,
+            opts["v0-site-history-refresh-uniform-fraction"].as<double>());
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-site-history-refresh-uniform-fraction: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (refreshes > 0) {
+        std::cerr << "Whole-site history refresh: ON (" << refreshes << " site(s) per global step, " << mode
+                  << ", " << weights;
+        if (weights != "uniform") {
+          std::cerr << " with uniform fraction " << run->site_history_refresh_uniform_fraction() << ", "
+                    << std::ssize(run->alignment_variable_sites()) << " variable sites";
+        }
+        std::cerr << "; experimental, see doc/extended/history_gibbs.md)\n";
+      }
+    } else if (opts.count("v0-site-history-refresh-mode") > 0 || opts.count("v0-site-history-refresh-weights") > 0
+               || opts.count("v0-site-history-refresh-uniform-fraction") > 0) {
+      std::cerr << "ERROR: --v0-site-history-refresh-mode, --v0-site-history-refresh-weights and "
+                << "--v0-site-history-refresh-uniform-fraction need --v0-site-history-refreshes\n";
+      std::exit(EXIT_FAILURE);
     }
 
     if (opts["v0-marginal-node-time-move"].as<bool>()) {
@@ -2511,6 +2782,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       .delphy_snapshot_every = delphy_snapshot_every,
       .beast_version = std::move(beast_version),
       .log_coal_exact_delta = log_coal_exact_delta,
+      .log_ltt_quantiles = opts["v0-log-ltt-quantiles"].as<bool>(),
       .batch_aligned_output = batch_aligned_output
     };
     

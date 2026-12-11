@@ -66,7 +66,7 @@ auto kingman_tree(uint64_t seed) -> Phylo_tree {
   return tree;
 }
 
-auto make_prior_only_run(ctpl::thread_pool& pool, uint32_t seed, bool exact, double min_pop = 1.0)
+auto make_prior_only_run(ctpl::thread_pool& pool, uint32_t seed, bool exact, double min_pop = 1.0, bool fast = false)
     -> std::shared_ptr<Run> {
   constexpr auto t_step_days = 200.0 * 365.0;
   auto run = std::make_shared<Run>(pool, std::mt19937{seed}, seed, kingman_tree(seed), t_step_days);
@@ -85,6 +85,7 @@ auto make_prior_only_run(ctpl::thread_pool& pool, uint32_t seed, bool exact, dou
   run->set_pop_g_max(k_g_max);
   run->set_pop_g_move_window(1.0e-6);
   if (exact) { run->set_exact_coalescent_correction(true); }
+  run->set_fast_global_step(fast);
   return run;
 }
 
@@ -106,9 +107,9 @@ auto batch_mean_z(const std::vector<double>& x, double expected, int num_batches
   return (grand - expected) / std::sqrt(var / num_batches);
 }
 
-auto expect_prior_recovered(uint32_t seed, double min_pop) -> void {
+auto expect_prior_recovered(uint32_t seed, double min_pop, bool fast = false) -> void {
   auto pool = ctpl::thread_pool{2};
-  auto run = make_prior_only_run(pool, seed, true, min_pop);
+  auto run = make_prior_only_run(pool, seed, true, min_pop, fast);
 
   auto n0s = std::vector<double>{};
   auto log_n0s = std::vector<double>{};
@@ -136,7 +137,7 @@ auto expect_prior_recovered(uint32_t seed, double min_pop) -> void {
 
   // Both moves must have moved and been rejected, otherwise nothing was tested.
   EXPECT_GT(run->pop_size_moves_accepted(), run->pop_size_moves_proposed() / 20);
-  EXPECT_LT(run->pop_size_moves_accepted(), run->pop_size_moves_proposed());
+  if (not fast) { EXPECT_LT(run->pop_size_moves_accepted(), run->pop_size_moves_proposed()); }
   EXPECT_GT(run->pop_growth_rate_moves_accepted(), run->pop_growth_rate_moves_proposed() / 20);
   EXPECT_LT(run->pop_growth_rate_moves_accepted(), run->pop_growth_rate_moves_proposed());
   EXPECT_GT(run->pop_growth_rate_moves_out_of_bounds(), 0);
@@ -153,6 +154,16 @@ TEST(Pop_moves_prior_recovery_test, the_marginal_of_n0_and_g_is_their_prior_unde
 // genealogies, so this is the case in which the floor enters the exact density and the population moves.
 TEST(Pop_moves_prior_recovery_test, the_marginal_is_still_the_prior_when_the_population_floor_is_active) {
   expect_prior_recovered(20261119, 100.0 * 365.0);
+}
+
+// The same two targets with the population moves of `--v0-fast-global-step` (n0 from its inverse-gamma full
+// conditional where the floor is inactive, an independence proposal where it is not)
+TEST(Pop_moves_prior_recovery_test, the_fast_population_moves_recover_the_prior) {
+  expect_prior_recovered(20261204, 1.0, true);
+}
+
+TEST(Pop_moves_prior_recovery_test, the_fast_population_moves_recover_the_prior_when_the_floor_is_active) {
+  expect_prior_recovered(20261205, 100.0 * 365.0, true);
 }
 
 TEST(Pop_moves_prior_recovery_test, a_window_far_wider_than_the_posterior_is_still_correct_and_rarely_accepted) {

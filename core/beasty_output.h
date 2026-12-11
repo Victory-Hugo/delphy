@@ -1,7 +1,9 @@
 #ifndef DELPHY_BEASTY_OUTPUT_H_
 #define DELPHY_BEASTY_OUTPUT_H_
 
+#include <array>
 #include <fstream>
+#include <vector>
 
 #include "run.h"
 
@@ -22,6 +24,14 @@ auto write_beasty_newick_tree(
     std::ostream& os)
     -> void;
 
+// Lineage counts k of the columns lttAge<k> (see `calc_ltt_quantile_ages`).
+inline constexpr auto k_ltt_quantile_counts = std::array{2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128, 256};
+
+// For each k of `k_ltt_quantile_counts`, the age in years before the latest tip time (the reference of rootHeight)
+// of the youngest coalescence after which at most k lineages remain; NaN when k is not smaller than the number of
+// samples.
+auto calc_ltt_quantile_ages(const Phylo_tree& tree) -> std::vector<double>;
+
 class Beasty_log_output_version_impl;  // Opaque implementer for each BEAST version
 
 class Beasty_log_output {
@@ -34,6 +44,9 @@ class Beasty_log_output {
   // Appends the column `coalExactDelta` = log P_exact - log P_cell of the current genealogy (see
   // `Run::log_coal_exact_delta`).  Off by default, so existing logs are unchanged.  Call before `output_headers`.
   auto set_log_coal_exact_delta(bool enabled) -> void;
+
+  // Appends the columns lttAge<k> of `calc_ltt_quantile_ages`.  Off by default.  Call before `output_headers`.
+  auto set_log_ltt_quantiles(bool enabled) -> void;
 
   auto output_headers(const Run& run) -> void;
   auto output_log(const Run& run) -> void;
