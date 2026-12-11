@@ -166,8 +166,13 @@ for t in 1 4; do
 done
 grep -q "Whole-site history refresh: ON (16 site(s) per global step, parallel, alignment-variable with uniform fraction 0.25, [0-9]* variable sites" "$WORK/par1.err"
 check "start-up names the mode, the weights and the number of variable sites" $?
-cmp -s <(body "$WORK/par1.log") <(body "$WORK/par4.log") && cmp -s <(body "$WORK/par1.trees") <(body "$WORK/par4.trees")
-check "the parallel refresh gives the same chain on one and four threads" $?
+# --v0-threads also sets the number of tree parts, so chains on one and four threads differ by design; the unit test
+# History_operator_parallel_refresh.the_number_of_threads_does_not_change_the_chain holds the parts fixed.
+"$DELPHY" "${common[@]}" --v0-threads 4 --v0-site-history-refreshes 16 --v0-site-history-refresh-mode parallel \
+    --v0-site-history-refresh-weights alignment-variable --v0-history-gibbs \
+    --v0-out-log-file "$WORK/par4b.log" --v0-out-trees-file "$WORK/par4b.trees" >"$WORK/par4b.out" 2>"$WORK/par4b.err"
+cmp -s <(body "$WORK/par4.log") <(body "$WORK/par4b.log") && cmp -s <(body "$WORK/par4.trees") <(body "$WORK/par4b.trees")
+check "the parallel refresh on four threads is reproducible" $?
 "$DELPHY" "${common[@]}" --v0-site-history-refreshes 5 --v0-report-mutation-flux \
     --v0-out-log-file "$WORK/flux.log" >"$WORK/flux.out" 2>"$WORK/flux.err"
 check "--v0-report-mutation-flux: CLI exits 0" $?
