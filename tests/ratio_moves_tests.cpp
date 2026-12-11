@@ -441,7 +441,16 @@ TEST(Ratio_root_move, rejection_restores_the_state_and_frozen_nodes_stay) {
   run->do_mcmc_steps(0);
   auto before = run->tree();
   auto posterior = run->log_posterior();
-  auto result = run->ratio_root_move_with(0.2, 1.0);
+  // The random tree differs between standard libraries: find a scale whose ratio is below 1, so that a draw of 1 rejects
+  auto log_scale = 0.0;
+  for (auto u : {0.2, -0.2, 0.5, -0.5, 1.0, -1.0}) {
+    auto probe = make_run(pool, tree, c, tree);
+    probe->do_mcmc_steps(0);
+    auto trial = probe->ratio_root_move_with(u, 1.0);
+    if (not trial.accepted && std::isfinite(trial.log_alpha)) { log_scale = u; break; }
+  }
+  ASSERT_NE(log_scale, 0.0);
+  auto result = run->ratio_root_move_with(log_scale, 1.0);
   EXPECT_FALSE(result.accepted);
   EXPECT_TRUE(exactly_equal(run->tree(), before));
   EXPECT_EQ(run->log_posterior(), posterior);
