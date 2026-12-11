@@ -796,7 +796,7 @@ TEST_F(History_gibbs_test, the_same_site_cannot_be_written_back_twice) {
   auto gen = std::mt19937_64{5};
   auto plans = std::vector<Site_refresh_plan>{plan_site_history_refresh(tree, 0, sampler, gen),
                                               plan_site_history_refresh(tree, 0, sampler, gen)};
-  EXPECT_DEATH(apply_site_history_refreshes(tree, plans), "planned twice");
+  EXPECT_DEATH_IF_SUPPORTED(apply_site_history_refreshes(tree, plans), "planned twice");
 }
 
 }  // namespace delphy
