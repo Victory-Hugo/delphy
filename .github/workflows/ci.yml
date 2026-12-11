@@ -246,7 +246,7 @@ jobs:
   # Job 3: Code coverage
   coverage:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 350
 
     steps:
       - name: Checkout
@@ -308,8 +308,16 @@ jobs:
         # An unbounded -j exhausts the runner's memory on the coverage build
         run: cmake --build build/coverage --target tests --parallel 2
 
+      # Instrumented, the whole suite takes longer than a job may run on one core, so it is split into shards that run
+      # four at a time.  Every test runs exactly once, and the counters of concurrent processes are merged on exit.
       - name: Run tests
-        run: ./build/coverage/tests/tests
+        run: |
+          set +e
+          seq 0 7 | xargs -P 4 -I{} sh -c \
+            'GTEST_TOTAL_SHARDS=8 GTEST_SHARD_INDEX={} ./build/coverage/tests/tests > shard-{}.log 2>&1'
+          status=$?
+          for i in 0 1 2 3 4 5 6 7; do echo "=== shard $i"; grep -vE '^\[ (RUN|      OK) ' "shard-$i.log" | tail -n 60; done
+          exit $status
 
       - name: Generate coverage report
         run: |
