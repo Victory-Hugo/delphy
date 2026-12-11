@@ -1494,7 +1494,11 @@ auto Run::run_global_moves() -> void {
     // 1. Gibbs sampling of mu
     // Depends on Ttwiddle_a, {q_a} and num_muts
     if (mu_move_enabled_) {
-      mu_move();
+      if (timing_enabled_) {
+        timed_mu_move();
+      } else {
+        mu_move();
+      }
       check_derived_quantities();
     }
     
@@ -1586,7 +1590,14 @@ auto Run::run_global_moves() -> void {
     skygrid_gammas_zero_mode_gibbs_move();
     check_derived_quantities();
       
-    skygrid_gammas_hmc_move();
+    if (timing_enabled_) {
+      auto start = std::chrono::steady_clock::now();
+      skygrid_gammas_hmc_move();
+      ++timing_.skygrid_hmc_calls;
+      timing_.skygrid_hmc_nanos += nanos_since(start);
+    } else {
+      skygrid_gammas_hmc_move();
+    }
     check_derived_quantities();
   }
 
@@ -1595,8 +1606,34 @@ auto Run::run_global_moves() -> void {
     for (auto i = 0; i != global_scale_moves_per_global_move_; ++i) { global_scale_move(); }
   }
 
+  // 5b. Intensity-preserving joint time move (opt-in)
+  if (global_warp_move_enabled_) { global_warp_move(); }
+
   // 6. Whole-site mutational-history refresh (opt-in)
-  site_history_refresh_moves();
+  if (timing_enabled_ and site_history_refreshes_per_global_move_ > 0) {
+    auto start = std::chrono::steady_clock::now();
+    site_history_refresh_moves();
+    timing_.site_history_refresh_nanos += nanos_since(start);
+  } else {
+    site_history_refresh_moves();
+  }
+}
+
+auto Run::timed_mu_move() -> void {
+  auto cur_num_muts = static_cast<int64_t>(num_muts_);
+  if (timing_.mu_move_last_num_muts >= 0) {
+    auto delta = cur_num_muts - timing_.mu_move_last_num_muts;
+    if (delta != 0) { ++timing_.mu_move_num_muts_changed; }
+    timing_.mu_move_sum_abs_delta_num_muts += std::abs(delta);
+  }
+  timing_.mu_move_last_num_muts = cur_num_muts;
+  auto old_mu = subst_model_.mu;
+  auto start = std::chrono::steady_clock::now();
+  mu_move();
+  timing_.mu_move_nanos += nanos_since(start);
+  ++timing_.mu_move_calls;
+  auto delta_log_mu = std::log(subst_model_.mu / old_mu);
+  timing_.mu_move_sum_sq_delta_log_mu += delta_log_mu * delta_log_mu;
 }
 
 
@@ -1697,7 +1734,50 @@ auto Run::check_global_scale_move_supported() const -> void {
 auto Run::global_scale_move() -> void {
   auto u = absl::Uniform(bitgen_, -global_scale_move_window_, +global_scale_move_window_);
   auto accept_draw = absl::Uniform(bitgen_, 0.0, 1.0);
-  global_scale_move_with(u, accept_draw);
+  if (not timing_enabled_) {
+    global_scale_move_with(u, accept_draw);
+    return;
+  }
+  auto start = std::chrono::steady_clock::now();
+  auto result = global_scale_move_with(u, accept_draw);
+  auto& st = timing_.scale;
+  st.nanos += nanos_since(start);
+
+  using Exit = Global_scale_move_result::Exit;
+  switch (result.exit) {
+    case Exit::none: break;
+    case Exit::pop_params: ++st.exit_pop_params; break;
+    case Exit::grid_span: ++st.exit_grid_span; break;
+    case Exit::node_order: ++st.exit_node_order; break;
+    case Exit::mutation_order: ++st.exit_mutation_order; break;
+    case Exit::non_finite: ++st.exit_non_finite; break;
+  }
+  auto bin = std::clamp(static_cast<int>(Global_scale_move_stats::k_num_bins * std::abs(u) / global_scale_move_window_),
+                        0, Global_scale_move_stats::k_num_bins - 1);
+  ++st.proposed[bin];
+  if (result.exit != Exit::none) { return; }
+
+  // Every tree here is binary, so the inner nodes are known from the node count
+  const auto n_internal = static_cast<double>((std::ssize(tree_) - 1) / 2);
+  const Pop_model& raw_pop_model = *pop_model_;
+  const auto is_exp = typeid(raw_pop_model) == typeid(Exp_pop_model);
+  const auto p = (is_exp && final_pop_size_move_enabled_ ? 1 : 0) - (mu_move_enabled_ ? 1 : 0)
+                 - (is_exp && pop_growth_rate_move_enabled_ ? 1 : 0);
+  const double groups[Global_scale_move_stats::k_num_groups] = {
+      result.delta_log_G + result.log_jacobian - (n_internal + p) * u,
+      result.delta_log_coalescent + n_internal * u,
+      result.delta_log_calibration,
+      result.delta_log_other_priors + p * u};
+  auto sum = 0.0;
+  for (auto g : groups) { sum += g; }
+  st.max_abs_decomposition_error = std::max(st.max_abs_decomposition_error, std::abs(sum - result.log_alpha));
+  ++st.valid[bin];
+  auto& sums = result.accepted ? st.sum_groups_accepted[bin] : st.sum_groups_rejected[bin];
+  for (auto k = 0; k != Global_scale_move_stats::k_num_groups; ++k) { sums[k] += groups[k]; }
+  if (result.accepted) {
+    ++st.accepted[bin];
+    st.sum_sq_u_accepted[bin] += u * u;
+  }
 }
 
 // The ages of the inner nodes, measured back from the youngest sample, are multiplied by s = exp(u); the samples stay
@@ -1762,6 +1842,7 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   if ((scale_g && (new_g < pop_g_min_ || new_g > pop_g_max_))
       || (not is_exp && not skygrid_gammas_are_representable(new_gamma))) {
     result.log_alpha = -std::numeric_limits<double>::infinity();
+    result.exit = Global_scale_move_result::Exit::pop_params;
     return result;
   }
 
@@ -1775,6 +1856,7 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
                  ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_,
                                             coalescent_prior_.cell_growth())
                  : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_));
+  auto exit = valid ? Global_scale_move_result::Exit::node_order : Global_scale_move_result::Exit::grid_span;
   auto sum_log_branch_ratios = 0.0;
   for (const auto& node : index_order_traversal(tree_)) {
     if (not valid) { break; }
@@ -1787,7 +1869,11 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
     if (one_sample_time) {
       for (const auto& m : n.mutations) {
         auto t_mut = scaled(m.t);
-        if (not (std::isfinite(t_mut) && t_mut >= t_parent && t_mut <= t_child)) { valid = false; break; }
+        if (not (std::isfinite(t_mut) && t_mut >= t_parent && t_mut <= t_child)) {
+          valid = false;
+          exit = Global_scale_move_result::Exit::mutation_order;
+          break;
+        }
       }
     } else {
       auto old_length = n.t - tree_.at(n.parent).t;
@@ -1797,6 +1883,7 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   }
   if (not valid) {
     result.log_alpha = -std::numeric_limits<double>::infinity();
+    result.exit = exit;
     return result;
   }
 
@@ -1858,11 +1945,205 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   result.log_alpha = std::isfinite(new_target)
       ? (new_target - old_target) + result.log_jacobian
       : -std::numeric_limits<double>::infinity();
+  if (not std::isfinite(result.log_alpha)) { result.exit = Global_scale_move_result::Exit::non_finite; }
 
   if (result.log_alpha >= 0.0 || accept_draw < std::exp(result.log_alpha)) {
     result.accepted = true;
     ++global_scale_accepted_;
     global_scale_abs_u_accepted_ += std::abs(u);
+    repartition();
+    return result;
+  }
+
+  tree_ = std::move(snapshot);
+  ++ref_version_;
+  set_mu(old_mu);
+  pop_model_ = old_pop_model;
+  coalescent_prior_.pop_model_changed(pop_model_);
+  invalidate_derived_quantities();
+  validate_derived_quantities();
+  return result;
+}
+
+auto Run::set_global_warp_move_enabled(bool enabled) -> void {
+  if (enabled) {
+    global_warp_move_enabled_ = false;
+    check_global_warp_move_supported();
+  }
+  global_warp_move_enabled_ = enabled;
+}
+
+auto Run::set_global_warp_move_window(double window) -> void {
+  if (not (window > 0.0) || not std::isfinite(window)) {
+    throw std::invalid_argument("The log-scale window of the intensity-preserving time move must be positive and finite");
+  }
+  global_warp_move_window_ = window;
+}
+
+auto Run::check_global_warp_move_supported() const -> void {
+  auto refuse = [](const std::string& why) {
+    throw std::invalid_argument("The intensity-preserving time move is not supported here: " + why);
+  };
+  if (not (coal_prior_fixed_t_step_ > 0.0)) { refuse("it needs a pinned coalescent grid (a fixed t_step)"); }
+  if (not exact_coalescent_correction_) { refuse("it needs the exact coalescent correction"); }
+  if (mpox_hack_enabled_) { refuse("the mpox hack is not supported"); }
+  if (not mu_move_enabled_) { refuse("it needs a sampled mutation rate"); }
+  const Pop_model& raw_pop_model = *pop_model_;
+  if (typeid(raw_pop_model) != typeid(Skygrid_pop_model)
+      || static_cast<const Skygrid_pop_model&>(raw_pop_model).type() != Skygrid_pop_model::Type::k_staircase) {
+    refuse("only the staircase Skygrid population model is supported");
+  }
+  auto t_ref = calc_max_tip_time(tree_);
+  for (const auto& node : index_order_traversal(tree_)) {
+    const auto& n = tree_.at(node);
+    if (n.is_tip() && (n.t != t_ref || n.t_min != n.t_max)) { refuse("every sample must have the same, certain date"); }
+  }
+}
+
+auto Run::global_warp_move() -> void {
+  auto u = absl::Uniform(bitgen_, -global_warp_move_window_, +global_warp_move_window_);
+  auto accept_draw = absl::Uniform(bitgen_, 0.0, 1.0);
+  if (not timing_enabled_) {
+    global_warp_move_with(u, accept_draw);
+    return;
+  }
+  auto start = std::chrono::steady_clock::now();
+  global_warp_move_with(u, accept_draw);
+  timing_.warp_nanos += nanos_since(start);
+}
+
+// See run.h.  The staircase curve in the age coordinate a = t_ref - t is piecewise constant: interval k of the model,
+// x_{k-1} < t <= x_k, is the age segment [t_ref - x_k, t_ref - x_{k-1}), closed at its young end.
+auto Run::global_warp_move_with(double u, double accept_draw) -> Global_warp_move_result {
+  if (not std::isfinite(u)) {
+    throw std::invalid_argument("The log scale of the intensity-preserving time move must be finite");
+  }
+  check_global_warp_move_supported();
+  if (not tree_.at_root().mutations.empty()) {
+    normalize_root();  // mutations above the root have no age; fold them into the reference sequence
+    invalidate_derived_quantities();
+  }
+  validate_derived_quantities();
+  auto result = Global_warp_move_result{};
+  result.log_scale = u;
+
+  const auto old_target = log_G_ + log_coalescent_prior_ + log_coal_exact_correction_ + log_other_priors_
+                          + log_calibration_prior_;
+  const auto old_pop_model = pop_model_;
+  const auto& skygrid = static_cast<const Skygrid_pop_model&>(*old_pop_model);
+  const auto t_ref = calc_max_tip_time(tree_);
+
+  // Age segments [B_j, B_{j+1}) with log N = V_j (the last one unbounded) and F_j = int_0^{B_j} exp(-gamma)
+  auto B = std::vector<double>{};
+  auto V = std::vector<double>{};
+  auto add_segment = [&](double start, double value) {
+    start = std::max(start, 0.0);
+    if (not B.empty() && start <= B.back()) {
+      if (start == B.back()) { V.back() = value; }
+      return;
+    }
+    B.push_back(start);
+    V.push_back(value);
+  };
+  const auto M = skygrid.M();
+  add_segment(0.0, skygrid.gamma(M));
+  for (auto k = M; k >= 1; --k) { add_segment(t_ref - skygrid.x(k), skygrid.gamma(k)); }
+  add_segment(t_ref - skygrid.x(0), skygrid.gamma(0));
+  auto F = std::vector<double>(B.size(), 0.0);
+  for (auto j = std::size_t{1}; j < B.size(); ++j) { F[j] = F[j - 1] + (B[j] - B[j - 1]) * std::exp(-V[j - 1]); }
+  auto segment_of = [](const std::vector<double>& edges, double x) {
+    return static_cast<std::size_t>(std::upper_bound(edges.begin(), edges.end(), x) - edges.begin()) - 1;
+  };
+
+  auto new_gamma = skygrid.gamma();
+  for (auto& value : new_gamma) { value += u; }
+  ++global_warp_proposed_;
+  if (not skygrid_gammas_are_representable(new_gamma)) {
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    return result;
+  }
+
+  // New ages; the map is strictly increasing, so the order of the nodes is kept up to rounding, checked below
+  const auto s = std::exp(u);
+  auto new_t = std::vector<double>(std::ssize(tree_));
+  auto valid = std::isfinite(s);
+  for (const auto& node : index_order_traversal(tree_)) {
+    const auto& n = tree_.at(node);
+    if (n.is_tip()) { new_t[node] = n.t; continue; }
+    auto h = t_ref - n.t;
+    auto j = segment_of(B, h);
+    auto y = s * (F[j] + (h - B[j]) * std::exp(-V[j]));
+    auto k = segment_of(F, y);
+    auto h_new = B[k] + (y - F[k]) * std::exp(V[k]);
+    new_t[node] = t_ref - h_new;
+    valid = valid && std::isfinite(h_new) && h_new > 0.0;
+    result.log_jacobian_ages += u + skygrid.log_N(new_t[node]) - skygrid.log_N(n.t);
+    if (k != j) { ++result.num_crossings; }
+  }
+  valid = valid && (t_ref - new_t[tree_.root])
+                       <= (coalescent_prior_.cell_growth() != 1.0
+                               ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_,
+                                                          coalescent_prior_.cell_growth())
+                               : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_));
+  auto T_old = 0.0, T_new = 0.0, sum_log_branch_ratios = 0.0;
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (not valid) { break; }
+    const auto& n = tree_.at(node);
+    if (n.parent == k_no_node) { continue; }
+    auto old_length = n.t - tree_.at(n.parent).t;
+    auto new_length = new_t[node] - new_t[n.parent];
+    if (not (old_length > 0.0 && new_length > 0.0 && std::isfinite(new_length))) { valid = false; break; }
+    T_old += old_length;
+    T_new += new_length;
+    if (not n.mutations.empty()) {
+      auto ratio = new_length / old_length;
+      for (const auto& m : n.mutations) {
+        auto t_mut = new_t[node] - (n.t - m.t) * ratio;
+        if (not (std::isfinite(t_mut) && t_mut >= new_t[n.parent] && t_mut <= new_t[node])) { valid = false; break; }
+      }
+      sum_log_branch_ratios += std::ssize(n.mutations) * std::log(ratio);
+    }
+  }
+  if (not valid || not (T_new > 0.0)) {
+    result.log_alpha = -std::numeric_limits<double>::infinity();
+    return result;
+  }
+  const auto rho = T_old / T_new;
+  result.delta_log_T = std::log(T_new / T_old);
+  result.log_jacobian = result.log_jacobian_ages + std::log(rho) + sum_log_branch_ratios;
+
+  auto snapshot = tree_;
+  for (const auto& node : index_order_traversal(tree_)) {
+    auto& n = tree_.at(node);
+    if (n.parent == k_no_node || n.mutations.empty()) { continue; }
+    const auto& old_parent = snapshot.at(n.parent);
+    const auto& old_node = snapshot.at(node);
+    auto ratio = (new_t[node] - new_t[n.parent]) / (old_node.t - old_parent.t);
+    for (auto& m : n.mutations) {
+      m.t = std::clamp(new_t[node] - (old_node.t - m.t) * ratio, new_t[n.parent], new_t[node]);
+    }
+  }
+  for (const auto& node : index_order_traversal(tree_)) { tree_.at(node).t = new_t[node]; }
+
+  const auto old_mu = mu();
+  set_mu(old_mu * rho);
+  pop_model_ = std::make_shared<Skygrid_pop_model>(skygrid.x(), std::move(new_gamma), skygrid.type());
+  coalescent_prior_.pop_model_changed(pop_model_);
+  invalidate_derived_quantities();
+  validate_derived_quantities();
+
+  const auto new_target = log_G_ + log_coalescent_prior_ + log_coal_exact_correction_ + log_other_priors_
+                          + log_calibration_prior_;
+  result.delta_log_target = new_target - old_target;
+  result.log_alpha = std::isfinite(new_target)
+      ? result.delta_log_target + result.log_jacobian
+      : -std::numeric_limits<double>::infinity();
+
+  if (result.log_alpha >= 0.0 || accept_draw < std::exp(result.log_alpha)) {
+    result.accepted = true;
+    ++global_warp_accepted_;
+    global_warp_abs_dlogT_accepted_ += std::abs(result.delta_log_T);
+    global_warp_sq_dlogT_accepted_ += result.delta_log_T * result.delta_log_T;
     repartition();
     return result;
   }

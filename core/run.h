@@ -36,6 +36,29 @@ auto pop_model_is_skygrid(const Pop_model& pop_model) -> bool;
 // Wall time of the stages of `Run::do_mcmc_steps`, collected only while `Run::set_timing_enabled(true)`.
 // `local_moves` is the wall time of the (possibly parallel) local batches; `moves` sums the time every part
 // spent in each move type, so with several parts it is CPU time rather than wall time.
+// Fixed-size summary of the joint time-scale move.  Proposals are binned by |u| / window into
+// k_num_bins equal intervals.  For a proposal with a finite ratio, log_alpha is split into four groups
+// that add up to it: mutation history (delta_log_G + log_jacobian - (n_internal + p) u), coalescent
+// (delta_log_coalescent + n_internal u), calibration, and the remaining priors (delta_log_other_priors
+// + p u), where p u is the Jacobian of the transformed global parameters.
+struct Global_scale_move_stats {
+  static constexpr int k_num_bins = 4;
+  static constexpr int k_num_groups = 4;
+  int64_t nanos = 0;
+  int64_t proposed[k_num_bins] = {};
+  int64_t valid[k_num_bins] = {};
+  int64_t accepted[k_num_bins] = {};
+  double sum_sq_u_accepted[k_num_bins] = {};
+  double sum_groups_accepted[k_num_bins][k_num_groups] = {};
+  double sum_groups_rejected[k_num_bins][k_num_groups] = {};
+  double max_abs_decomposition_error = 0.0;
+  int64_t exit_pop_params = 0;      // growth rate or Skygrid curve outside its range
+  int64_t exit_grid_span = 0;       // scaled genealogy does not fit the pinned coalescent grid
+  int64_t exit_node_order = 0;      // an inner node would pass a node below it
+  int64_t exit_mutation_order = 0;  // a mutation would leave its branch
+  int64_t exit_non_finite = 0;      // the target of the scaled state is not finite
+};
+
 struct Run_timing {
   int64_t batches = 0;
   int64_t local_moves_nanos = 0;
@@ -48,6 +71,18 @@ struct Run_timing {
   int64_t recalc_derived_calls = 0;
   int64_t recalc_derived_nanos = 0;
   Local_move_timing moves{};
+  int64_t mu_move_calls = 0;
+  int64_t mu_move_nanos = 0;
+  double mu_move_sum_sq_delta_log_mu = 0.0;
+  // Change of the number of mutations between consecutive mu moves: what the local batches kept
+  int64_t mu_move_num_muts_changed = 0;
+  int64_t mu_move_sum_abs_delta_num_muts = 0;
+  int64_t mu_move_last_num_muts = -1;
+  int64_t skygrid_hmc_calls = 0;
+  int64_t skygrid_hmc_nanos = 0;
+  int64_t site_history_refresh_nanos = 0;
+  int64_t warp_nanos = 0;
+  Global_scale_move_stats scale{};
 };
 
 class Run {
@@ -212,6 +247,8 @@ class Run {
     // time, mu, n0 and g are all sampled, the exact correction is on and the exponential model has t0 at the sampling
     // time and no population floor (the three terms then add to -log s analytically).  NaN otherwise.
     double scale_free_residual = std::numeric_limits<double>::quiet_NaN();
+    enum class Exit { none, pop_params, grid_span, node_order, mutation_order, non_finite };
+    Exit exit = Exit::none;
   };
   auto global_scale_move_enabled() const -> bool { return global_scale_move_enabled_; }
   auto set_global_scale_move_enabled(bool enabled) -> void;
@@ -236,6 +273,37 @@ class Run {
   // One proposal with a given log scale and a given uniform draw for the accept test (for tests); the
   // scheduled move draws both from the run's generator.
   auto global_scale_move_with(double log_scale, double uniform_draw) -> Global_scale_move_result;
+
+  // Intensity-preserving joint time move (opt-in, experimental).  With every sample at one time, a staircase Skygrid, a
+  // sampled rate and the exact correction on a pinned grid, it maps, for u uniform in [-window, +window],
+  //   gamma_k -> gamma_k + u,   h -> F^-1(e^u F(h)) for every inner-node age h,  F(h) = int_0^h exp(-gamma(a)) da,
+  //   mu -> (T / T') mu (T the summed branch length), every mutation keeping its relative position on its branch,
+  // so the coalescent intensity accumulated before every node is unchanged and the uniform scaling's cost at the fixed
+  // Skygrid boundaries disappears.  Ages are measured back from the samples; knots stay where they are.
+  //   log |Jacobian| = sum_inner [u + gamma(h') - gamma(h)] + log(T / T') + sum_branches M_b log(L_b' / L_b).
+  // Accepted with the full Metropolis-Hastings ratio on the full target.  Not saved in .dphy files: a restored run has it
+  // off.  See doc/extended/global_warp_move.md.
+  struct Global_warp_move_result {
+    bool accepted = false;
+    double log_scale = 0.0;
+    double log_alpha = 0.0;           // -inf if rejected on support
+    double delta_log_T = 0.0;         // log(T' / T)
+    double log_jacobian = 0.0;
+    double log_jacobian_ages = 0.0;   // sum_inner [u + gamma(h') - gamma(h)]
+    double delta_log_target = 0.0;
+    int num_crossings = 0;            // inner nodes that end in another Skygrid interval
+  };
+  auto global_warp_move_enabled() const -> bool { return global_warp_move_enabled_; }
+  auto set_global_warp_move_enabled(bool enabled) -> void;
+  auto global_warp_move_window() const -> double { return global_warp_move_window_; }
+  auto set_global_warp_move_window(double window) -> void;
+  auto global_warp_moves_proposed() const -> int64_t { return global_warp_proposed_; }
+  auto global_warp_moves_accepted() const -> int64_t { return global_warp_accepted_; }
+  // Sums over accepted proposals of |log(T'/T)| and of log(T'/T)^2
+  auto global_warp_abs_delta_log_T_accepted() const -> double { return global_warp_abs_dlogT_accepted_; }
+  auto global_warp_sq_delta_log_T_accepted() const -> double { return global_warp_sq_dlogT_accepted_; }
+  // One proposal with a given log scale and a given uniform draw for the accept test (for tests)
+  auto global_warp_move_with(double log_scale, double uniform_draw) -> Global_warp_move_result;
 
   auto coal_prior_grid_tolerance() const -> double { return coal_prior_grid_tolerance_; }
   auto set_coal_prior_grid_tolerance(double tolerance) -> void { coal_prior_grid_tolerance_ = tolerance; }
@@ -796,6 +864,12 @@ class Run {
   int64_t pop_growth_proposed_ = 0;
   int64_t pop_growth_accepted_ = 0;
   int64_t pop_growth_out_of_bounds_ = 0;
+  bool global_warp_move_enabled_ = false;
+  double global_warp_move_window_ = 0.05;
+  int64_t global_warp_proposed_ = 0;
+  int64_t global_warp_accepted_ = 0;
+  double global_warp_abs_dlogT_accepted_ = 0.0;
+  double global_warp_sq_dlogT_accepted_ = 0.0;
   int64_t global_scale_proposed_ = 0;
   int64_t global_scale_accepted_ = 0;
   double global_scale_abs_u_accepted_ = 0.0;
@@ -907,6 +981,9 @@ class Run {
   auto pop_size_move() -> void;
   auto pop_growth_rate_move() -> void;
   auto global_scale_move() -> void;
+  auto global_warp_move() -> void;
+  auto check_global_warp_move_supported() const -> void;
+  auto timed_mu_move() -> void;
   auto site_history_refresh_moves() -> void;
   auto check_global_scale_move_supported() const -> void;
   auto skygrid_tau_move() -> void;

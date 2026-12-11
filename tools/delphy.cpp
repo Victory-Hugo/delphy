@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <chrono>
 #include <numeric>
 #include <iostream>
 
 #include <boost/program_options.hpp>
 #include <absl/log/initialize.h>
+#include <absl/strings/str_cat.h>
 
 #include "beasty_output.h"
 #include "delphy_output.h"
@@ -168,6 +170,72 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
       pct(t.moves.calibration_target_nanos, move_total), t.moves.calibration_target_calls,
       t.moves.calibration_target_calls > 0
           ? 1e6 * secs(t.moves.calibration_target_nanos) / t.moves.calibration_target_calls : 0.0);
+
+  auto ratio = [](double num, double den) -> std::string {
+    return den > 0 ? absl::StrFormat("%.6g", num / den) : std::string{"NA"};
+  };
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls, mean (d log mu)^2 %s\n",
+                                  "mu Gibbs move", secs(t.mu_move_nanos), pct(t.mu_move_nanos, total_nanos),
+                                  t.mu_move_calls, ratio(t.mu_move_sum_sq_delta_log_mu, t.mu_move_calls));
+  auto num_muts_intervals = std::max(t.mu_move_calls - 1, int64_t{0});
+  std::cerr << absl::StreamFormat("  %-28s changed in %d of %d global steps, mean |dM| %s\n",
+                                  "mutation count kept", t.mu_move_num_muts_changed, num_muts_intervals,
+                                  ratio(static_cast<double>(t.mu_move_sum_abs_delta_num_muts), num_muts_intervals));
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls\n",
+                                  "Skygrid gamma HMC", secs(t.skygrid_hmc_nanos), pct(t.skygrid_hmc_nanos, total_nanos),
+                                  t.skygrid_hmc_calls);
+  std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop)\n",
+                                  "whole-site history refresh", secs(t.site_history_refresh_nanos),
+                                  pct(t.site_history_refresh_nanos, total_nanos));
+
+  if (run.global_warp_move_enabled()) {
+    auto wp = run.global_warp_moves_proposed();
+    auto wa = run.global_warp_moves_accepted();
+    std::cerr << absl::StreamFormat(
+        "  %-28s %12.3f s (%6.2f%% of loop), proposed %d, accepted %d (%s), sum |dlog T| accepted %.6g, "
+        "sum dlog T^2 accepted %.6g\n",
+        "intensity-preserving move", secs(t.warp_nanos), pct(t.warp_nanos, total_nanos), wp, wa,
+        ratio(static_cast<double>(wa), static_cast<double>(wp)), run.global_warp_abs_delta_log_T_accepted(),
+        run.global_warp_sq_delta_log_T_accepted());
+  }
+
+  const auto& sc = t.scale;
+  if (not run.global_scale_move_enabled() || run.global_scale_moves_proposed() == 0) {
+    std::cerr << absl::StreamFormat("  %-28s %s\n", "joint time-scale move",
+                                    run.global_scale_move_enabled() ? "0 proposals" : "off");
+    return;
+  }
+  auto proposed = run.global_scale_moves_proposed();
+  auto accepted = run.global_scale_moves_accepted();
+  auto sum_sq = 0.0;
+  for (auto b = 0; b != Global_scale_move_stats::k_num_bins; ++b) { sum_sq += sc.sum_sq_u_accepted[b]; }
+  std::cerr << absl::StreamFormat(
+      "  %-28s %12.3f s (%6.2f%% of loop), proposed %d, accepted %d (%s), sum |u| accepted %.6g, "
+      "sum u^2 accepted %.6g, per MCMC-loop second %s\n",
+      "joint time-scale move", secs(sc.nanos), pct(sc.nanos, total_nanos), proposed, accepted,
+      ratio(static_cast<double>(accepted), static_cast<double>(proposed)), run.global_scale_abs_log_scale_accepted(),
+      sum_sq, ratio(sum_sq, secs(total_nanos)));
+  std::cerr << absl::StreamFormat(
+      "    early exits: population parameters %d, grid span %d, node order %d, mutation order %d, non-finite %d; "
+      "max |sum of groups - log_alpha| %.3g\n",
+      sc.exit_pop_params, sc.exit_grid_span, sc.exit_node_order, sc.exit_mutation_order, sc.exit_non_finite,
+      sc.max_abs_decomposition_error);
+  std::cerr << "    |u|/w bin   proposed   valid  accepted  sum u^2 acc   mean log-ratio groups of accepted | rejected "
+               "(history, coalescent, calibration, other)\n";
+  for (auto b = 0; b != Global_scale_move_stats::k_num_bins; ++b) {
+    auto rejected = sc.valid[b] - sc.accepted[b];
+    auto groups = [&](const double (&sums)[Global_scale_move_stats::k_num_groups], int64_t n) {
+      auto out = std::string{};
+      for (auto k = 0; k != Global_scale_move_stats::k_num_groups; ++k) {
+        absl::StrAppend(&out, k == 0 ? "" : " ", ratio(sums[k], static_cast<double>(n)));
+      }
+      return out;
+    };
+    std::cerr << absl::StreamFormat("    [%.2f,%.2f) %10d %7d %9d %12.6g   %s | %s\n",
+                                    0.25 * b, 0.25 * (b + 1), sc.proposed[b], sc.valid[b], sc.accepted[b],
+                                    sc.sum_sq_u_accepted[b], groups(sc.sum_groups_accepted[b], sc.accepted[b]),
+                                    groups(sc.sum_groups_rejected[b], rejected));
+  }
 }
 
 auto cli_main_loop(Processed_cmd_line& c) -> int {

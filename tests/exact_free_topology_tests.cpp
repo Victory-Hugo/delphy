@@ -1809,6 +1809,7 @@ struct Scale_case {
   std::vector<Ref_calibration> cals = {};
   bool threshold = false;
   bool smoothness_and_barrier = false;         // Skygrid with the smoothness sampled and the low-population barrier on
+  bool warp = false;                           // the intensity-preserving time move instead of the uniform scaling
 };
 
 // Gamma prior of the sampled smoothness, and a barrier high enough to carry weight at these population sizes
@@ -1817,7 +1818,7 @@ constexpr auto k_barrier_scale = 0.5;
 auto barrier_loc() -> double { return std::log(0.8 * k_n0); }
 
 // Mistakes put into the acceptance ratio from outside, for the negative controls
-enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation };
+enum class Scale_error { none, rate_not_in_the_jacobian, one_factor_per_mutation, uniform_age_jacobian };
 
 struct Scale_stationarity {
   std::vector<std::pair<std::string, double>> z;  // paired z of (final - initial) over the chains
@@ -1938,6 +1939,22 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
         }
         auto draw = uniform(g);
         ++proposed;
+        if (sc.warp) {
+          if (error == Scale_error::none) {
+            accepted += run->global_warp_move_with(u, draw).accepted ? 1 : 0;
+            continue;
+          }
+          auto result = run->global_warp_move_with(u, 0.0);  // taken whenever it is in the support
+          if (not result.accepted) { continue; }
+          // Control: the age Jacobian of the uniform scaling in place of the warp's
+          auto log_alpha = result.log_alpha - result.log_jacobian_ages + n_internal * u;
+          if (std::log(draw) < log_alpha) {
+            ++accepted;
+          } else {
+            CHECK(run->global_warp_move_with(-u, 0.0).accepted);
+          }
+          continue;
+        }
         if (error == Scale_error::none) {
           accepted += run->global_scale_move_with(u, draw).accepted ? 1 : 0;
           continue;
@@ -2027,6 +2044,28 @@ TEST(Global_scale_move_stationarity, dated_exponential_with_calibrations) {
 TEST(Global_scale_move_stationarity, dated_exponential_on_several_parts) {
   auto tips = std::vector<double>{0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -250.0, -250.0, -400.0, -600.0, -600.0, -800.0};
   check_scale_stationarity("dated, three parts", {.tips = tips, .threshold = true}, 406);
+}
+
+TEST(Global_warp_move_stationarity, one_date_staircase_skygrid) {
+  check_scale_stationarity("warp, one date, staircase",
+                           {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .warp = true}, 411);
+}
+
+TEST(Global_warp_move_stationarity, one_date_staircase_skygrid_with_calibrations_smoothness_and_barrier) {
+  auto cals = std::vector<Ref_calibration>{
+    {.name = "clade", .taxa = {"S0", "S1", "S3"}, .density = Ref_density::uniform, .a = 0.5, .b = 5.0},
+    {.name = "root", .density = Ref_density::uniform, .a = 3.0, .b = 9.0}};
+  check_scale_stationarity("warp, one date, staircase, calibrated, smoothness sampled, barrier",
+                           {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .cals = cals,
+                            .smoothness_and_barrier = true, .warp = true}, 412);
+}
+
+TEST(Global_warp_move_stationarity, a_wrong_age_jacobian_is_detected) {
+  auto wrong = run_scale_stationarity(scale_chains(), 40,
+                                      {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .warp = true}, 411,
+                                      Scale_error::uniform_age_jacobian);
+  print("control: warp with the uniform scaling's age Jacobian", wrong);
+  EXPECT_GT(wrong.max_abs_z(), 5.0);
 }
 
 TEST(Global_scale_move_stationarity, a_wrong_jacobian_is_detected) {

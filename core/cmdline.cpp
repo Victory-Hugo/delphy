@@ -447,6 +447,19 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       ("v0-global-scale-moves-per-global-move",
        "[--v0-global-scale-move] Number of joint time-scale proposals in every global step.  Default 1.",
        cxxopts::value<int>()->default_value("1"))
+      ("v0-global-warp-move",
+       "[--v0-human-mode only, experimental] Add the intensity-preserving time move to every global step: every log "
+       "population size of a staircase Skygrid is shifted by u, u uniform in [-window, +window], and every inner-node age "
+       "is moved so that the coalescent intensity accumulated before it is unchanged; the mutation rate keeps the product "
+       "of rate and summed branch length, and mutations keep their relative positions on their branches.  The Skygrid knots "
+       "stay where they are.  Accepted with the full Metropolis-Hastings ratio; the sampled posterior is unchanged.  Needs "
+       "every sample on one certain date, --v0-pop-model skygrid with the staircase type, a sampled mutation rate, "
+       "--v0-coal-prior-fixed-t-step and --v0-exact-coalescent-correction.  Not saved in .dphy files.  See "
+       "doc/extended/global_warp_move.md.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-global-warp-window",
+       "[--v0-global-warp-move] Half width of the uniform proposal of u.  Default 0.05.",
+       cxxopts::value<double>()->default_value("0.05"))
       ("v0-history-gibbs",
        "[--v0-human-mode only, experimental] Add the single-site mutational-history Gibbs updates to every batch of "
        "local moves.  Delphy's existing history proposal redraws every site of a path at once from a Jukes-Cantor "
@@ -893,7 +906,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-human-max-missing-fraction", "v0-human-audit-report",
                                "v0-exact-coalescent-correction", "v0-threshold-partition",
                                "v0-threshold-partition-params", "v0-global-scale-move", "v0-global-scale-window",
-                               "v0-global-scale-moves-per-global-move",
+                               "v0-global-scale-moves-per-global-move", "v0-global-warp-move", "v0-global-warp-window",
                                "v0-history-gibbs", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
                                "v0-site-history-refreshes", "v0-marginal-node-time-move",
                                "v0-marginal-node-time-weight", "v0-marginal-node-time-window"}) {
@@ -2423,6 +2436,21 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                 << "doc/extended/global_scale_move.md)\n";
     } else if (opts.count("v0-global-scale-window") > 0 || opts.count("v0-global-scale-moves-per-global-move") > 0) {
       std::cerr << "ERROR: --v0-global-scale-window and --v0-global-scale-moves-per-global-move need --v0-global-scale-move\n";
+      std::exit(EXIT_FAILURE);
+    }
+
+    if (opts["v0-global-warp-move"].as<bool>()) {
+      try {
+        run->set_global_warp_move_window(opts["v0-global-warp-window"].as<double>());
+        run->set_global_warp_move_enabled(true);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-global-warp-move: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << "Intensity-preserving time move: ON (window " << opts["v0-global-warp-window"].as<double>()
+                << ", 1 proposal per global step; experimental, see doc/extended/global_warp_move.md)\n";
+    } else if (opts.count("v0-global-warp-window") > 0) {
+      std::cerr << "ERROR: --v0-global-warp-window needs --v0-global-warp-move\n";
       std::exit(EXIT_FAILURE);
     }
 

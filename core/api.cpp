@@ -425,6 +425,8 @@ auto apply_api_params_to_run(const uint8_t* params_fb, Run& run) -> void {
   // The opt-in sampler features are switched off first, because each constrains the settings below (the joint time-scale move
   // needs the exact correction, which needs the pinned grid and a fixed topology); the saved configuration is applied at the end.
   run.set_global_scale_move_enabled(false);
+  // The intensity-preserving time move is not saved: a restored run has it off
+  run.set_global_warp_move_enabled(false);
   run.set_exact_coalescent_correction(false);
 
   run.set_step(api_params->step());

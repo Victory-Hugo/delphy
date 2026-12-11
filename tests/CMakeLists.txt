@@ -21,6 +21,7 @@ add_executable(tests
   free_topology_calibration_tests.cpp
   generic_tree_prober_tests.cpp
   global_scale_move_tests.cpp
+  global_warp_move_tests.cpp
   history_gibbs_mcmc_tests.cpp
   history_gibbs_tests.cpp
   hky_reference_tests.cpp

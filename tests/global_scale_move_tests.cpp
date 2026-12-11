@@ -654,6 +654,86 @@ TEST(Global_scale_move, scheduled_moves_run_with_the_window_and_count_and_keep_a
   EXPECT_NEAR(fresh->log_posterior(), run->log_posterior(), 1e-8 * (1.0 + std::abs(run->log_posterior())));
 }
 
+// The move statistics read the state and the clock only: with Skygrid, a free rate and calibrations, a run that
+// collects them is the same chain bit for bit, and the counts and the split of the ratio add up
+TEST(Global_scale_move, statistics_change_no_sampled_value_and_add_up) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(16, 43);
+  auto make = [&]() {
+    auto run = make_run(pool, tree, 11);
+    run->set_pop_model(std::make_shared<Skygrid_pop_model>(
+        std::vector<double>{-3000.0, -1500.0, -500.0}, std::vector<double>{6.0, 6.5, 6.8},
+        Skygrid_pop_model::Type::k_staircase));
+    run->set_calibrations(make_calibrations(tree));
+    run->set_global_scale_move_window(0.3);
+    run->set_global_scale_move_enabled(true);
+    return run;
+  };
+  auto plain = make();
+  auto watched = make();
+  watched->set_timing_enabled(true);
+  for (auto i = 0; i != 40; ++i) {
+    plain->do_mcmc_steps(200);
+    watched->do_mcmc_steps(200);
+    ASSERT_EQ(plain->mu(), watched->mu()) << i;
+    ASSERT_EQ(plain->log_posterior(), watched->log_posterior()) << i;
+    ASSERT_EQ(static_cast<const Skygrid_pop_model&>(plain->pop_model()).gamma(),
+              static_cast<const Skygrid_pop_model&>(watched->pop_model()).gamma()) << i;
+    for (auto v = 0; v != std::ssize(plain->tree()); ++v) {
+      ASSERT_EQ(plain->tree().at(v).t, watched->tree().at(v).t) << i << " " << v;
+      ASSERT_EQ(plain->tree().at(v).parent, watched->tree().at(v).parent) << i << " " << v;
+      ASSERT_EQ(plain->tree().at(v).mutations, watched->tree().at(v).mutations) << i << " " << v;
+    }
+  }
+  EXPECT_EQ(plain->global_scale_moves_proposed(), watched->global_scale_moves_proposed());
+  EXPECT_EQ(plain->global_scale_moves_accepted(), watched->global_scale_moves_accepted());
+
+  const auto& t = watched->timing();
+  const auto& sc = t.scale;
+  auto proposed = int64_t{0}, valid = int64_t{0}, accepted = int64_t{0};
+  auto sum_sq = 0.0;
+  for (auto b = 0; b != Global_scale_move_stats::k_num_bins; ++b) {
+    EXPECT_LE(sc.accepted[b], sc.valid[b]);
+    EXPECT_LE(sc.valid[b], sc.proposed[b]);
+    proposed += sc.proposed[b];
+    valid += sc.valid[b];
+    accepted += sc.accepted[b];
+    sum_sq += sc.sum_sq_u_accepted[b];
+  }
+  EXPECT_EQ(proposed, watched->global_scale_moves_proposed());
+  EXPECT_EQ(accepted, watched->global_scale_moves_accepted());
+  EXPECT_GT(accepted, 0);
+  EXPECT_LT(accepted, proposed);
+  EXPECT_EQ(proposed - valid, sc.exit_pop_params + sc.exit_grid_span + sc.exit_node_order + sc.exit_mutation_order
+                                  + sc.exit_non_finite);
+  EXPECT_GT(sum_sq, 0.0);
+  EXPECT_LT(sc.max_abs_decomposition_error, 1e-6);
+  EXPECT_GT(sc.nanos, 0);
+  EXPECT_EQ(t.mu_move_calls, t.global_steps);
+  EXPECT_GT(t.mu_move_sum_sq_delta_log_mu, 0.0);
+  EXPECT_EQ(t.skygrid_hmc_calls, t.global_steps);
+  EXPECT_EQ(t.site_history_refresh_nanos, 0);
+  EXPECT_EQ(plain->timing().scale.proposed[0], 0);
+  EXPECT_EQ(plain->timing().mu_move_calls, 0);
+}
+
+// All samples at one time and a free rate: the mutation-history group vanishes analytically
+TEST(Global_scale_move, the_history_group_vanishes_with_one_sample_time) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(14, 47);
+  auto run = make_run(pool, tree, 13);
+  run->set_global_scale_move_window(0.2);
+  run->set_global_scale_move_enabled(true);
+  run->set_timing_enabled(true);
+  for (auto i = 0; i != 30; ++i) { run->do_mcmc_steps(200); }
+  const auto& sc = run->timing().scale;
+  for (auto b = 0; b != Global_scale_move_stats::k_num_bins; ++b) {
+    auto rejected = sc.valid[b] - sc.accepted[b];
+    if (sc.accepted[b] > 0) { EXPECT_NEAR(sc.sum_groups_accepted[b][0] / sc.accepted[b], 0.0, 1e-6) << b; }
+    if (rejected > 0) { EXPECT_NEAR(sc.sum_groups_rejected[b][0] / rejected, 0.0, 1e-6) << b; }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------
 // Serialization and resume
 
