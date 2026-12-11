@@ -377,12 +377,13 @@ auto Subrun::mcmc_sub_iteration() -> void {
     // mutation history around the slid node, and discards proposals that would hop over another node.  Only the
     // SPR move is dropped.
     // The tip move gets weight 7.5 unless it was asked to be skipped and no tip can move
-    auto tip_weight = (skip_fixed_tip_moves_ && not has_movable_tip()) ? 0.0 : 7.5;
-    auto inner_end = 7.5;                   // inner_node_displace: weight 7.5
-    auto tip_end = inner_end + tip_weight;  // tip_displace: weight 7.5
-    auto reform_end = tip_end + 15.0;       // branch_reform: weight 15.0
-    auto slide_end = reform_end + 1.0;      // subtree_slide: weight 1.0
-    auto spr_end = slide_end + (topology_moves_enabled() ? 1.0 : 0.0);  // spr1: weight 1.0
+    const auto& mix = local_move_mix_;
+    auto tip_weight = (skip_fixed_tip_moves_ && not has_movable_tip()) ? 0.0 : mix.tip_displace;
+    auto inner_end = mix.inner_node_displace;         // inner_node_displace: weight 7.5
+    auto tip_end = inner_end + tip_weight;            // tip_displace: weight 7.5
+    auto reform_end = tip_end + mix.branch_reform;    // branch_reform: weight 15.0
+    auto slide_end = reform_end + mix.subtree_slide;  // subtree_slide: weight 1.0
+    auto spr_end = slide_end + (topology_moves_enabled() ? mix.spr1 : 0.0);  // spr1: weight 1.0
     // The single-site history Gibbs updates share one weight, half each.  At the default weight of
     // zero the total below, and so the draw from the random stream, is what it has always been.
     auto branch_gibbs_end = spr_end + 0.5 * history_gibbs_weight_;
@@ -1213,7 +1214,7 @@ auto Subrun::spr1_move() -> void {
 
   auto chooser = absl::Uniform(bitgen_, 0.0, 1.0);
   auto limit =
-      chooser < 0.01 ? std::numeric_limits<int>::max() :
+      chooser < local_move_mix_.spr1_wide_fraction ? local_move_mix_.spr1_wide_max_muts :
       //chooser < 0.02 ? 2 :
       1;
   

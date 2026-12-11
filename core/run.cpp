@@ -9,11 +9,13 @@
 #include <optional>
 #include <span>
 #include <sstream>
+#include <utility>
 
 #include "distributions.h"
 #include "tree_partitioning.h"
 #include "phylo_tree_calc.h"
 #include "dates.h"
+#include "skygrid_refit.h"
 
 #include "safe_gamma_math.h"
 
@@ -719,6 +721,7 @@ auto Run::push_global_params_to_subruns() -> void {
     subrun.set_only_displacing_inner_nodes(only_displacing_inner_nodes_);
     subrun.set_topology_moves_enabled(topology_moves_enabled_);
     subrun.set_skip_fixed_tip_moves(skip_fixed_tip_moves_);
+    subrun.set_local_move_mix(local_move_mix_);
     subrun.set_root_displace_scale_factor(root_displace_scale_factor_);
     subrun.set_timing_enabled(timing_enabled_);
     subrun.set_mutation_flux_enabled(mutation_flux_enabled_);
@@ -1489,7 +1492,24 @@ auto Run::run_local_moves_untimed(int count) -> void {
   }
 }
 
+auto Run::skygrid_moves() -> void {
+  // With HMC, each move likely samples each quantity quite well already
+  if (skygrid_tau_move_enabled_) {
+    skygrid_tau_move();
+    check_derived_quantities();
+  }
+    
+  skygrid_gammas_zero_mode_gibbs_move();
+  check_derived_quantities();
+    
+  skygrid_gammas_hmc_move();
+  check_derived_quantities();
+  if (timing_enabled_) { timing_.global_pop_moves += 3; }
+}
+
 auto Run::run_global_moves() -> void {
+  auto evo_moves_due = num_global_steps_++ % evo_moves_every_ == 0;
+
   // Global moves.  The subruns are given the table of cumulative site rates again before the next batch; until then
   // nothing needs it kept, and some global moves allocate per-site arrays of their own.
   ref_cum_Q_l_.reset();
@@ -1521,7 +1541,7 @@ auto Run::run_global_moves() -> void {
     // 2. Pseudo-Gibbs sampling of evo model parameters
     // Depends only on num_muts_ab and counts of state in root sequence; after enough MCMC moves, the
     // resulting kappa & pi_a's are practically Gibbs sampled
-    for (auto i = 0; i != 10; ++i) {
+    for (auto i = 0; i != 10 && evo_moves_due; ++i) {
       if (subst_frequencies_move_enabled_) {
         subst_frequencies_move();
         check_derived_quantities();
@@ -1546,7 +1566,7 @@ auto Run::run_global_moves() -> void {
   // 3. Pseudo-Gibbs sampling of alpha
   // On integrating out the nu_l's, p(alpha) depends only on {M_l} and {TTwiddle_l}.  After lots of little alpha moves,
   // alpha is practically Gibbs sampled.  Then the nu_l's really are Gibbs sampled
-  if (alpha_move_enabled_) {
+  if (alpha_move_enabled_ && evo_moves_due) {
     alpha_moves();  // Gibbs samples all nu's as part of the alpha move
     check_derived_quantities();
   }
@@ -1606,18 +1626,7 @@ auto Run::run_global_moves() -> void {
     }
     
   } else if (typeid(raw_pop_model) == typeid(Skygrid_pop_model)) {
-    // With HMC, each move likely samples each quantity quite well already
-    if (skygrid_tau_move_enabled_) {
-      skygrid_tau_move();
-      check_derived_quantities();
-    }
-      
-    skygrid_gammas_zero_mode_gibbs_move();
-    check_derived_quantities();
-      
-    skygrid_gammas_hmc_move();
-    check_derived_quantities();
-    if (timing_enabled_) { timing_.global_pop_moves += 3; }
+    skygrid_moves();
   }
   lap(timing_.global_pop_nanos);
 
@@ -1637,7 +1646,20 @@ auto Run::run_global_moves() -> void {
 
   // 5. Joint time-scale move (opt-in)
   if (global_scale_move_enabled_) {
-    for (auto i = 0; i != global_scale_moves_per_global_move_; ++i) { global_scale_move(); }
+    for (auto sweep = 0; sweep != scale_sweeps_per_global_move_; ++sweep) {
+      if (sweep > 0) {
+        const Pop_model& cur_pop_model = *pop_model_;
+        if (typeid(cur_pop_model) == typeid(Skygrid_pop_model)) {
+          validate_derived_quantities();
+          skygrid_moves();
+        }
+      }
+      if (can_batch_scale_moves()) {
+        batched_scale_moves(global_scale_moves_per_global_move_);
+      } else {
+        for (auto i = 0; i != global_scale_moves_per_global_move_; ++i) { global_scale_move(); }
+      }
+    }
   }
   lap(timing_.global_scale_nanos);
   if (mutation_flux_enabled_) {
@@ -1718,6 +1740,16 @@ auto Run::set_global_scale_move_enabled(bool enabled) -> void {
     check_global_scale_move_supported();
   }
   global_scale_move_enabled_ = enabled;
+}
+
+auto Run::set_evo_moves_every(int count) -> void {
+  if (count < 1) { throw std::invalid_argument("The substitution model should be updated every 1 or more global moves"); }
+  evo_moves_every_ = count;
+}
+
+auto Run::set_scale_sweeps_per_global_move(int count) -> void {
+  if (count < 1) { throw std::invalid_argument("The number of time-scale sweeps per global move should be at least 1"); }
+  scale_sweeps_per_global_move_ = count;
 }
 
 auto Run::set_global_scale_move_window(double window) -> void {
@@ -1975,6 +2007,141 @@ auto Run::global_scale_move() -> void {
 // run samples are transformed with the ages: mu -> mu / s; exponential model: n0 -> s n0, g -> g / s; Skygrid: every
 // gamma_k -> gamma_k + u.  With all samples at one time the map of every mutation age is the same multiplication as
 // that of the node ages.  See doc/extended/global_scale_move.md.
+// Can a run of joint time-scale moves be carried out on the event times alone?
+auto Run::can_batch_scale_moves() const -> bool {
+  const Pop_model& raw_pop_model = *pop_model_;
+  if (not (global_scale_batched_ && global_scale_anchors_ == Global_scale_anchors::youngest_sample
+           && exact_coalescent_correction_ && mu_move_enabled_ && not mpox_hack_enabled_
+           && typeid(raw_pop_model) == typeid(Skygrid_pop_model))) {
+    return false;
+  }
+  auto t_ref = calc_max_tip_time(tree_);
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (tree_.at(node).is_tip() && tree_.at(node).t != t_ref) { return false; }
+  }
+  return true;
+}
+
+// The same transitions as `count` calls of `global_scale_move`, when every sample has the same time, under the exact
+// coalescent density and a Skygrid model.  Then the scaling leaves the waiting-time terms of the branch log G alone (they
+// are products mu x t), and its -M u from the M mutation rates cancels the M u of the Jacobian of the mutation times.
+// What is left of the posterior depends only on the coalescence times, the calibrated ages, mu and the curve, so the
+// moves need not touch the tree: only the product of the accepted ones is applied, once, at the end.
+auto Run::batched_scale_moves(int count) -> void {
+  check_global_scale_move_supported();
+  if (not tree_.at_root().mutations.empty()) {
+    normalize_root();
+    invalidate_derived_quantities();
+  }
+  validate_derived_quantities();
+
+  const auto original_pop_model = std::static_pointer_cast<const Skygrid_pop_model>(pop_model_);
+  const auto refit = global_scale_refits_skygrid_ && original_pop_model->type() == Skygrid_pop_model::Type::k_staircase;
+  const auto original_mu = mu();
+  const auto t_ref = calc_max_tip_time(tree_);
+  const auto original_events = coalescent_event_times_of(tree_);
+  const auto n_internal = std::ssize(original_events.coalescence_times);
+  const auto max_span = coalescent_prior_.cell_growth() != 1.0
+      ? geometric_cell_age_bound(coal_prior_grid_max_cells_, coal_prior_fixed_t_step_, coalescent_prior_.cell_growth())
+      : coal_prior_fixed_t_step_ * static_cast<double>(coal_prior_grid_max_cells_);
+
+  struct State {
+    double log_scale;  // relative to the tree as it is
+    std::shared_ptr<const Skygrid_pop_model> pop_model;
+    Coalescent_event_times events;
+    double log_target;  // up to a constant; includes the Jacobian of the scaling, but not that of the curve
+    std::optional<Skygrid_refit> fit;
+  };
+  auto scaled = [&](double t, double s) { return t_ref - s * (t_ref - t); };
+  auto make_state = [&](double log_scale, std::shared_ptr<const Skygrid_pop_model> pop_model,
+                        Coalescent_event_times events, std::optional<Skygrid_refit> fit) -> State {
+    auto s = std::exp(log_scale);
+    auto log_target = calc_exact_coalescent_log_prior(events, *pop_model);
+    for (auto i = 0; i != std::ssize(calibrations_.calibrations); ++i) {
+      const auto& node = tree_.at(calibration_nodes_[i]);
+      log_target += calibrations_.calibrations[i].log_density_at(node.is_tip() ? node.t : scaled(node.t, s));
+    }
+    log_target += -(mu_prior_alpha_ - 1) * log_scale - mu_prior_beta_ * original_mu / s;
+    log_target += static_cast<double>(n_internal - 1) * log_scale;
+    auto saved = std::exchange(pop_model_, pop_model);
+    log_target += calc_cur_skygrid_gmrf_prior();
+    pop_model_ = std::move(saved);
+    return State{log_scale, std::move(pop_model), std::move(events), log_target, std::move(fit)};
+  };
+  auto make_events = [&](double log_scale) {
+    auto events = original_events;
+    auto s = std::exp(log_scale);
+    for (auto& t : events.coalescence_times) { t = scaled(t, s); }
+    return events;
+  };
+  auto make_fit = [&](const Coalescent_event_times& events) -> std::optional<Skygrid_refit> {
+    if (not refit) { return std::nullopt; }
+    return Skygrid_refit{events, *original_pop_model, skygrid_tau_};
+  };
+
+  auto cur = make_state(0.0, original_pop_model, original_events, make_fit(original_events));
+  auto accepted = 0;
+  for (auto i = 0; i != count; ++i) {
+    auto u = absl::Uniform(bitgen_, -global_scale_move_window_, +global_scale_move_window_);
+    auto accept_draw = absl::Uniform(bitgen_, 0.0, 1.0);
+    ++global_scale_proposed_;
+
+    auto log_scale = cur.log_scale + u;
+    if (not (std::exp(log_scale) * (t_ref - tree_.at_root().t) <= max_span)) { continue; }
+    auto events = make_events(log_scale);
+    auto fit = make_fit(events);
+    auto gamma = cur.pop_model->gamma();
+    auto log_jacobian = 0.0;
+    if (refit) {
+      if (not (cur.fit->valid() && fit->valid())) { continue; }
+      gamma = fit->restore(cur.fit->standardize(gamma));
+      log_jacobian = cur.fit->log_det_l() - fit->log_det_l();
+    } else {
+      for (auto& value : gamma) { value += u; }
+    }
+    if (not skygrid_gammas_are_representable(gamma)) { continue; }
+
+    auto next = make_state(
+        log_scale,
+        std::make_shared<const Skygrid_pop_model>(original_pop_model->x(), std::move(gamma), original_pop_model->type()),
+        std::move(events), std::move(fit));
+    auto log_alpha = next.log_target - cur.log_target + log_jacobian;
+    if (log_alpha >= 0.0 || accept_draw < std::exp(log_alpha)) {
+      cur = std::move(next);
+      ++accepted;
+      global_scale_abs_u_accepted_ += std::abs(u);
+    }
+  }
+  if (accepted == 0) { return; }
+
+  // Scaling is monotonic, so only rounding can put times out of order.  In that case the batch is abandoned.
+  auto s = std::exp(cur.log_scale);
+  for (const auto& node : index_order_traversal(tree_)) {
+    const auto& n = tree_.at(node);
+    if (n.parent == k_no_node) { continue; }
+    auto t_parent = scaled(tree_.at(n.parent).t, s);
+    auto t_child = n.is_tip() ? n.t : scaled(n.t, s);
+    auto ok = t_parent < t_child;
+    for (const auto& m : n.mutations) {
+      auto t_mut = scaled(m.t, s);
+      ok = ok && t_parent <= t_mut && t_mut <= t_child;
+    }
+    if (not ok) { return; }
+  }
+  for (const auto& node : index_order_traversal(tree_)) {
+    auto& n = tree_.at(node);
+    if (not n.is_tip()) { n.t = scaled(n.t, s); }
+    for (auto& m : n.mutations) { m.t = scaled(m.t, s); }
+  }
+  global_scale_accepted_ += accepted;
+  set_mu(original_mu / s);
+  pop_model_ = cur.pop_model;
+  coalescent_prior_.pop_model_changed(pop_model_);
+  invalidate_derived_quantities();
+  validate_derived_quantities();
+  repartition();
+}
+
 auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_move_result {
   if (not std::isfinite(u)) {
     throw std::invalid_argument("The log scale of the joint time-scale move must be finite");
@@ -2022,10 +2189,26 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
     const auto& exp_pop_model = static_cast<const Exp_pop_model&>(raw_pop_model);
     new_g = scale_g ? exp_pop_model.growth_rate() / s : exp_pop_model.growth_rate();
   }
+  auto log_jacobian_gamma = 0.0;
   auto new_gamma = std::vector<double>{};
   if (not is_exp) {
     new_gamma = static_cast<const Skygrid_pop_model&>(raw_pop_model).gamma();
-    for (auto& value : new_gamma) { value += u; }
+    const auto& skygrid = static_cast<const Skygrid_pop_model&>(raw_pop_model);
+    if (global_scale_refits_skygrid_ && skygrid.type() == Skygrid_pop_model::Type::k_staircase) {
+      auto events = coalescent_event_times_of(tree_);
+      auto old_fit = Skygrid_refit{events, skygrid, skygrid_tau_};
+      for (auto& t : events.coalescence_times) { t = scaled(t); }
+      auto new_fit = Skygrid_refit{events, skygrid, skygrid_tau_};
+      if (not (old_fit.valid() && new_fit.valid())) {
+        ++global_scale_proposed_;
+        result.log_alpha = -std::numeric_limits<double>::infinity();
+        return result;
+      }
+      new_gamma = new_fit.restore(old_fit.standardize(new_gamma));
+      log_jacobian_gamma = old_fit.log_det_l() - new_fit.log_det_l();
+    } else {
+      for (auto& value : new_gamma) { value += u; }
+    }
   }
   ++global_scale_proposed_;
   // A Skygrid curve outside the representable range is outside the support of the Skygrid moves
@@ -2076,6 +2259,7 @@ auto Run::global_scale_move_with(double u, double accept_draw) -> Global_scale_m
   result.log_jacobian = one_sample_time
       ? static_cast<double>(powers_of_s + n_mutations) * u
       : static_cast<double>(powers_of_s) * u + sum_log_branch_ratios;
+  result.log_jacobian += log_jacobian_gamma;
 
   auto snapshot = tree_;
   for (const auto& node : index_order_traversal(tree_)) {
@@ -2389,6 +2573,21 @@ auto Run::set_marginal_node_time_weight(double weight) -> void {
         weight));
   }
   marginal_node_time_weight_ = weight;
+}
+
+auto Run::set_local_move_mix(const Local_move_mix& val) -> void {
+  for (auto weight : {val.inner_node_displace, val.tip_displace, val.branch_reform, val.subtree_slide, val.spr1}) {
+    if (not (std::isfinite(weight) && weight > 0.0)) {
+      throw std::invalid_argument("The weights of the local moves should be positive");
+    }
+  }
+  if (not (val.spr1_wide_fraction >= 0.0 && val.spr1_wide_fraction <= 1.0)) {
+    throw std::invalid_argument("The fraction of wide SPR moves should be between 0 and 1");
+  }
+  if (val.spr1_wide_max_muts < 1) {
+    throw std::invalid_argument("The reach of wide SPR moves should be at least 1 mutation");
+  }
+  local_move_mix_ = val;
 }
 
 auto Run::set_ratio_move_weight(double weight) -> void {

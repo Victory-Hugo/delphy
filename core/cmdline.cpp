@@ -340,6 +340,18 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "with the change that imposes on the coalescent log prior of the current state.  That change is "
        "not part of any Metropolis-Hastings ratio.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-local-move-weights",
+       "[Very Advanced] Relative weights of the local moves, as five positive numbers separated by commas: inner-node "
+       "displacement, tip displacement, branch reform, subtree slide and SPR.",
+       cxxopts::value<std::string>()->default_value("7.5,7.5,15,1,1"))
+      ("v0-spr-wide-fraction",
+       "[Very Advanced] Fraction of the SPR moves that consider attachment points further than 1 mutation away from "
+       "the current one.  Every such move scans the tree twice, which dominates the cost of the SPR moves.",
+       cxxopts::value<double>()->default_value("0.01"))
+      ("v0-spr-wide-max-muts",
+       "[Very Advanced] How many mutations away from the current attachment point those SPR moves may look; 0 for no "
+       "limit.",
+       cxxopts::value<int>()->default_value("0"))
       ("v0-skip-fixed-tip-moves",
        "Leave the tip-date move out of the local move mix in every part of the tree whose tips all have a "
        "fixed sampling date (identical lower and upper date bound), where that move cannot change the "
@@ -463,6 +475,25 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        cxxopts::value<double>()->default_value("0.2"))
       ("v0-global-scale-moves-per-global-move",
        "[--v0-global-scale-move] Number of joint time-scale proposals in every global step.  Default 1.",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-global-scale-batch",
+       "[--v0-global-scale-move, experimental] Carry out the joint time-scale moves of a global step on the "
+       "coalescence times alone and change the tree once at the end; the transitions are the same, only faster.  Takes "
+       "effect with a Skygrid model, a sampled mutation rate, --v0-exact-coalescent-correction and a single "
+       "sample date.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-substitution-moves-every",
+       "[Very Advanced] Update the substitution model and the site rates in only one of every so many global steps.  "
+       "Default 1.",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-global-scale-refit-skygrid",
+       "[--v0-global-scale-move, experimental] The joint time-scale move also carries the staircase Skygrid "
+       "curve over to the scaled genealogy, by refitting it; otherwise it only shifts the knot values.  See "
+       "doc/extended/global_scale_move.md.  Default: off.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-global-scale-sweeps",
+       "[--v0-global-scale-move, experimental] How many times every global step alternates the Skygrid moves with "
+       "--v0-global-scale-moves-per-global-move joint time-scale proposals.  Default 1.",
        cxxopts::value<int>()->default_value("1"))
       ("v0-ratio-root-move",
        "[--v0-human-mode only, experimental] The ratio form of the joint time-scale move, in place of "
@@ -964,6 +995,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-exact-coalescent-correction", "v0-threshold-partition",
                                "v0-threshold-partition-params", "v0-global-scale-move", "v0-global-scale-window",
                                "v0-global-scale-moves-per-global-move",
+                               "v0-global-scale-batch", "v0-global-scale-sweeps",
+                               "v0-global-scale-refit-skygrid",
                                "v0-history-gibbs", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
                                "v0-site-history-refreshes", "v0-site-history-refresh-mode",
                                "v0-site-history-refresh-weights", "v0-site-history-refresh-uniform-fraction",
@@ -1605,6 +1638,39 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       }
       run->set_pop_moves_per_global_move(pop_moves);
       run->set_skip_fixed_tip_moves(opts["v0-skip-fixed-tip-moves"].as<bool>());
+
+      try {
+        run->set_evo_moves_every(opts["v0-substitution-moves-every"].as<int>());
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-substitution-moves-every: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+
+      auto mix = Local_move_mix{};
+      auto weights = std::vector<double>{};
+      for (auto field : absl::StrSplit(opts["v0-local-move-weights"].as<std::string>(), ',')) {
+        auto weight = 0.0;
+        if (not absl::SimpleAtod(field, &weight)) { weights.clear(); break; }
+        weights.push_back(weight);
+      }
+      if (std::ssize(weights) != 5) {
+        std::cerr << "ERROR: --v0-local-move-weights needs five numbers separated by commas\n";
+        std::exit(EXIT_FAILURE);
+      }
+      mix.inner_node_displace = weights[0];
+      mix.tip_displace = weights[1];
+      mix.branch_reform = weights[2];
+      mix.subtree_slide = weights[3];
+      mix.spr1 = weights[4];
+      mix.spr1_wide_fraction = opts["v0-spr-wide-fraction"].as<double>();
+      auto wide_max_muts = opts["v0-spr-wide-max-muts"].as<int>();
+      if (wide_max_muts != 0) { mix.spr1_wide_max_muts = wide_max_muts; }
+      try {
+        run->set_local_move_mix(mix);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
       run->set_root_displace_scale_factor(root_factor);
       if (opts.count("v0-local-moves-per-node-per-global-move") > 0) {
         run->set_local_moves_per_global_move(per_node * static_cast<int>(std::ssize(run->tree())));
@@ -2548,6 +2614,9 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       try {
         run->set_global_scale_move_window(opts["v0-global-scale-window"].as<double>());
         run->set_global_scale_moves_per_global_move(opts["v0-global-scale-moves-per-global-move"].as<int>());
+        run->set_global_scale_batched(opts["v0-global-scale-batch"].as<bool>());
+        run->set_global_scale_refits_skygrid(opts["v0-global-scale-refit-skygrid"].as<bool>());
+        run->set_scale_sweeps_per_global_move(opts["v0-global-scale-sweeps"].as<int>());
         run->set_global_scale_move_enabled(true);
       } catch (const std::invalid_argument& e) {
         std::cerr << "ERROR: --v0-global-scale-move: " << e.what() << "\n";

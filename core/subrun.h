@@ -143,6 +143,23 @@ struct Ratio_move_result {
   double log_alpha = 0.0;
 };
 
+// How often each local move is proposed.  None of these depend on the state of the chain, so any mix with positive
+// weights leaves the target distribution unchanged.
+struct Local_move_mix {
+  double inner_node_displace = 7.5;
+  double tip_displace = 7.5;
+  double branch_reform = 15.0;
+  double subtree_slide = 1.0;
+  double spr1 = 1.0;
+
+  // A fraction `spr1_wide_fraction` of the SPR moves studies every region within `spr1_wide_max_muts` mutations of
+  // the old attachment point; the others study those within 1 mutation.
+  double spr1_wide_fraction = 0.01;
+  int spr1_wide_max_muts = std::numeric_limits<int>::max();
+
+  auto operator==(const Local_move_mix& that) const -> bool = default;
+};
+
 class Subrun {
  public:
   Subrun(absl::BitGenRef bitgen, Phylo_tree tree, bool includes_run_root, Global_evo_model evo);
@@ -181,6 +198,10 @@ class Subrun {
   // random stream beyond the choice of the tip: it is the identity kernel.
   auto skip_fixed_tip_moves() const -> bool { return skip_fixed_tip_moves_; }
   auto set_skip_fixed_tip_moves(bool val) -> void { skip_fixed_tip_moves_ = val; }
+
+  // Mix of the local moves; see Local_move_mix.
+  auto local_move_mix() const -> const Local_move_mix& { return local_move_mix_; }
+  auto set_local_move_mix(const Local_move_mix& val) -> void { local_move_mix_ = val; }
   // Multiplies the width of the Gaussian proposal for the time of the root of the whole tree.
   auto root_displace_scale_factor() const -> double { return root_displace_scale_factor_; }
   auto set_root_displace_scale_factor(double val) -> void { root_displace_scale_factor_ = val; }
@@ -323,6 +344,7 @@ class Subrun {
   bool only_displacing_inner_nodes_ = false;
   bool topology_moves_enabled_ = true;
   bool skip_fixed_tip_moves_ = false;
+  Local_move_mix local_move_mix_{};
   double root_displace_scale_factor_ = 1.0;
   double history_gibbs_weight_ = 0.0;
   int history_gibbs_sites_per_move_ = 1;

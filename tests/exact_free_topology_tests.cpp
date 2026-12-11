@@ -1906,6 +1906,8 @@ struct Scale_case {
   bool threshold = false;
   bool smoothness_and_barrier = false;         // Skygrid with the smoothness sampled and the low-population barrier on
   Run::Global_scale_anchors anchors = Run::Global_scale_anchors::youngest_sample;
+  bool refit = false;                          // the joint time-scale move refits the Skygrid curve
+  bool batched = false;                        // ... and runs on the event times alone
   bool scale_move = true;                      // propose the joint time-scale move between batches
   double local_ratio_weight = 0.0;             // weight of the local ratio move in the batches
   bool local_ratio_anchor_calibrated = false;
@@ -2041,6 +2043,9 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
     }
 
     run->set_global_scale_anchors(sc.anchors);
+    run->set_global_scale_refits_skygrid(sc.refit);
+    run->set_global_scale_batched(sc.batched);
+    run->set_global_scale_move_window(0.3);
     run->set_ratio_move_weight(sc.local_ratio_weight);
     run->set_ratio_move_anchor_calibrated(sc.local_ratio_anchor_calibrated);
     run->set_node_hmc_trajectories(sc.node_hmc);
@@ -2069,6 +2074,14 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
         continue;
       }
       run->do_mcmc_steps(c.batch);
+      if (sc.batched) {
+        CHECK(run->can_batch_scale_moves());
+        auto old_proposed = run->global_scale_moves_proposed(), old_accepted = run->global_scale_moves_accepted();
+        run->batched_scale_moves(4);
+        proposed += run->global_scale_moves_proposed() - old_proposed;
+        accepted += run->global_scale_moves_accepted() - old_accepted;
+        continue;
+      }
       for (auto k = 0; k != (sc.scale_move ? 4 : 0); ++k) {
         auto u = 0.6 * uniform(g) - 0.3;
         auto n_internal = 0, n_mutations = 0;
@@ -2157,6 +2170,28 @@ TEST(Global_scale_move_stationarity, dated_log_linear_skygrid) {
 TEST(Global_scale_move_stationarity, dated_skygrid_with_sampled_smoothness_and_barrier) {
   check_scale_stationarity("dated, staircase, smoothness sampled, barrier",
                            {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true}, 407);
+}
+
+TEST(Global_scale_move_stationarity, dated_staircase_skygrid_refitted) {
+  check_scale_stationarity("dated, staircase, refitted",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .refit = true}, 421);
+}
+
+TEST(Global_scale_move_stationarity, dated_skygrid_refitted_with_sampled_smoothness_and_barrier) {
+  check_scale_stationarity("dated, staircase, smoothness sampled, barrier, refitted",
+                           {.tips = dated_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true,
+                            .refit = true}, 422);
+}
+
+TEST(Global_scale_move_stationarity, one_date_skygrid_batched) {
+  check_scale_stationarity("one date, staircase, batched",
+                           {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .batched = true}, 423);
+}
+
+TEST(Global_scale_move_stationarity, one_date_skygrid_refitted_and_batched_with_smoothness_and_barrier) {
+  check_scale_stationarity("one date, staircase, smoothness sampled, barrier, refitted, batched",
+                           {.tips = one_date_tips(), .skygrid_x = staircase_knots(), .smoothness_and_barrier = true,
+                            .refit = true, .batched = true}, 424);
 }
 
 TEST(Global_scale_move_stationarity, dated_exponential_with_calibrations) {

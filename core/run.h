@@ -112,6 +112,10 @@ class Run {
   // Opt-in efficiency settings of the local moves; the defaults reproduce the historical behaviour.
   auto skip_fixed_tip_moves() const -> bool { return skip_fixed_tip_moves_; }
   auto set_skip_fixed_tip_moves(bool val) -> void { skip_fixed_tip_moves_ = val; }
+
+  // Mix of the local moves
+  auto local_move_mix() const -> const Local_move_mix& { return local_move_mix_; }
+  auto set_local_move_mix(const Local_move_mix& val) -> void;
   // Number of (population size, growth rate) move pairs made in every global step of an exponential
   // population model; the historical value is 50.
   auto pop_moves_per_global_move() const -> int { return pop_moves_per_global_move_; }
@@ -247,6 +251,21 @@ class Run {
 
   auto global_scale_move_enabled() const -> bool { return global_scale_move_enabled_; }
   auto set_global_scale_move_enabled(bool enabled) -> void;
+  // Opt-in: carry out the joint time-scale moves of a global step on the coalescence times alone, where possible, and
+  // change the tree once at the end; see `batched_scale_moves`
+  auto global_scale_batched() const -> bool { return global_scale_batched_; }
+  auto set_global_scale_batched(bool enabled) -> void { global_scale_batched_ = enabled; }
+  auto can_batch_scale_moves() const -> bool;
+  auto batched_scale_moves(int count) -> void;
+  // Opt-in: update the substitution model, alpha and nu in only one of every `count` global steps
+  auto evo_moves_every() const -> int { return evo_moves_every_; }
+  auto set_evo_moves_every(int count) -> void;
+  // Opt-in: the joint time-scale move also refits a staircase Skygrid curve to the scaled genealogy
+  auto global_scale_refits_skygrid() const -> bool { return global_scale_refits_skygrid_; }
+  auto set_global_scale_refits_skygrid(bool enabled) -> void { global_scale_refits_skygrid_ = enabled; }
+  // How many times a global step alternates the Skygrid moves with the joint time-scale moves
+  auto scale_sweeps_per_global_move() const -> int { return scale_sweeps_per_global_move_; }
+  auto set_scale_sweeps_per_global_move(int count) -> void;
   auto global_scale_move_window() const -> double { return global_scale_move_window_; }
   auto set_global_scale_move_window(double window) -> void;
   // Number of proposals made in each global step
@@ -779,6 +798,7 @@ class Run {
   bool coal_prior_trace_retargets_ = false;
   double coal_prior_fixed_t_step_ = 0.0;
   bool skip_fixed_tip_moves_ = false;
+  Local_move_mix local_move_mix_{};
   int pop_moves_per_global_move_ = 50;
   bool fast_global_step_ = false;
   double root_displace_scale_factor_ = 1.0;
@@ -888,6 +908,11 @@ class Run {
   bool exact_coalescent_correction_ = false;
   bool global_scale_move_enabled_ = false;
   Global_scale_anchors global_scale_anchors_ = Global_scale_anchors::youngest_sample;
+  bool global_scale_batched_ = false;
+  int evo_moves_every_ = 1;
+  int64_t num_global_steps_ = 0;
+  bool global_scale_refits_skygrid_ = false;
+  int scale_sweeps_per_global_move_ = 1;
   double global_scale_move_window_ = 0.1;
   int global_scale_moves_per_global_move_ = 1;
   double history_gibbs_weight_ = 0.0;
@@ -1028,6 +1053,7 @@ class Run {
   auto pop_growth_rate_move() -> void;
   auto fast_exp_pop_moves() -> void;
   auto global_scale_move() -> void;
+  auto skygrid_moves() -> void;
   auto node_hmc_move() -> void;
   auto site_history_refresh_moves() -> void;
   auto check_global_scale_move_supported() const -> void;

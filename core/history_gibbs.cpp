@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 
@@ -467,7 +468,10 @@ auto plan_site_history_refresh(
   auto missing = Node_vector<char>(num_nodes, 0);
   auto transition = Node_vector<Seq_matrix<double>>(num_nodes);
   old_state[tree.root] = calc_root_site_state(tree, l);
+  auto order = std::vector<Node_index>{};
+  order.reserve(num_nodes);
   for (const auto& node : pre_order_traversal(tree)) {
+    order.push_back(node);
     if (node != tree.root) {
       auto parent = tree.at(node).parent;
       if (missing[parent] || tree.at(node).missations.contains(l)) {
@@ -481,7 +485,7 @@ auto plan_site_history_refresh(
   }
 
   auto partial = Node_vector<Seq_vector<double>>(num_nodes, Seq_vector<double>{1.0});
-  for (const auto& node : post_order_traversal(tree)) {
+  for (auto node : order | std::views::reverse) {
     if (missing[node]) { continue; }
     if (tree.at(node).is_tip()) {
       for (auto s : k_all_real_seq_letters) { partial[node][s] = (s == old_state[node]) ? 1.0 : 0.0; }
@@ -522,7 +526,7 @@ auto plan_site_history_refresh(
   result.root_state_changed = (new_state[tree.root] != old_state[tree.root]);
   if (result.root_state_changed) { ++result.num_states_changed; }
 
-  for (const auto& node : pre_order_traversal(tree)) {
+  for (auto node : order) {
     if (missing[node]) { continue; }
     for (auto C : tree.at(node).children) {
       if (missing[C]) {
