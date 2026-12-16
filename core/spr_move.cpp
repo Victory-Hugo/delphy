@@ -1,5 +1,8 @@
 #include "spr_move.h"
 
+#include <cmath>
+#include <stdexcept>
+
 #include "distributions.h"
 #include "phylo_tree_calc.h"
 #include "tree_editing.h"
@@ -1172,6 +1175,15 @@ auto sample_mutational_history(
 
   auto result = Scratch_vector<Mutation>{};
 
+  auto muT = mu * T;
+  if (not (T >= 0 && mu >= 0 && std::isfinite(muT))) {
+    throw std::domain_error("JC paths require non-negative finite duration and rate");
+  }
+  if (muT == 0) {
+    if (not deltas.empty()) { throw std::domain_error("Unequal endpoints at zero JC distance"); }
+    return result;
+  }
+
   // For sites with deltas, sample CTMC trajectories starting with `from` state with at least one mutation
   // until we get a trajectory with state `to` at the end.  This is equivalent to doing straight rejection
   // sampling over unconstrained trajectories, but skipping quickly over all proposed trajectories with 0 mutations.
@@ -1268,52 +1280,28 @@ auto sample_mutational_history(
   // have explicit deltas, which we treated above.  Equivalently, if we ever stop at a site that has an explicit delta,
   // we immediately skip it.
   //
-  // NOTE: The geometric skip uses log_one_minus_p_tricky = log(p_0 / (1 - p_1)) = -muT - log1p(-p_1).
-  // For tiny mu*T (say < 1e-8), both terms evaluate to approximately -muT and cancel catastrophically,
-  // giving log_one_minus_p_tricky = 0 instead of the correct -(mu*T)^2/2.  This led to an infinite loop
-  // (see plans/2026-03-25-01-fix-sample-mutational-history-infinite-loop.md).  Two defenses are in place:
-  // 1. A Taylor expansion (-0.5 * muT * muT) is used when muT < 1e-4 to avoid the cancellation.
-  // 2. When L * muT^2 < 2e-6, the expected number of 2+-mutation sites is negligible and the entire
-  //    no-delta loop is skipped by setting l = L.
-
-  auto muT = mu * T;
-  auto p_0 = std::exp(-muT);
-  auto p_1 = muT * p_0;
-  //auto p_tricky               = (1 - p_0 - p_1) /          (1-p_1);
-  //auto one_minus_p_tricky     =      p_0        /          (1-p_1);
-  //auto log_one_minus_p_tricky = std::log(p_0)   - std::log1p(-p_1);
-  auto log_one_minus_p_tricky = (muT < 1e-4)
-      ? -0.5 * muT * muT
-      : -muT - std::log1p(-p_1);
+  // -log(p_*) = log(1 + expm1(x) - x). Sum the small numerator
+  // directly to avoid cancellation, including when x is below one ulp of 1.
+  auto skip_rate = 0.0;
+  if (muT < 0.01) {
+    auto term = 0.5 * muT * muT;
+    auto sum = term;
+    for (auto k = 3; term > sum * std::numeric_limits<double>::epsilon(); ++k) {
+      term *= muT / k;
+      sum += term;
+    }
+    skip_rate = std::log1p(sum);
+  } else {
+    skip_rate = muT + std::log1p(-muT * std::exp(-muT));
+  }
 
   auto l = 0;
-  if (L * muT * muT < 2e-6) {
-    // The expected number of no-delta sites with 2+-mutation trajectories
-    // is L*(mu*T)^2/2.  When this is negligible, set l to L so the
-    // while (l < L) loop below is skipped entirely.
-    l = L;
-  }
-  while (l < L) {
-    // We really want to do `delta = std::geometric_distribution{p_tricky}(bitgen); l += delta`, but since
-    // p_tricky is very small, the sample drawn might be large enough to overflow integers.
-    //
-    // So we break down the sampling of delta into an exponential sample followed by flooring, and exit early
-    // if the result of the exponential implies that delta >= L.
-    //
-    // Concretely, if u ~ Expo(-ln(1-p)), then floor(u) ~ Geo(p).  So if u >= L, then we can do an early exit
-    auto u = std::exponential_distribution{-log_one_minus_p_tricky}(bitgen);
-    if (!(u >= 0 && u < L)) {
-      // Normally, u >= L means we skip past all remaining sites.
-      // But u can also be negative, infinite, or NaN if log_one_minus_p_tricky
-      // is corrupted by floating-point cancellation (e.g., cancellation to 0
-      // gives exponential_distribution{-0.0}, which returns -inf).
-      // In all such cases, we should exit the loop.
-      break;
-    }
-    l += static_cast<int>(std::floor(u));  // safe: u is in [0, L), so floor(u) is in [0, L-1]
-    if (l >= L) {
-      break;
-    }
+  while (l < L && skip_rate > 0) {
+    // Compare before division to avoid both overflow and an out-of-range integer conversion.
+    auto wait = -std::log1p(-lower_tail_uniform(bitgen));
+    if (wait >= (L - l) * skip_rate) { break; }
+    l += static_cast<int>(wait / skip_rate);
+    if (l >= L) { break; }
 
     if (deltas.contains(l)) {
       // Would have filtered afterwards
