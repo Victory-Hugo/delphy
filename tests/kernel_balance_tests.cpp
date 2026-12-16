@@ -14,6 +14,7 @@
 #include "ctpl_stl.h"
 
 #include "ctmc_bridge.h"
+#include "distributions.h"
 #include "run.h"
 #include "spr_move.h"
 
@@ -267,6 +268,26 @@ struct First_uniform {
   static constexpr auto max() -> result_type { return UINT64_MAX; }
   auto operator()() -> result_type { return ++calls == 1 ? first : tail(); }
 };
+
+// With mean 0.99, P(K > 10 | K >= 1) exceeds 1e-8. Force a
+// tail trajectory without needing hundreds of millions of draws.
+TEST(Kernel_balance, truncated_poisson_has_no_fixed_upper_cap) {
+  struct Tail {
+    using result_type = uint64_t;
+    int draws = 0;
+    bool upper = true;
+    static constexpr auto min() -> result_type { return 0; }
+    static constexpr auto max() -> result_type { return UINT64_MAX; }
+    auto operator()() -> result_type {
+      if (++draws <= 10) { return upper ? UINT64_MAX - (uint64_t{1} << 30) : (uint64_t{1} << 30); }
+      return draws == 11 ? (uint64_t{1} << 63) : (uint64_t{1} << 60);
+    }
+  };
+  auto rng = Tail{};
+  auto dist = K_truncated_poisson_distribution{0.99, 1};
+  auto lower = Tail{0, false};
+  EXPECT_GT(std::max(dist(rng), dist(lower)), 10);
+}
 
 auto jc() -> Seq_matrix<double> {
   auto q = Seq_matrix<double>{};
