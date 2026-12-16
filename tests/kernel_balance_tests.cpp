@@ -27,6 +27,7 @@
 #include "phylo_tree_calc.h"
 #include "run.h"
 #include "spr_move.h"
+#include "spr_trace.h"
 
 namespace delphy {
 
@@ -627,6 +628,93 @@ auto audit_state(Run& run, bool multi, bool narrow = false) -> double {
     EXPECT_NEAR(part.log_augmented_coalescent_prior(), part.calc_cur_log_augmented_coalescent_prior(), 1e-8);
   }
   return std::abs(run.log_posterior() - target);
+}
+
+TEST(Spr_trace_test, predicts_real_edits_including_root_and_missing_tips) {
+  auto masks = [](const Phylo_tree& tree) {
+    auto tips = std::array<uint64_t, 7>{};
+    for (auto v : post_order_traversal(tree)) {
+      const auto& n = tree.at(v);
+      tips[v] = n.is_tip() ? uint64_t{1} << v : tips[n.left_child()] | tips[n.right_child()];
+    }
+    return tips;
+  };
+  for (auto [x, d, time] : std::vector<std::tuple<int, int, double>>{
+           {0, 1, -0.75}, {0, 6, -4.0}, {0, 2, -0.6}, {4, 2, -1.5}, {2, 4, -1.5}}) {
+    auto scope = Local_arena_scope{};
+    auto tree = example();
+    auto original = tree;
+    auto before = masks(tree);
+    auto backbone = before;
+    auto p = tree.at(x).parent;
+    for (auto& b : backbone) { b &= ~before[x]; }
+    backbone[p] = 0;
+    auto evo = model();
+    auto cum = calc_cum_Q_l_for_sequence(tree.ref_sequence, evo);
+    auto lambda = calc_lambda_i(tree, evo, cum);
+    auto missing_at = calc_num_sites_missing_at_every_node(tree);
+    auto move = Spr_move{tree, 0.25, true, evo, lambda, cum, missing_at};
+    auto graft = move.analyze_graft(x);
+    move.peel_graft(graft);
+    move.move(x, d, time);
+    auto actual = masks(tree);
+    auto has = [](const auto& a, uint64_t c) { return c != 0 && std::ranges::find(a, c) != a.end(); };
+    for (auto c = uint64_t{1}; c <= 15; ++c) {
+      EXPECT_EQ(predict_spr_clade({c}, {before[x]}, {backbone[d]}, has(before, c),
+                                  has(backbone, c), has(backbone, c ^ before[x])), has(actual, c));
+    }
+    for (auto tip = 0; tip < 4; ++tip) {
+      for (auto l = 0; l < tree.num_sites(); ++l) {
+        EXPECT_EQ(missing(tree, tip, l), missing(original, tip, l));
+      }
+    }
+  }
+}
+
+TEST(Spr_trace_test, rejects_ambiguous_membership_and_existing_directory) {
+  auto path = std::filesystem::temp_directory_path() / "spr-trace-invalid";
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  auto cfg = path / "sets";
+  for (auto line : {"pair track 0 unknown", "pair track 0 s1 s1", "pair edge 1 s1 s2",
+                    "pair track -1 s1", "a track 1 s0 s1\nb track 1 s1 s0", "a track 0 s1 s2"}) {
+    std::ofstream{cfg} << line << '\n';
+    EXPECT_THROW(Spr_trace(example(), cfg.string(), path.string()), std::invalid_argument);
+  }
+  std::filesystem::remove_all(path);
+}
+
+TEST(Spr_trace_test, paired_search_preserves_calibrated_batches) {
+  auto path = std::filesystem::temp_directory_path() / "spr-trace-calibrated";
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  auto cfg = path / "sets";
+  std::ofstream{cfg} << "pair track 1 s0 s1\nother track 1 s1 s2\na edge 1 s0\nb edge 1 s2\nz edge 1 s7\n";
+  auto pool = ctpl::thread_pool{1};
+  auto yes = 0, no = 0;
+  for (auto seed = 1u; seed <= 48; ++seed) {
+    auto scope = Local_arena_scope{};
+    auto a = batch_run(pool, seed, false);
+    auto b = batch_run(pool, seed, false);
+    auto dir = path / std::to_string(seed);
+    b->set_spr_trace(std::make_shared<Spr_trace>(b->tree(), cfg.string(), dir.string()));
+    for (auto* r : {a.get(), b.get()}) {
+      r->set_local_move_mix({.spr1 = 24.0, .spr1_wide_fraction = 0.5});
+      Kernel_test_peer::start_batch(*r);
+      Kernel_test_peer::batch(*r, 100);
+    }
+    compare_tree(a->tree(), b->tree());
+    EXPECT_EQ(a->log_posterior(), b->log_posterior());
+    EXPECT_EQ(a->calibration_nodes(), b->calibration_nodes());
+    EXPECT_EQ(a->exact_coalescent_batches_accepted(), b->exact_coalescent_batches_accepted());
+    if (a->exact_coalescent_batches_accepted() > 0) { ++yes; } else { ++no; }
+    auto input = std::ifstream{dir / "search.tsv"};
+    auto header = std::string{}, first = std::string{};
+    EXPECT_TRUE(std::getline(input, header) && std::getline(input, first));
+    EXPECT_TRUE(std::filesystem::file_size(dir / "spr.bin") > 0);
+    EXPECT_LT(audit_state(*b, false), 1e-8);
+  }
+  EXPECT_GT(yes, 0);
+  EXPECT_GT(no, 0);
+  std::filesystem::remove_all(path);
 }
 
 TEST(Kernel_balance, corrected_batch) {
