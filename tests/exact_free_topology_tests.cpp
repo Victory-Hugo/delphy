@@ -1181,7 +1181,8 @@ TEST(Exact_threshold_partition_test, free_topologies_on_several_parts_are_accept
   {  // accepted in either order; `reassemble` checks after every batch that the partition is the one drawn
     auto run = make_run(pool, tree, 7, c);
     EXPECT_TRUE(run->exact_coalescent_correction());
-    EXPECT_NO_THROW(run->do_mcmc_steps(60 * 40));
+    // Include enough batches to exercise rejections even with sparse mutations.
+    EXPECT_NO_THROW(run->do_mcmc_steps(60 * 200));
     EXPECT_GT(run->threshold_partitions_drawn(), 30);
     EXPECT_GT(run->threshold_partition_parts_drawn(), 2 * run->threshold_partitions_drawn());
     auto blocked = int64_t{0};
@@ -1245,7 +1246,8 @@ TEST(Exact_threshold_partition_test, the_coalescent_term_stays_exact_through_par
       return calc_exact_coalescent_log_prior(coalescent_event_times_of(r.tree()), r.pop_model());
     };
     auto topologies = std::map<std::string, int>{};
-    for (auto i = 0; i != 120; ++i) {
+    // Retain the topology coverage check across changes in random-number consumption.
+    for (auto i = 0; i != 480; ++i) {
       run->do_mcmc_steps(c.batch);
       ++topologies[topology_signature(run->tree())];
       ASSERT_NEAR(run->log_coalescent_prior(), exact(*run), 1e-8) << "batch " << i;
