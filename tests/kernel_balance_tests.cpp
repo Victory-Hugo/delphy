@@ -24,6 +24,7 @@
 #include "ctmc_bridge.h"
 #include "distributions.h"
 #include "history_gibbs.h"
+#include "phylo_tree_calc.h"
 #include "run.h"
 #include "spr_move.h"
 
@@ -348,6 +349,35 @@ auto jc() -> Seq_matrix<double> {
     for (auto b : k_all_real_seq_letters) { q[a][b] = a == b ? -1.0 : 1.0 / 3; }
   }
   return q;
+}
+
+TEST(Kernel_balance, integrated_jc_history_scores) {
+  auto evo = make_single_partition_global_evo_model(1);
+  evo.nu_l = {1.0};
+  evo.partition_evo_model[0] = {.mu = 1.0, .pi_a = {0.25, 0.25, 0.25, 0.25}, .q_ab = jc()};
+  for (auto u : {0.0, 5e-17, 1e-12, 1e-8, 8e-5, 0.0014142, 0.0014143, 0.002}) {
+    auto tree = example(2);
+    tree.ref_sequence = {A};
+    tree.at_root().t = -0.5 * u;
+    tree.at(0).mutations.clear();
+    auto score = [&]() {
+      auto cum = calc_cum_Q_l_for_sequence(tree.ref_sequence, evo);
+      auto lambda = calc_lambda_i(tree, evo, cum);
+      auto masks = calc_num_sites_missing_at_every_node(tree);
+      auto spr = Spr_move{tree, 1.0, true, evo, lambda, cum, masks};
+      return std::exp(spr.analyze_graft(0).log_alpha_mut);
+    };
+    auto p0 = std::exp(-u) / (1 + 0.75 * std::expm1(-4 * u / 3));
+    auto empty = score();
+    EXPECT_NEAR(empty, p0, 5e-16);
+    if (u == 0) { continue; }
+    tree.at(0).mutations = {{A, 0, C, -0.4 * u}, {C, 0, A, -0.2 * u}};
+    // Three middle states and the ordered two-time simplex on the joined path.
+    auto pair = score() * 3 * u * u / 2;
+    auto p2 = p0 * u * u / 6;
+    std::cout << "distance=" << u << " score0_error=" << empty-p0 << " score2_error=" << pair-p2 << '\n';
+    EXPECT_NEAR(pair, p2, 2e-15 * p2);
+  }
 }
 
 TEST(Kernel_balance, equal_endpoint_skip_law) {

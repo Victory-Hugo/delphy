@@ -29,5 +29,10 @@ if __name__ == "__main__":
     print("kernel", "forward", "backward", "gap", sep="\t")
     for name, u, v in zip(("A", "AB_destination", "BA_source", "scan_AB", "scan_BA", "scan_A"), f, b):
         print(name, u, v, u-v, sep="\t")
+    # The other scheduled moves either stay put or change a continuous
+    # node time. Their density on this off-diagonal fixed-time slice is zero.
+    for name, total in (("default", 32), ("skip_fixed_tips", 24.5)):
+        for key, j in (("AB", 3), ("BA", 4), ("A", 5)):
+            print(name+"_"+key, 15*f[j]/total, 15*b[j]/total, 15*(f[j]-b[j])/total, sep="\t")
     assert abs(f[3]-b[4]) < 1e-13 and abs(f[4]-b[3]) < 1e-13
     assert abs(f[3]-b[3]) > .01 and f[5] == b[5]
