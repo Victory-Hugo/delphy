@@ -365,3 +365,42 @@ assessment (posterior correctness, identifiability, numerical risks, open limita
 performance only, with hardware and data context; (6) handover: commit SHA, artifacts, blockers and
 the entry conditions for the next task.  If correctness is unresolved, stop and document it; never
 hide failing tests, invent benchmarks, or claim unverified features are production-ready.
+
+## General Bayesian phylogenetics extension
+
+In the S6 extension workspace, apply the project rules in the parent AGENTS.md together
+with the rules above. Keep all upstream rules and report any conflict before continuing.
+The following supplement also applies outside human-uniparental branches.
+
+* The inference engine and interfaces must be independent of species and genomic region.
+  Treat mtDNA and chrY as validation examples. Retain existing pathogen workflows.
+  Prioritize statistical correctness, reproducibility, compatibility, performance and
+  interface completeness in that order.
+* Read the project and repository guides, CLAUDE.md, CONTRIBUTING.md, INSTALL.md and
+  the assigned task before editing. Record branch, SHA, worktree state, toolchain and
+  baseline results. Trace the executed paths and registered tests. Check the CLI and
+  internal implementations before adding functionality, including Skygrid, MCC and tMRCA.
+* Keep EMAT, explicit histories, incremental likelihoods, mutation-guided topology
+  proposals and Run/Subrun. Validate the shared-tree assumption and flag possible
+  recombination. Distinguish tree parts from site partitions. Evaluate site models,
+  relative rates and calibrations in the same posterior. Test reassembly and resume.
+  Separate sampling measurement uncertainty, independent age evidence and internal
+  calibrations. Never use post hoc time scaling as calibration.
+* Do not hard-code biological assumptions. Validate observation semantics, copy number,
+  heterogeneity, structural variation, recurrent events and uncertain calls. Reject or
+  explicitly mask unsupported states. Check deep times, calendar boundaries, finite
+  precision, initialization and coalescent approximations before changing constants.
+* Evaluate existing tuning first. New operators require explicit authorization, target
+  validation and measured ESS per unit cost. Compare to the original implementation on
+  the same hardware, recording tips, length, events, threads, runtime, RSS and baseline.
+  Scale from small cases through 1000, 10000 and 50000 tips only where authorized and
+  feasible. Do not claim untested scales. Stop and record unresolved correctness issues.
+* Follow the parent workspace rules for local storage (including temporary files),
+  remote computation, notifications and data return. Respect task-specific limits.
+  Work from the rewritten fork/main or fork/release/delphy-extended-v0.1.0-alpha.1.
+  Never publish or merge pre-rewrite worktrees. Locate rewritten commits by title.
+  Do not include co-author trailers or tool attribution in commits or PRs.
+* Keep frozen protocols and failure records intact. Follow the assigned roadmap stage
+  and stopping point. Task 3.1 remains scientifically open. Gate final integration on
+  scientific acceptance of the required modules. Optional models need not block a
+  validated minimal fixed-topology release.
