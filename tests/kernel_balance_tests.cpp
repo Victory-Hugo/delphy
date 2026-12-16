@@ -219,13 +219,19 @@ auto history(const Phylo_tree& t, Node_index x, double rate) -> double {
 
 auto compare_reverse(bool study) -> void {
   auto pool = ctpl::thread_pool{1};
-  auto hits = std::array<int, 3>{};
-  auto worst = std::array<double, 3>{};
+  auto hits = std::array<int, 4>{};
+  auto worst = std::array<double, 4>{};
   auto forward = 0.0;
   auto g_error = 0.0;
   for (auto seed = 1u; seed <= 800; ++seed) {
     auto scope = Local_arena_scope{};
-    auto run = delphy::Run{pool, std::mt19937{seed}, seed, example(), 1.0};
+    auto input = example();
+    if (seed % 2 == 0) {
+      // Site 3 is known only below tip 0. An inner move can then change the root too.
+      input.at(1).missations = {{Missation{1, C}, Missation{3, T}}, input.ref_sequence};
+      input.at(5).missations = {{Missation{3, T}}, input.ref_sequence};
+    }
+    auto run = delphy::Run{pool, std::mt19937{seed}, seed, input, 1.0};
     auto& part = run.subruns_for_testing().front();
     part.set_evo(model());
     part.set_t_max_tip(0);
@@ -247,6 +253,7 @@ auto compare_reverse(bool study) -> void {
     if (i != 2 && std::abs(mu - reverse) < 1e-8) { continue; }
     if (i == 2 && old.at(old.at(r.x).parent).sibling_of(r.x) ==
         now.at(now.at(r.x).parent).sibling_of(r.x)) { continue; }
+    if (i == 2 && std::abs(mu - reverse) > 1e-8) { i = 3; }
     assert_phylo_tree_integrity(now, true);
     auto ref = history(old, r.x, reverse);
     worst[i] = std::max(worst[i], std::abs(ref - r.reverse));
@@ -258,7 +265,7 @@ auto compare_reverse(bool study) -> void {
                 << " scored=" << r.reverse << " reference=" << ref << '\n';
     }
   }
-  for (auto i = 0; i < 3; ++i) {
+  for (auto i = 0; i < 4; ++i) {
     std::cout << "case=" << i << " n=" << hits[i] << " max_reverse_error=" << worst[i] << '\n';
     EXPECT_GT(hits[i], 0);
     EXPECT_LT(worst[i], 1e-10);
