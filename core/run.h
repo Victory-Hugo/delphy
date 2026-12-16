@@ -849,6 +849,8 @@ class Run {
   auto set_paranoid(bool paranoid) -> void { paranoid_ = paranoid; }
 
  private:
+  friend struct Kernel_test_peer;
+
   ctpl::thread_pool* thread_pool_;
   std::mt19937 bitgen_;
   uint32_t prng_seed_;

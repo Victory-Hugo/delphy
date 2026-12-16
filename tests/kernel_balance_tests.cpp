@@ -6,11 +6,15 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <ranges>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "absl/random/distributions.h"
 #include "ctpl_stl.h"
 
 #include "ctmc_bridge.h"
@@ -44,6 +48,31 @@ struct Kernel_test_peer {
         part.spr_move_core(x, {tree.at_root().sibling_of(x), tree.at_root().t}, 1.0);
       }
     }
+  }
+
+  static auto start_batch(Run& run) -> void {
+    run.repartition();
+    run.run_global_moves();
+    run.push_global_params_to_subruns();
+    run.validate_derived_quantities();
+  }
+
+  static auto batch(Run& run, int count) -> void { run.run_corrected_local_batch(count); }
+
+  static auto candidate(Run& twin, int count) -> double {
+    twin.run_local_moves(count);
+    twin.reassemble();
+    twin.validate_derived_quantities();
+    return absl::Uniform(twin.bitgen_, 0.0, 1.0);
+  }
+
+  static auto cuts(const Run& run) -> std::vector<int> {
+    auto result = std::vector<int>{};
+    for (const auto& p : run.tree_partition_.parts()) {
+      if (&p != &run.tree_partition_.parts()[run.tree_partition_.root_part_index()]) { result.push_back(p.info().cut_point); }
+    }
+    std::ranges::sort(result);
+    return result;
   }
 
   static auto weights(Ctmc_bridge_sampler& sampler, double t) -> std::vector<double> {
@@ -387,6 +416,241 @@ TEST(Kernel_balance, short_uniformization) {
   auto actual = cycle.calc_transition_prob(A, T, u);
   std::cout << "cycle=" << actual << " ref=" << ref << '\n';
   EXPECT_NEAR(actual, ref, 1e-12 * ref);
+}
+
+
+constexpr auto pop = 5.0;
+constexpr auto width = 4.0;
+
+auto batch_run(ctpl::thread_pool& pool, unsigned seed, bool multi, bool narrow = false) -> std::unique_ptr<Run> {
+  auto tree = example(8);
+  // Leave two singletons in the root part so a regraft can create a new cut.
+  tree.at(11).children = {6, 10};
+  tree.at(13).children = {7, 11};
+  tree.at(7).parent = 13;
+  tree.at(10).parent = 11;
+  assert_phylo_tree_integrity(tree, true);
+  auto run = std::make_unique<Run>(pool, std::mt19937{seed}, seed, tree, width);
+  run->set_pop_model(std::make_shared<Exp_pop_model>(0, pop, 0, 1));
+  run->set_final_pop_size_move_enabled(false);
+  run->set_pop_growth_rate_move_enabled(false);
+  run->set_mu(0.05);
+  run->set_mu_move_enabled(false);
+  run->set_alpha_move_enabled(false);
+  run->set_coal_prior_fixed_t_step(width);
+  run->set_site_history_refreshes_per_global_move(18);
+  run->set_site_history_refresh_parallel(true);
+  run->set_local_move_mix({.spr1 = 24.0, .spr1_wide_fraction = 1.0});
+  run->set_topology_moves_enabled(true);
+  if (multi) {
+    run->set_num_parts(2);
+    run->set_threshold_partition_params(0.5, 0.5, 4, 0);
+    run->set_threshold_partitioning(true);
+  }
+  auto config = std::stringstream{};
+  config << "version 1\ncalibration root\n taxa all\n age_units years_bp\n age_reference_year 2020\n"
+         << " distribution uniform\n"
+         << (narrow ? " youngest 0.01917808\n oldest 0.01917809\n" : " youngest 0\n oldest 2\n")
+         << "end\ncalibration pair\n taxa s0 s1\n age_units years_bp\n age_reference_year 2020\n"
+         << " distribution uniform\n youngest 0\n oldest 3\nend\n";
+  run->set_calibrations(read_calibration_config(config));
+  run->set_exact_coalescent_correction(true);
+  return run;
+}
+
+// Integrate the Kingman hazard exactly over event gaps or over cells of the
+// specified width using the independently integrated mean lineage count.
+auto coal(const Phylo_tree& t, bool cells) -> double {
+  auto ages = std::vector<double>{};
+  for (const auto& v : index_order_traversal(t)) {
+    if (t.at(v).is_inner_node()) { ages.push_back(-t.at(v).t); }
+  }
+  std::ranges::sort(ages);
+  auto result = -std::ssize(ages) * std::log(pop);
+  auto area = [&](double k, double h) { return h * k * (k - 1) / (2 * pop); };
+  if (cells) {
+    for (auto lo = 0.0; lo < ages.back(); lo += width) {
+      auto k = 1.0;
+      for (auto a : ages) { k += std::clamp((a - lo) / width, 0.0, 1.0); }
+      result -= area(k, width);
+    }
+  } else {
+    auto k = std::ssize(ages) + 1;
+    auto last = 0.0;
+    for (auto a : ages) {
+      result -= area(k--, a - last);
+      last = a;
+    }
+  }
+  return result;
+}
+
+auto sequence_density(const Phylo_tree& t, const Global_evo_model& e) -> double {
+  auto g = 0.0;
+  for (auto l = 0; l < t.num_sites(); ++l) {
+    auto rate = e.mu_l(l) * e.nu_l[l];
+    if (missing(t, t.root, l)) { continue; }
+    g += std::log(e.pi_l_a(l, base(t, t.root, l)));
+    for (auto v : index_order_traversal(t)) {
+      if (v == t.root || missing(t, v, l)) { continue; }
+      auto parent = t.at(v).parent;
+      auto a = base(t, parent, l);
+      auto time = t.at(parent).t;
+      for (const auto& m : t.at(v).mutations) {
+        if (m.site != l) { continue; }
+        EXPECT_EQ(a, m.from);
+        g += (m.t - time) * rate * e.q_l_ab(l, a, a) + std::log(rate * e.q_l_ab(l, a, m.to));
+        time = m.t;
+        a = m.to;
+      }
+      g += (t.at(v).t - time) * rate * e.q_l_ab(l, a, a);
+    }
+  }
+  return g;
+}
+
+auto compare_tree(const Phylo_tree& actual, const Phylo_tree& expected) -> void {
+  ASSERT_EQ(actual.root, expected.root);
+  ASSERT_EQ(actual.ref_sequence, expected.ref_sequence);
+  for (auto i : index_order_traversal(actual)) {
+    const auto& a = actual.at(i);
+    const auto& b = expected.at(i);
+    EXPECT_EQ(a.parent, b.parent);
+    EXPECT_EQ(a.children, b.children);
+    EXPECT_EQ(a.t, b.t);
+    EXPECT_EQ(a.mutations, b.mutations);
+    EXPECT_EQ(a.missations, b.missations);
+    EXPECT_EQ(a.missations.from_states, b.missations.from_states);
+    EXPECT_EQ(a.name, b.name);
+  }
+}
+
+auto audit_state(Run& run, bool multi, bool narrow = false) -> double {
+  const auto& t = run.tree();
+  assert_phylo_tree_integrity(t, true);
+  auto original = example(8);
+  for (auto i = 0; i != 8; ++i) {
+    for (auto l = 0; l != t.num_sites(); ++l) {
+      EXPECT_EQ(missing(t, i, l), missing(original, i, l));
+      if (not missing(t, i, l)) { EXPECT_EQ(base(t, i, l), base(original, i, l)); }
+    }
+  }
+  EXPECT_EQ(t.at(0).parent, t.at(1).parent);
+  EXPECT_EQ(run.calibration_nodes(), (std::vector<int>{t.root, t.at(0).parent}));
+  auto prior = -std::log(narrow ? 0.01917809 - 0.01917808 : 2.0) - std::log(3.0);
+  EXPECT_NEAR(run.log_calibration_prior(), prior, 1e-10);
+  EXPECT_NEAR(run.log_calibration_prior_from_parts(), prior, 1e-10);
+  auto cuts = std::vector<int>{};
+  if (multi) {
+    for (auto i : index_order_traversal(t)) {
+      const auto& p = t.at(i);
+      if (p.is_inner_node() && t.at(p.left_child()).is_tip() && t.at(p.right_child()).is_tip()) {
+        cuts.push_back(i);
+      }
+    }
+  }
+  EXPECT_EQ(Kernel_test_peer::cuts(run), cuts);
+  EXPECT_EQ(run.num_muts(), run.calc_cur_num_muts());
+  EXPECT_EQ(run.num_muts_ab(), run.calc_cur_num_muts_ab());
+  EXPECT_EQ(run.state_frequencies_of_ref_sequence(), run.calc_cur_state_frequencies_of_ref_sequence());
+  auto g = sequence_density(t, run.evo());
+  auto exact = coal(t, false);
+  auto cell = coal(t, true);
+  auto target = g + exact + prior + run.calc_cur_log_other_priors();
+  EXPECT_NEAR(run.log_G(), g, 1e-9);
+  EXPECT_NEAR(run.log_coalescent_prior(), exact, 1e-9);
+  EXPECT_NEAR(run.calc_cur_log_coalescent_prior(), cell, 1e-9);
+  EXPECT_NEAR(run.log_posterior(), target, 1e-9);
+  for (const auto& part : run.subruns()) {
+    auto lambda = part.calc_cur_lambda_i(part.calc_cur_ref_cum_Q_l());
+    EXPECT_EQ(part.num_sites_missing_at_every_node(), part.calc_cur_num_sites_missing_at_every_node());
+    for (auto i : index_order_traversal(part.tree())) { EXPECT_NEAR(lambda[i], part.lambda_i()[i], 1e-9); }
+    EXPECT_NEAR(part.log_augmented_coalescent_prior(), part.calc_cur_log_augmented_coalescent_prior(), 1e-8);
+  }
+  return std::abs(run.log_posterior() - target);
+}
+
+TEST(Kernel_balance, corrected_batch) {
+  auto pool = ctpl::thread_pool{2};
+  for (auto multi : {false, true}) {
+    auto accepted = 0, rejected = 0, blocked = 0, rollback_changes = 0;
+    auto local_yes = 0, local_no = 0;
+    auto worst = 0.0, ratio_error = 0.0;
+    for (auto seed = 1u; seed <= 96; ++seed) {
+      SCOPED_TRACE(seed);
+      auto scope = Local_arena_scope{};
+      auto run = batch_run(pool, seed, multi);
+      auto twin = batch_run(pool, seed, multi);
+      auto initial = run->tree();
+      for (auto* r : {run.get(), twin.get()}) { Kernel_test_peer::start_batch(*r); }
+      auto snapshot = run->tree();
+      compare_tree(snapshot, twin->tree());
+      auto changed = snapshot.ref_sequence != initial.ref_sequence;
+      for (auto i : index_order_traversal(snapshot)) {
+        changed |= snapshot.at(i).mutations != initial.at(i).mutations;
+      }
+      auto u = Kernel_test_peer::candidate(*twin, 60);
+      const auto& proposed = twin->tree();
+      auto d = coal(proposed, false) - coal(proposed, true) - coal(snapshot, false) + coal(snapshot, true);
+      ratio_error = std::max(ratio_error, std::abs(d - twin->log_coal_exact_delta() + run->log_coal_exact_delta()));
+      auto keep = std::log(u) < d;
+      Kernel_test_peer::batch(*run, 60);
+      ASSERT_EQ(run->exact_coalescent_batches_proposed(), 1);
+      ASSERT_EQ(run->exact_coalescent_batches_accepted(), keep);
+      compare_tree(run->tree(), keep ? proposed : snapshot);
+      if (keep) { ++accepted; }
+      else {
+        ++rejected;
+        if (changed && snapshot.at_root().t != proposed.at_root().t) { ++rollback_changes; }
+      }
+      for (const auto& c : run->move_counts()) {
+        local_yes += c.accepted;
+        local_no += c.proposed - c.accepted - c.blocked_by_partition;
+        blocked += c.blocked_by_partition;
+      }
+      worst = std::max(worst, audit_state(*run, multi));
+      if (HasFailure()) { return; }
+    }
+    std::cout << "multi=" << multi << " outer_yes=" << accepted << " outer_no=" << rejected
+              << " retained_refresh_on_rejection=" << rollback_changes << " blocked=" << blocked
+              << " local_yes=" << local_yes << " other_local_no=" << local_no
+              << " posterior_error=" << worst << " ratio_error=" << ratio_error << '\n';
+    EXPECT_GT(accepted, 0);
+    EXPECT_GT(rejected, 0);
+    EXPECT_GT(rollback_changes, 0);
+    EXPECT_GT(local_yes, 0);
+    EXPECT_GT(local_no, 0);
+    EXPECT_LT(ratio_error, 1e-9);
+    if (multi) { EXPECT_GT(blocked, 0); }
+  }
+}
+
+TEST(Kernel_balance, hard_age_rejection) {
+  auto pool = ctpl::thread_pool{1};
+  auto forced = 0;
+  for (auto seed = 1u; seed <= 128; ++seed) {
+    auto scope = Local_arena_scope{};
+    auto hard = batch_run(pool, seed, false, true);
+    auto wide = batch_run(pool, seed, false);
+    for (auto* r : {hard.get(), wide.get()}) {
+      r->set_only_displacing_inner_nodes(true);
+      Kernel_test_peer::start_batch(*r);
+    }
+    auto snapshot = hard->tree();
+    compare_tree(snapshot, wide->tree());
+    Kernel_test_peer::candidate(*wide, 1);
+    auto age = -wide->tree().at_root().t / 365;
+    if (0.01917808 <= age && age <= 0.01917809) { continue; }
+    ++forced;
+    Kernel_test_peer::batch(*hard, 1);
+    EXPECT_EQ(hard->move_counts()[0].accepted, 0);
+    EXPECT_EQ(hard->exact_coalescent_batches_accepted(), 1);
+    compare_tree(hard->tree(), snapshot);
+    audit_state(*hard, false, true);
+    if (HasFailure()) { return; }
+  }
+  std::cout << "paired hard-age rejections=" << forced << '\n';
+  EXPECT_GT(forced, 0);
 }
 
 }  // namespace
