@@ -30,8 +30,8 @@ struct Ctmc_bridge_event {
 //
 // after which the k intermediate states are a discrete-time Markov bridge of R and the k jump times
 // are the order statistics of k independent uniforms on the interval.  Removing the self-jumps of R
-// leaves a path drawn exactly from P(H | X(0) = a, X(tau) = b, Q); no approximation and no
-// truncation of the distribution of K is involved.
+// gives the conditioned CTMC law. Numerically the Poisson series uses a
+// relative tail bound of 1e-13, subject to floating-point range and rounding.
 //
 // The sampler is built once per rate matrix and then used at many durations and rate scales: the
 // path of a site whose effective rate matrix is `rate_scale * rate_ab` over a branch of duration `T`
@@ -83,7 +83,7 @@ class Ctmc_bridge_sampler {
   friend struct Kernel_test_peer;
 
   // Fills `weights_` with w_k = Pois(k; tau) (R^k)_ab for k = 0, 1, ... up to the point where the
-  // remaining Poisson mass has underflowed, and returns sum_k w_k, which is [exp(Q tau)]_ab.
+  // remaining Poisson mass is negligible relative to the sum, and returns sum_k w_k, which is [exp(Q tau)]_ab.
   auto build_jump_weights(Real_seq_letter a, Real_seq_letter b, double tau) -> double;
 
   Seq_matrix<double> rate_ab_;

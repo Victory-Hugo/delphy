@@ -8,6 +8,8 @@
 #include "absl/random/distributions.h"
 #include "absl/strings/str_format.h"
 
+#include "distributions.h"
+
 namespace delphy {
 
 namespace {
@@ -22,6 +24,15 @@ constexpr auto k_rate_matrix_tolerance = 1e-9;
 // mass divided by the transition probability, which this test holds below the relative tolerance
 // rather than at a fixed index.
 constexpr auto k_series_relative_tolerance = 1e-13;
+
+// All reachable pairs in a four-state chain have a path of length at most
+// three. Retain those terms even for tiny positive durations. Subtracting
+// a floating cumulative probability from one is not a valid upper bound.
+auto poisson_tail_small(int k, double mean, double mass, double value) -> bool {
+  if (k < 3 || k < mean) { return false; }
+  auto ratio = mean / (k + 1);
+  return mass * ratio / (1 - ratio) <= k_series_relative_tolerance * value;
+}
 
 }  // namespace
 
@@ -109,11 +120,9 @@ auto Ctmc_bridge_sampler::calc_transition_probs(double tau) const -> Seq_matrix<
   auto by_recurrence = omega_tau < 500.0;
   auto log_omega_tau = by_recurrence ? 0.0 : std::log(omega_tau);
   auto p_k = by_recurrence ? std::exp(-omega_tau) : 0.0;
-  auto poisson_mass = 0.0;
   for (auto k = 0; k <= k_max_jumps; ++k) {
     if (k > 0) { p_k *= omega_tau / k; }
     if (not by_recurrence) { p_k = std::exp(-omega_tau + k * log_omega_tau - std::lgamma(k + 1.0)); }
-    poisson_mass += p_k;
     const auto& power = k < std::ssize(r_powers_) ? r_powers_[k] : next_power;
     auto min_accum = std::numeric_limits<double>::infinity();
     for (auto a : k_all_real_seq_letters) {
@@ -122,13 +131,7 @@ auto Ctmc_bridge_sampler::calc_transition_probs(double tau) const -> Seq_matrix<
         min_accum = std::min(min_accum, accum[a][b]);
       }
     }
-    // The terms left out are below a geometric series in omega_tau / (k + 1); the mass not yet seen is a bound as well,
-    // but rounding keeps it from ever getting very small
-    auto ratio = omega_tau / (k + 1);
-    auto tail_bound = std::max(0.0, 1.0 - poisson_mass);
-    if (ratio < 1.0) { tail_bound = std::min(tail_bound, p_k * ratio / (1.0 - ratio)); }
-    if (k >= omega_tau
-        && (p_k == 0.0 || tail_bound == 0.0 || tail_bound <= k_series_relative_tolerance * min_accum)) {
+    if (poisson_tail_small(k, omega_tau, p_k, min_accum)) {
       return accum;
     }
     if (k + 1 >= std::ssize(r_powers_)) { next_power = multiply(power, r_ab_); }
@@ -159,22 +162,14 @@ auto Ctmc_bridge_sampler::build_jump_weights(Real_seq_letter a, Real_seq_letter 
   auto by_recurrence = omega_tau < 500.0;
   auto log_omega_tau = by_recurrence ? 0.0 : std::log(omega_tau);
   auto p_k = by_recurrence ? std::exp(-omega_tau) : 0.0;
-  auto poisson_mass = 0.0;
   auto total = 0.0;
   for (auto k = 0; k <= k_max_jumps; ++k) {
     if (k > 0) { p_k *= omega_tau / k; }
     if (not by_recurrence) { p_k = std::exp(-omega_tau + k * log_omega_tau - std::lgamma(k + 1.0)); }
-    poisson_mass += p_k;
     auto w_k = p_k * row[b];
     weights_.push_back(w_k);
     total += w_k;
-    // The terms left out are below a geometric series in omega_tau / (k + 1); the mass not yet seen is a bound as well,
-    // but rounding keeps it from ever getting very small
-    auto ratio = omega_tau / (k + 1);
-    auto tail_bound = std::max(0.0, 1.0 - poisson_mass);
-    if (ratio < 1.0) { tail_bound = std::min(tail_bound, p_k * ratio / (1.0 - ratio)); }
-    if (k >= omega_tau
-        && (p_k == 0.0 || tail_bound == 0.0 || tail_bound <= k_series_relative_tolerance * total)) {
+    if (poisson_tail_small(k, omega_tau, p_k, total)) {
       return total;
     }
     auto next = Seq_vector<double>{0.0};
@@ -229,21 +224,18 @@ auto Ctmc_bridge_sampler::sample(
 
   // Draw K from the normalized weights.  Normalizing by the computed sum rather than by a separately
   // computed [exp(Q tau)]_ab keeps the draw consistent with the weights to the last bit.
-  auto target = absl::Uniform(absl::IntervalOpenOpen, bitgen, 0.0, total);
-  auto num_jumps = -1;
+  // Visit the rare multiple-jump terms before the dominant zero-jump
+  // mass. The latter can already round to the entire sum.
+  auto target = lower_tail_uniform(bitgen) * total;
+  auto num_jumps = static_cast<int>(std::ssize(weights_)) - 1;
   auto cumulative = 0.0;
-  for (auto k = 0; k != std::ssize(weights_); ++k) {
-    cumulative += weights_[k];
-    if (cumulative >= target) {
-      num_jumps = k;
-      break;
-    }
+  for (; num_jumps > 0; --num_jumps) {
+    cumulative += weights_[num_jumps];
+    if (cumulative > 0 && cumulative >= target) { break; }
   }
-  if (num_jumps < 0) {
-    // Rounding can leave the cumulative sum just below `target`.  The leftover belongs to the
-    // largest index that carries weight.
-    num_jumps = static_cast<int>(std::ssize(weights_)) - 1;
-    while (num_jumps > 0 && weights_[num_jumps] == 0.0) { --num_jumps; }
+  if (num_jumps == 0 && weights_.front() == 0) {
+    // The two accumulation orders need not round in the same direction.
+    while (weights_[num_jumps] == 0) { ++num_jumps; }
   }
 
   if (num_jumps == 0) {
