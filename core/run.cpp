@@ -16,6 +16,7 @@
 #include "phylo_tree_calc.h"
 #include "dates.h"
 #include "skygrid_refit.h"
+#include "spr_trace.h"
 
 #include "safe_gamma_math.h"
 
@@ -1413,6 +1414,11 @@ auto Run::set_local_moves_per_global_move(int local_moves_per_global_move) -> vo
 // (tree, mutation histories, missations) is restored from the snapshot, the derived quantities are recomputed and the
 // subruns are rebuilt from the restored tree; the random number generators are not restored.
 auto Run::run_corrected_local_batch(int count) -> void {
+  if (spr_trace_) {
+    CHECK_EQ(std::ssize(subruns_), 1);
+    spr_trace_->begin(tree_, subruns_.front().tree(), step_);
+    subruns_.front().set_spr_trace(spr_trace_.get());
+  }
   validate_derived_quantities();
   auto delta_before = log_coal_exact_correction_;
   // The batch never changes the reference sequence of `tree_` (see `reassemble`), so the snapshot leaves it out
@@ -1421,13 +1427,16 @@ auto Run::run_corrected_local_batch(int count) -> void {
   tree_.ref_sequence = std::move(ref_sequence);
 
   run_local_moves(count);
+  if (spr_trace_) { subruns_.front().set_spr_trace(nullptr); }
   reassemble();
+  if (spr_trace_) { spr_trace_->reassembled(tree_); }
   validate_derived_quantities();  // recomputes the cell prior and delta of the proposed genealogy
 
   auto log_ratio = log_coal_exact_correction_ - delta_before;
   ++exact_batches_proposed_;
   if (log_ratio >= 0.0 || absl::Uniform(bitgen_, 0.0, 1.0) < std::exp(log_ratio)) {
     ++exact_batches_accepted_;
+    if (spr_trace_) { spr_trace_->finish(tree_, step_ + count, true, log_ratio); }
     return;
   }
 
@@ -1436,6 +1445,7 @@ auto Run::run_corrected_local_batch(int count) -> void {
   ++ref_version_;
   invalidate_derived_quantities();
   repartition();
+  if (spr_trace_) { spr_trace_->finish(tree_, step_ + count, false, log_ratio); }
 }
 
 // The local moves of a batch are shared out in proportion to the part sizes, a function of the partition alone, so

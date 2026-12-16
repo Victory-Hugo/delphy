@@ -6,6 +6,7 @@
 #include <random>
 #include <stdexcept>
 #include <typeinfo>
+#include <utility>
 
 #include "ctpl_stl.h"
 
@@ -150,6 +151,7 @@ class Run {
   // Mix of the local moves
   auto local_move_mix() const -> const Local_move_mix& { return local_move_mix_; }
   auto set_local_move_mix(const Local_move_mix& val) -> void;
+  auto set_spr_trace(std::shared_ptr<Spr_trace> trace) -> void { spr_trace_ = std::move(trace); }
   // Number of (population size, growth rate) move pairs made in every global step of an exponential
   // population model; the historical value is 50.
   auto pop_moves_per_global_move() const -> int { return pop_moves_per_global_move_; }
@@ -850,6 +852,7 @@ class Run {
 
  private:
   friend struct Kernel_test_peer;
+  std::shared_ptr<Spr_trace> spr_trace_;
 
   ctpl::thread_pool* thread_pool_;
   std::mt19937 bitgen_;

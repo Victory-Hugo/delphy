@@ -22,6 +22,7 @@
 #include "phylo_tree.h"
 #include "phylo_tree_calc.h"
 #include "sequence_utils.h"
+#include "spr_trace.h"
 #include "utree.h"
 #include "version.h"
 
@@ -344,6 +345,10 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "[Very Advanced] Relative weights of the local moves, as five positive numbers separated by commas: inner-node "
        "displacement, tip displacement, branch reform, subtree slide and SPR.",
        cxxopts::value<std::string>()->default_value("7.5,7.5,15,1,1"))
+      ("v0-spr-trace", "Write single-part exact-batch SPR diagnostics to a new directory.",
+       cxxopts::value<std::string>())
+      ("v0-spr-targets", "Named tip sets and deterministic study strides for --v0-spr-trace.",
+       cxxopts::value<std::string>())
       ("v0-spr-wide-fraction",
        "[Very Advanced] Fraction of the SPR moves that consider attachment points further than 1 mutation away from "
        "the current one.  Every such move scans the tree twice, which dominates the cost of the SPR moves.",
@@ -2563,6 +2568,21 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       }
       std::cerr << "Exact coalescent correction: ON (whole-batch Metropolis-Hastings step on log P_exact - log P_cells; "
                 << "experimental, see doc/extended/exact_coalescent.md)\n";
+    }
+
+    if (opts.count("v0-spr-trace") || opts.count("v0-spr-targets")) {
+      try {
+        if (not opts.count("v0-spr-trace") || not opts.count("v0-spr-targets") ||
+            threads != 1 || not run->exact_coalescent_correction()) {
+          throw std::invalid_argument("Use --v0-spr-trace and --v0-spr-targets together with one thread and exact correction");
+        }
+        const auto& source = *run;
+        run->set_spr_trace(std::make_shared<Spr_trace>(
+            source.tree(), opts["v0-spr-targets"].as<std::string>(), opts["v0-spr-trace"].as<std::string>()));
+      } catch (const std::exception& e) {
+        std::cerr << "ERROR: --v0-spr-trace: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
     }
 
     auto ratio_root_move = opts["v0-ratio-root-move"].as<bool>();

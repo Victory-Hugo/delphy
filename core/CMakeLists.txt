@@ -41,6 +41,7 @@ add_library(delphy_core
   site_states_tree_prober.cpp
   spr_move.cpp
   spr_study.cpp
+  spr_trace.cpp
   subrun.cpp
   tree_editing.cpp
   tree_partitioning.cpp

@@ -7,6 +7,7 @@
 #include "phylo_tree_calc.h"
 #include "spr_move.h"
 #include "spr_study.h"
+#include "spr_trace.h"
 
 namespace delphy {
 
@@ -339,6 +340,7 @@ auto Subrun::assert_cur_tip_sequences_compatible_with_original_ones() -> void {
 }
 
 auto Subrun::mcmc_sub_iteration() -> void {
+  if (spr_trace_) { spr_trace_->next(); }
   // All moves can allocate Scratch_X containers quickly,
   // which will all be freed at the end of the move
   auto scope = Local_arena_scope{};
@@ -629,6 +631,7 @@ auto Subrun::branch_reform_move() -> void {
   if (P == tree_.root && includes_run_root_) {
     // The joint history proposal already draws times. Following it by a
     // one-sided time update would make the corrected batch non-reversible.
+    if (spr_trace_) { spr_trace_->start(tree_, X, Trace_move::root_history); }
     spr_move_core(X, {S, t_P}, 1.0);
     return;
   }
@@ -1070,7 +1073,11 @@ auto Subrun::subtree_slide_move() -> void {
 
   // 1. choose a random node avoiding root
   auto X = pick_random_node();
-  if (X == tree_.root) { return; }
+  if (spr_trace_) { spr_trace_->start(tree_, X, Trace_move::slide); }
+  if (X == tree_.root) {
+    if (spr_trace_) { spr_trace_->stop(Trace_result::picked_root); }
+    return;
+  }
 
   auto P = tree_.at(X).parent;
   auto S = tree_.at(P).sibling_of(X);  // "CiP"
@@ -1098,7 +1105,11 @@ auto Subrun::subtree_slide_move() -> void {
 
     // 3.1 if the topology will change
     if (P != tree_.root && new_P_t < tree_.at_parent_of(P).t) {
-      if (not topology_moves_enabled()) { move_blocked_ = true; return; }
+      if (not topology_moves_enabled()) {
+        if (spr_trace_) { spr_trace_->stop(Trace_result::fixed); }
+        move_blocked_ = true;
+        return;
+      }
       // find new parent
       auto GG = tree_.at(P).parent;  // new grandparent after move
       auto SS = P;                  // new sibling after move
@@ -1132,18 +1143,24 @@ auto Subrun::subtree_slide_move() -> void {
 
     // 4.0 is it a valid move?
     if (new_P_t > tree_.at(X).t) {
+      if (spr_trace_) { spr_trace_->stop(Trace_result::invalid_time); }
       return;
     }
 
     // 4.1 will the move change the topology
     if (new_P_t > tree_.at(S).t) {
-      if (not topology_moves_enabled()) { move_blocked_ = true; return; }
+      if (not topology_moves_enabled()) {
+        if (spr_trace_) { spr_trace_->stop(Trace_result::fixed); }
+        move_blocked_ = true;
+        return;
+      }
 
       auto branches = Scratch_vector<Node_index>{};
       enumerate_descendant_branches_straddling(tree_, P, new_P_t, X, std::back_inserter(branches));
 
       // if no valid destinations then return a failure
       if (branches.empty()) {
+        if (spr_trace_) { spr_trace_->stop(Trace_result::no_edge); }
         return;
       }
 
@@ -1235,7 +1252,13 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   do {
     X = pick_random_node();
   } while (tree_.root == X);
-  if (lambda_i_.at(X) == 0.0) return;  // All sites missing at X => SPR study undefined
+  if (spr_trace_) {
+    spr_trace_->start(tree_, X, chooser < local_move_mix_.spr1_wide_fraction ? Trace_move::wide : Trace_move::narrow);
+  }
+  if (lambda_i_.at(X) == 0.0) {
+    if (spr_trace_) { spr_trace_->stop(Trace_result::missing); }
+    return;
+  }
   auto t_X = tree_.at(X).t;
   auto P = tree_.at(X).parent;
   auto old_t_P = tree_.at(P).t;
@@ -1245,6 +1268,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   auto pruning_changes_root = P == tree_.root;
   
   if (pruning_changes_root && not includes_run_root_) {
+    if (spr_trace_) { spr_trace_->stop(Trace_result::root_forbidden); }
     // This move would change the root, and we can't do that here
     return;
   }
@@ -1267,11 +1291,19 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   auto old_deltas_P_to_X = spr.summarize_closed_mutations(old_graft);
   auto missing_at_X = reconstruct_missing_sites_at(tree_, X);
 
+  auto paired = spr_trace_ && spr_trace_->paired();
+  auto initial = std::optional<Site_deltas>{};
+  if (paired) { initial.emplace(old_deltas_P_to_X); }
+  auto start = paired ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto pre_builder = Spr_study_builder{tree_, X, t_X, missing_at_X};
   pre_builder.max_muts_from_start = limit; // Stop when crossing over more than 1 mutation (makes move local)
   pre_builder.seed_fill_from(old_S, 0, std::move(old_deltas_P_to_X), includes_run_root_);
 
   auto pre_study = Spr_study{std::move(pre_builder), lambda_i_.at(X), annealing_factor, t_X, t_max_tip_};
+  if (paired) {
+    spr_trace_->study(pre_study, *initial, missing_at_X, includes_run_root_,
+                      local_move_mix_.spr1_wide_max_muts, nanos_since(start));
+  }
 
   
   // 2. Use SPR study to pick new nexus
@@ -1280,6 +1312,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   CHECK_NE(new_S, P);
   auto new_t_P = pre_study.pick_time_in_region(new_nexus_region, bitgen_);
   auto log_alpha_old_to_new = pre_study.log_alpha_in_region(new_nexus_region, new_t_P);
+  if (spr_trace_) { spr_trace_->selected(tree_, new_S, new_t_P, std::ssize(pre_study.candidate_regions)); }
 
   auto new_nexus_min_muts = pre_study.candidate_regions[new_nexus_region].min_muts;
   
@@ -1290,6 +1323,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   
   // Forbid zero-length branches
   if (new_t_P == t_X || new_t_P == t_new_S || new_t_P == t_new_G) {
+    if (spr_trace_) { spr_trace_->stop(Trace_result::zero_length); }
     spr.apply_graft(old_graft);
     return;
   }
@@ -1322,6 +1356,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   auto old_nexus_region = post_study.find_region(old_S, old_t_P);
   CHECK_NE(old_nexus_region, -1);
   auto log_alpha_new_to_old = post_study.log_alpha_in_region(old_nexus_region, old_t_P);
+  if (spr_trace_) { spr_trace_->reverse(post_study, old_S, old_nexus_region); }
 
 
   // 4bis. Sanity checking
@@ -1355,6 +1390,14 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   if (not partition_kept) { move_blocked_by_partition_ = true; }
   auto accept = partition_kept && std::isfinite(delta_log_calibration_prior)
       && (log_mh >= 0.0 || absl::Uniform(bitgen_, 0.0, 1.0) < std::exp(log_mh));
+  if (spr_trace_) {
+    auto nodes = std::vector<Node_index>{};
+    auto monophyly = std::isfinite(delta_log_calibration_prior) || not calibration_targets_follow_topology() ||
+        find_calibration_targets(nodes);
+    spr_trace_->decide(tree_, accept, partition_kept, monophyly, log_alpha_old_to_new, log_alpha_new_to_old,
+                       new_graft.log_alpha_mut, old_graft.log_alpha_mut, new_graft.delta_log_G, old_graft.delta_log_G,
+                       delta_log_augmented_coalescent_prior, delta_log_calibration_prior, log_mh);
+  }
 
   if (false && (pruning_changes_root || grafting_changes_root)) {
     std::cerr << absl::StreamFormat("old_t_P = %g, new_t_P = %g, accept = %s\n",
@@ -1409,6 +1452,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
     coalescent_prior_part_->coalescence_displaced(old_t_P, new_t_P);
   } else {
     spr.move(X, old_S, old_t_P);
+    if (spr_trace_) { spr_trace_->restored(tree_); }
     spr.apply_graft(old_graft);
     restore_calibration_nodes(old_calibration_nodes);
     if (not calibrations_.empty()) { refresh_calibration_counts_after_regraft(P, new_S); }
@@ -1430,8 +1474,10 @@ auto Subrun::spr_move_core(
     -> void {
 
   if (X == tree_.root) { return; }  // Really can't do this!
+  if (spr_trace_) { spr_trace_->selected(tree_, new_nexus.branch, new_nexus.t); }
   if (not includes_run_root_) {
     if (tree_.at(X).parent == tree_.root || new_nexus.branch == tree_.root) {
+      if (spr_trace_) { spr_trace_->stop(Trace_result::root_forbidden); }
       // This move would change the root, and we can't do that here
       return;
     }
@@ -1447,6 +1493,7 @@ auto Subrun::spr_move_core(
   if (new_t_P == t_X ||
       (new_t_P == tree_.at(new_nexus.branch).t) ||
       (P != tree_.root && new_t_P == tree_.at_parent_of(P).t)) {  // FIXME: This should look at G', not G!
+    if (spr_trace_) { spr_trace_->stop(Trace_result::zero_length); }
     return;
   }
 
@@ -1457,7 +1504,10 @@ auto Subrun::spr_move_core(
   auto delta_log_calibration_prior = 0.0;
   if (not targets_follow_topology) {
     delta_log_calibration_prior = calc_delta_log_calibration_prior(P, old_t_P, new_t_P);
-    if (delta_log_calibration_prior == -std::numeric_limits<double>::infinity()) { return; }
+    if (delta_log_calibration_prior == -std::numeric_limits<double>::infinity()) {
+      if (spr_trace_) { spr_trace_->stop(Trace_result::age); }
+      return;
+    }
   }
   
   auto mu_JC = lambda_i_.at(tree_.root) / (tree_.num_sites() - num_sites_missing_at_every_node_.at(tree_.root));
@@ -1496,6 +1546,16 @@ auto Subrun::spr_move_core(
   if (not partition_kept) { move_blocked_by_partition_ = true; }
   auto accept = partition_kept && std::isfinite(delta_log_calibration_prior)
       && (log_mh >= 0.0 || absl::Uniform(bitgen_, 0.0, 1.0) < std::exp(log_mh));
+  if (spr_trace_) {
+    auto nodes = std::vector<Node_index>{};
+    auto monophyly = std::isfinite(delta_log_calibration_prior) || not calibration_targets_follow_topology() ||
+        find_calibration_targets(nodes);
+    spr_trace_->decide(tree_, accept, partition_kept, monophyly,
+                       std::min(0.0, -std::log(alpha_new_to_old_over_alpha_old_to_new)),
+                       std::min(0.0, std::log(alpha_new_to_old_over_alpha_old_to_new)),
+                       new_graft.log_alpha_mut, old_graft.log_alpha_mut, new_graft.delta_log_G, old_graft.delta_log_G,
+                       delta_log_augmented_coalescent_prior, delta_log_calibration_prior, log_mh);
+  }
   
   if (accept) {
     move_accepted_ = true;
@@ -1507,6 +1567,7 @@ auto Subrun::spr_move_core(
     coalescent_prior_part_->coalescence_displaced(old_t_P, new_nexus.t);
   } else {
     spr.move(X, old_S, old_t_P);
+    if (spr_trace_) { spr_trace_->restored(tree_); }
     spr.apply_graft(old_graft);
     restore_calibration_nodes(old_calibration_nodes);
     if (targets_follow_topology) { refresh_calibration_counts_after_regraft(P, new_nexus.branch); }

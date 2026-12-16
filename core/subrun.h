@@ -23,6 +23,8 @@
 
 namespace delphy {
 
+class Spr_trace;
+
 // Largest factor by which one proposal of the marginal node-time move may change the root's depth
 // below its oldest child.  The move needs a bound because the coalescent prior is evaluated on a grid
 // that has to cover the proposed range, and an absurd proposal would allocate an absurd grid; but a
@@ -166,6 +168,7 @@ class Subrun {
   Subrun(absl::BitGenRef bitgen, Phylo_tree tree, bool includes_run_root, std::shared_ptr<const Global_evo_model> evo);
 
   auto mcmc_sub_iteration() -> void;
+  auto set_spr_trace(Spr_trace* trace) -> void { spr_trace_ = trace; }
 
   auto tree() const -> const Phylo_tree& { return tree_; }
   auto includes_run_root() const -> bool { return includes_run_root_; }
@@ -330,6 +333,7 @@ class Subrun {
   
  private:
   friend struct Kernel_test_peer;
+  Spr_trace* spr_trace_ = nullptr;
 
   absl::BitGenRef bitgen_;
   Phylo_tree tree_;
