@@ -81,6 +81,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("tables", type=Path)
     p.add_argument("out", type=Path)
+    p.add_argument("--splits", type=Path)
     a = p.parse_args()
     a.out.mkdir(exist_ok=False)
     def read(name):
@@ -95,7 +96,7 @@ def main():
              ('appendedEvents', 'Appended constant events', 1)], 'Mutation histories at the same tree states',
              '360 trees per chain, 291,900 steps apart. Dashed lines show chain means. Each column uses a common scale.', 1),
              'events')
-        save(traces(read('batch_traces'), [('clock.rate', 'Clock (10⁻⁹ / site / year)', 1e9),
+        save(traces(read('batch_traces'), [('clock.rate', 'Clock (per 10⁹ sites per yr)', 1e9),
              ('rootHeight', 'Calendar root height (kyr)', .001), ('calAge(NO)', 'NO (kyr before 2020)', .001),
              ('calAge(GT)', 'GT (kyr before 2020)', .001)], 'Clock and age trajectories',
              '2,519 logs per chain, 41,700 steps apart. Calibration ages use 365 days per year. Dashed lines show chain means.', 2),
@@ -125,6 +126,34 @@ def main():
         ax.set_title('Seed 6 minus seed 4', size=11, weight='bold', color=DARK, pad=12)
         ax.legend(ncols=3, frameon=False)
         save(fig, 'topology')
+        if a.splits:
+            columns = pd.read_table(a.splits/'binary_columns.tsv')
+            x = columns.loc[columns.s6minus4 != 0].sort_values(['s6minus4','site'], ascending=[False,True])
+            comp = pd.read_table(a.splits/'compatibility.tsv')
+            freq = comp.pivot(index='site', columns='seed', values='oneStepTrees').loc[x.site]
+            fig = frame("Which alignment columns separate seeds 6 and 4?",
+                        "Only sites with different mean Fitch scores are shown. Each cell reports the number of trees compatible with one change.", 4)
+            y = np.arange(len(x))+.5
+            ax = fig.add_axes([.12,.212,.314,.578])
+            ax.axvline(0, color='#8597A7', lw=.7)
+            ax.barh(y,x.s6minus4,height=.57,color=[RED if v > 0 else TEAL for v in x.s6minus4])
+            for h, v in zip(y,x.s6minus4):
+                ax.text(v+(.04 if v > 0 else -.04),h,f'{v:+.3f}',ha='left' if v>0 else 'right',
+                        va='center',size=9,color=DARK)
+            ax.set_yticks(y, [f'{i:,}' for i in x.site])
+            ax.set_xticks([-1, -.5, 0, .5, 1])
+            ax.set_xlim(-1.43,1.43)
+            ax.set_ylim(len(x),0)
+            ax.set_title('Mean Fitch score   /   seed 6 minus seed 4',size=11,pad=12,weight='bold',color=DARK)
+            ax.set_ylabel('Alignment column (1-based)')
+            ax.tick_params(length=0,pad=5)
+            matrix(fig.add_axes([.54,.212,.39,.578]), freq, [f'{i:,}' for i in x.site],
+                   'One-change compatibility   /   360 trees per chain', '.0f')
+            fig.text(.084,.119, 'A column is compatible if a single edge separates the two observed alleles after missing tips are ignored.',
+                     size=10,weight='bold',color=DARK)
+            fig.text(.084,.089, 'Columns with the same pattern can reflect the same split. The appended constant sites have zero Fitch cost on every tree.',
+                     size=10,color='#486178')
+            save(fig,'columns')
 
 
 if __name__ == '__main__':
