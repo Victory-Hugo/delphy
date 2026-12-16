@@ -80,6 +80,18 @@ struct Kernel_test_peer {
     return result;
   }
 
+  static auto single_spr_decision(Run& twin) -> int {
+    auto& part = twin.subruns_.front();
+    part.validate_derived_quantities();
+    part.move_accepted_ = false;
+    // Consume the random scan of mcmc_sub_iteration with unit weight on SPR.
+    (void)absl::Uniform(part.bitgen_, 0.0, 1.0);
+    auto terms = Terms{};
+    part.spr1_move(&terms);
+    if (terms.x == k_no_node) { return -1; }
+    return part.move_accepted_ ? 1 : 0;
+  }
+
   static auto weights(Ctmc_bridge_sampler& sampler, double t) -> std::vector<double> {
     auto total = sampler.build_jump_weights(Real_seq_letter::A, Real_seq_letter::A, t);
     auto result = sampler.weights_;
@@ -521,14 +533,19 @@ auto sequence_density(const Phylo_tree& t, const Global_evo_model& e) -> double 
   return g;
 }
 
-auto compare_tree(const Phylo_tree& actual, const Phylo_tree& expected) -> void {
+auto compare_tree(const Phylo_tree& actual, const Phylo_tree& expected, int* sibling_swaps = nullptr) -> void {
   ASSERT_EQ(actual.root, expected.root);
   ASSERT_EQ(actual.ref_sequence, expected.ref_sequence);
   for (auto i : index_order_traversal(actual)) {
     const auto& a = actual.at(i);
     const auto& b = expected.at(i);
     EXPECT_EQ(a.parent, b.parent);
-    EXPECT_EQ(a.children, b.children);
+    if (sibling_swaps && a.is_inner_node() && b.is_inner_node() && a.left_child() == b.right_child()) {
+      EXPECT_EQ(a.right_child(), b.left_child());
+      ++*sibling_swaps;
+    } else {
+      EXPECT_EQ(a.children, b.children);
+    }
     EXPECT_EQ(a.t, b.t);
     EXPECT_EQ(a.mutations, b.mutations);
     EXPECT_EQ(a.missations, b.missations);
@@ -635,6 +652,45 @@ TEST(Kernel_balance, corrected_batch) {
     EXPECT_LT(ratio_error, 1e-9);
     if (multi) { EXPECT_GT(blocked, 0); }
   }
+}
+
+TEST(Kernel_balance, local_metropolis_rejection_inside_batch) {
+  auto pool = ctpl::thread_pool{1};
+  auto rejected = 0, accepted = 0, sibling_swaps = 0;
+  for (auto seed = 1u; seed <= 48; ++seed) {
+    auto scope = Local_arena_scope{};
+    auto run = batch_run(pool, seed, false);
+    auto twin = batch_run(pool, seed, false);
+    for (auto* r : {run.get(), twin.get()}) {
+      r->set_calibrations({});
+      Kernel_test_peer::start_batch(*r);
+      r->subruns_for_testing().front().set_local_move_mix({0, 0, 0, 0, 1, 1});
+    }
+    auto decision = Kernel_test_peer::single_spr_decision(*twin);
+    if (decision < 0) { continue; }
+    auto snapshot = run->tree();
+    auto target = run->log_posterior();
+    Kernel_test_peer::batch(*run, 1);
+    const auto& stats = run->move_counts()[static_cast<int>(Move_kind::spr1)];
+    ASSERT_EQ(stats.proposed, 1);
+    ASSERT_EQ(stats.accepted, decision);
+    if (decision == 0) {
+      ++rejected;
+      EXPECT_EQ(run->exact_coalescent_batches_accepted(), 1);
+      // Local SPR can exchange the two siblings when undoing a regraft.
+      // Keep event order strict and count permutations of unordered children.
+      compare_tree(run->tree(), snapshot, &sibling_swaps);
+      EXPECT_NEAR(run->log_posterior(), target, 1e-9);
+      assert_phylo_tree_integrity(run->tree(), true);
+    } else {
+      ++accepted;
+    }
+    if (HasFailure()) { return; }
+  }
+  std::cout << "local MH decisions: accepted=" << accepted << " rejected=" << rejected
+            << " sibling_swaps=" << sibling_swaps << '\n';
+  EXPECT_GT(rejected, 0);
+  EXPECT_GT(accepted, 0);
 }
 
 TEST(Kernel_balance, hard_age_rejection) {
