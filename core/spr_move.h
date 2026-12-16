@@ -103,6 +103,7 @@ struct Spr_move {
   auto analyze_graft(Node_index X) const -> Spr_graft;
   auto move(Node_index X, Node_index SS, double new_t_P) -> void;
   auto propose_new_graft(Node_index X, absl::BitGenRef bitgen) const -> Spr_graft;
+  auto log_reverse_mutation_density(const Spr_graft& old_graft, const Spr_graft& candidate) const -> double;
   auto peel_graft(const Spr_graft& graft) -> void;
   auto apply_graft(const Spr_graft& graft) -> void;
 
@@ -125,6 +126,7 @@ struct Spr_move {
   double log_hastings_ratio;
 
  private:
+  auto log_mutation_density(const Spr_graft& graft, double rate) const -> double;
   auto start_graft_analysis(Node_index X) const -> Spr_graft;
   auto propose_new_graft_mutations(Spr_graft& graft, absl::BitGenRef bitgen) const -> void;
   auto finish_graft_analysis(Spr_graft& graft) const -> void;

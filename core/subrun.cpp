@@ -1298,6 +1298,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   // 3. Pre-flight SPR move
   spr.move(X, new_S, new_t_P);
   auto new_graft = spr.propose_new_graft(X, bitgen_);
+  old_graft.log_alpha_mut = spr.log_reverse_mutation_density(old_graft, new_graft);
 
   CHECK_EQ(tree_.at(X).parent, P);
 
@@ -1469,6 +1470,7 @@ auto Subrun::spr_move_core(
   spr.peel_graft(old_graft);
   spr.move(X, new_nexus.branch, new_nexus.t);
   auto new_graft = spr.propose_new_graft(X, bitgen_);
+  old_graft.log_alpha_mut = spr.log_reverse_mutation_density(old_graft, new_graft);
 
   auto old_calibration_nodes = save_calibration_nodes();
   if (targets_follow_topology) {

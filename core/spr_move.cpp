@@ -291,28 +291,57 @@ auto Spr_move::finish_rooty_graft_analysis(Spr_graft& graft) const -> void {
     graft.delta_log_G += std::log(evo->pi_l_a(m.site, m.from) / evo->pi_l_a(m.site, m.to));
   }
 
-  // Probability of choosing this particular mutational history (excluding factors common to all histories)
-  graft.log_alpha_mut = 0.0;
-  for (const auto& branch_info : graft.branch_infos) {
-    auto L = branch_info.hot_sites.num_sites();
-    auto T = branch_info.T_to_X;
-    auto M = std::ssize(branch_info.hot_muts_to_X);
+  graft.log_alpha_mut = log_mutation_density(graft, mu_proposal);
+}
 
-    graft.log_alpha_mut +=
-        -mu_proposal * L * T
-        + M * std::log(mu_proposal / 3);
-
-    if (not branch_info.is_open) {
-      auto d = std::ssize(branch_info.hot_deltas_to_X);
-      
-      auto P_AC_JC = -0.25 * std::expm1(-4./3.*mu_proposal * T);
-      auto log_P_AC_JC = std::log(P_AC_JC);
-      //auto P_AA_JC = 1.0 - 3 * P_AC_JC;
-      auto log_P_AA_JC = std::log1p(-3 * P_AC_JC);
-      
-      graft.log_alpha_mut -= (L-d)*log_P_AA_JC + d*log_P_AC_JC;
+auto Spr_move::log_mutation_density(const Spr_graft& graft, double rate) const -> double {
+  auto result = 0.0;
+  auto rooty = graft.branch_infos.front().is_open;
+  for (const auto& path : graft.branch_infos) {
+    auto L = path.hot_sites.num_sites();
+    if (not rooty && path.B == graft.X) {
+      // The first inner path may include sites missing above X. The set present
+      // at X is invariant under regrafting, even when the mask moves.
+      L = tree->num_sites() - num_sites_missing_at_every_node->at(graft.X)
+          - (path.warm_sites.num_sites() - path.hot_sites.num_sites());
+    }
+    auto u = rate * path.T_to_X;
+    result += -u * L + std::ssize(path.hot_muts_to_X) * std::log(rate / 3);
+    if (not path.is_open) {
+      auto d = std::ssize(path.hot_deltas_to_X);
+      auto p_ac = -0.25 * std::expm1(-4.0 / 3.0 * u);
+      result -= (L - d) * std::log1p(-3 * p_ac);
+      if (d > 0) { result -= d * std::log(p_ac); }
     }
   }
+  return result;
+}
+
+auto Spr_move::log_reverse_mutation_density(const Spr_graft& old_graft, const Spr_graft& candidate) const
+    -> double {
+  // A closed inner graft at both ends cannot change the root.
+  auto touches_root = [](const Spr_graft& g) {
+    return g.branch_infos.front().is_open || g.branch_infos.back().is_open;
+  };
+  if (not touches_root(old_graft) && not touches_root(candidate)) { return old_graft.log_alpha_mut; }
+
+  // The tree is peeled and already regrafted. Account for exactly the changes to
+  // the root sequence that apply_graft will make, without editing the tree.
+  auto lambda = lambda_i->at(tree->root);
+  for (const auto& path : candidate.branch_infos) {
+    if (path.is_open) {
+      lambda += path.partial_lambda_at_A - path.partial_lambda_at_X;
+    } else if (candidate.branch_infos.front().is_open) {
+      // The closed S-P-X path is oriented from S. Only its S-P prefix crosses the root.
+      for (const auto& m : path.hot_muts_to_X) {
+        if (m.t > candidate.t_P) { break; }
+        lambda += evo->mu_l(m.site) * evo->nu_l[m.site] *
+            (evo->q_l_a(m.site, m.to) - evo->q_l_a(m.site, m.from));
+      }
+    }
+  }
+  auto rate = lambda / (tree->num_sites() - num_sites_missing_at_every_node->at(tree->root));
+  return log_mutation_density(old_graft, rate);
 }
 
 auto Spr_move::peel_rooty_graft(const Spr_graft& graft) -> void {
@@ -804,35 +833,7 @@ auto Spr_move::finish_inner_graft_analysis(Spr_graft& graft) const -> void {
     }
   }
 
-  // Probability of choosing this particular mutational history (excluding factors common to all histories)
-  graft.log_alpha_mut = 0.0;
-  for (const auto& branch_info : graft.branch_infos) {
-    auto L = branch_info.hot_sites.num_sites();
-    if (branch_info.B == X) {
-      // Slight complication: we're not really sure that all the hot sites on the P->X path
-      // aren't actually missing at X.  But we can still derive the total number of hot sites on the P->X path.
-      L = (tree->num_sites() - num_sites_missing_at_every_node->at(X))  // present at X
-          - (branch_info.warm_sites.num_sites() - branch_info.hot_sites.num_sites());  // hot above P
-    }
-
-    auto T = branch_info.T_to_X;
-    auto M = std::ssize(branch_info.hot_muts_to_X);
-    
-    graft.log_alpha_mut +=
-        -mu_proposal * L * T
-        + M * std::log(mu_proposal / 3);
-
-    if (not branch_info.is_open) {
-      auto d = std::ssize(branch_info.hot_deltas_to_X);
-      
-      auto P_AC_JC = -0.25 * std::expm1(-4./3.*mu_proposal * T);
-      auto log_P_AC_JC = std::log(P_AC_JC);
-      //auto P_AA_JC = 1.0 - 3 * P_AC_JC;
-      auto log_P_AA_JC = std::log1p(-3 * P_AC_JC);
-      
-      graft.log_alpha_mut -=(L-d)*log_P_AA_JC + d*log_P_AC_JC;
-    }
-  }
+  graft.log_alpha_mut = log_mutation_density(graft, mu_proposal);
 }
 
 auto Spr_move::peel_inner_graft(const Spr_graft& graft) -> void {
