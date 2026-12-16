@@ -626,13 +626,13 @@ auto Subrun::branch_reform_move() -> void {
   auto t_X = tree_.at(X).t;
   auto t_P = tree_.at(P).t;
 
-  if (P == tree_.root) {
-    // Allow the mutations on the P-X and P-S branch to dance;
-    // the logic below would artificially only reform the mutations on the P-X branch
+  if (P == tree_.root && includes_run_root_) {
+    // The joint history proposal already draws times. Following it by a
+    // one-sided time update would make the corrected batch non-reversible.
     spr_move_core(X, {S, t_P}, 1.0);
-    //return;  // Fall through instead
+    return;
   }
-  
+
   // Proposal
   auto& old_mutations = tree_.at(X).mutations;
   auto new_mutations = randomize_branch_mutation_times(tree_, X, bitgen_);
