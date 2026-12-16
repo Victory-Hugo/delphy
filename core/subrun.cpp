@@ -1205,7 +1205,7 @@ auto Subrun::wilson_balding_move() -> void {
   spr_move_core(X, Phylo_tree_loc{SS, new_t_P}, new_range / old_range);
 }
 
-auto Subrun::spr1_move() -> void {
+auto Subrun::spr1_move(Spr_terms* terms) -> void {
   if (std::ssize(tree_) < 2) return;
 
   // An SPR move can change which node is the MRCA of a calibrated sample set.  The targets are re-identified on
@@ -1340,6 +1340,9 @@ auto Subrun::spr1_move() -> void {
   auto delta_log_augmented_coalescent_prior =
       coalescent_prior_part_->calc_delta_partial_log_prior_after_displace_coalescence(
           old_t_P, new_t_P);
+  if (terms) {
+    *terms = {X, new_graft.log_alpha_mut, old_graft.log_alpha_mut, new_graft.delta_log_G - old_graft.delta_log_G};
+  }
   auto log_mh = (new_graft.delta_log_G - new_graft.log_alpha_mut)
       - (old_graft.delta_log_G - old_graft.log_alpha_mut)
       + log_alpha_new_to_old - log_alpha_old_to_new
@@ -1421,7 +1424,8 @@ auto Subrun::spr1_move() -> void {
 auto Subrun::spr_move_core(
     Node_index X,
     Phylo_tree_loc new_nexus,
-    double alpha_new_to_old_over_alpha_old_to_new)
+    double alpha_new_to_old_over_alpha_old_to_new,
+    Spr_terms* terms)
     -> void {
 
   if (X == tree_.root) { return; }  // Really can't do this!
@@ -1476,6 +1480,9 @@ auto Subrun::spr_move_core(
   auto delta_log_augmented_coalescent_prior =
       coalescent_prior_part_->calc_delta_partial_log_prior_after_displace_coalescence(
           old_t_P, new_nexus.t);
+  if (terms) {
+    *terms = {X, new_graft.log_alpha_mut, old_graft.log_alpha_mut, new_graft.delta_log_G - old_graft.delta_log_G};
+  }
   auto log_mh = (new_graft.delta_log_G - new_graft.log_alpha_mut)
       - (old_graft.delta_log_G - old_graft.log_alpha_mut)
       + std::log(alpha_new_to_old_over_alpha_old_to_new)

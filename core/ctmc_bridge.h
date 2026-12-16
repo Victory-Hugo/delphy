@@ -80,6 +80,8 @@ class Ctmc_bridge_sampler {
   static constexpr int k_max_jumps = 1 << 22;
 
  private:
+  friend struct Kernel_test_peer;
+
   // Fills `weights_` with w_k = Pois(k; tau) (R^k)_ab for k = 0, 1, ... up to the point where the
   // remaining Poisson mass has underflowed, and returns sum_k w_k, which is [exp(Q tau)]_ab.
   auto build_jump_weights(Real_seq_letter a, Real_seq_letter b, double tau) -> double;

@@ -329,6 +329,8 @@ class Subrun {
   auto assert_cur_tip_sequences_compatible_with_original_ones() -> void;
   
  private:
+  friend struct Kernel_test_peer;
+
   absl::BitGenRef bitgen_;
   Phylo_tree tree_;
   bool includes_run_root_;
@@ -448,12 +450,19 @@ class Subrun {
   auto history_sampler() -> Site_history_sampler&;
   auto wilson_balding_move() -> void;
 
-  auto spr1_move() -> void;
+  struct Spr_terms {
+    Node_index x = k_no_node;
+    double forward = 0.0;
+    double reverse = 0.0;
+    double delta_g = 0.0;
+  };
+  auto spr1_move(Spr_terms* terms = nullptr) -> void;
 
   auto spr_move_core(
       Node_index X,
       Phylo_tree_loc new_nexus,
-      double alpha_new_to_old_over_alpha_old_to_new)
+      double alpha_new_to_old_over_alpha_old_to_new,
+      Spr_terms* terms = nullptr)
       -> void;
 };
 
