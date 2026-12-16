@@ -4,6 +4,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -12,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "absl/random/distributions.h"
@@ -19,6 +23,7 @@
 
 #include "ctmc_bridge.h"
 #include "distributions.h"
+#include "history_gibbs.h"
 #include "run.h"
 #include "spr_move.h"
 
@@ -651,6 +656,103 @@ TEST(Kernel_balance, hard_age_rejection) {
   }
   std::cout << "paired hard-age rejections=" << forced << '\n';
   EXPECT_GT(forced, 0);
+}
+
+// Track the ordered events on each branch separately. Reference differences
+// are part of the shape, but are not substitutions on the observed genealogy.
+struct Path_trace {
+  std::vector<std::tuple<Node_index, Real_seq_letter, Real_seq_letter>> shape;
+  std::vector<double> times;
+};
+
+auto trace_site(const Phylo_tree& tree, int l) -> Path_trace {
+  auto result = Path_trace{};
+  for (auto v : index_order_traversal(tree)) {
+    for (const auto& m : tree.at(v).mutations) {
+      if (m.site != l) { continue; }
+      result.shape.emplace_back(v, m.from, m.to);
+      if (v != tree.root) { result.times.push_back(m.t); }
+    }
+  }
+  return result;
+}
+
+TEST(Kernel_balance, fixed_conditional_counts) {
+  auto out = std::ofstream{};
+  if (auto file = std::getenv("DELPHY_TEST_SITE_TRACE")) {
+    ASSERT_FALSE(std::filesystem::exists(file));
+    out.open(file);
+    ASSERT_TRUE(out.is_open());
+    out << "seed\tdraw\tnet\tsumAbs";
+    for (auto l = 0; l < 6; ++l) { out << "\tn" << l << "\tdelta" << l << "\ttimeOnly" << l; }
+    out << '\n';
+  }
+  auto evo = model();
+  evo.nu_l[3] = 3.5;
+  evo.nu_l.push_back(1e-6);
+  evo.partition_for_site.push_back(0);
+  auto sampler = Site_history_sampler{evo};
+  auto sum = std::array<double, 6>{}, squares = sum;
+  for (auto seed : {17, 37, 83}) {
+    auto rng = std::mt19937_64(seed);
+    auto t = example();
+    t.ref_sequence.push_back(A);
+    const auto start = t;
+    for (auto draw = 0; draw != 10000; ++draw) {
+      auto scope = Local_arena_scope{};
+      auto old = std::array<Path_trace, 6>{};
+      auto plans = std::vector<Site_refresh_plan>{};
+      for (auto l = 0; l != 6; ++l) {
+        old[l] = trace_site(t, l);
+        plans.push_back(plan_site_history_refresh(t, l, sampler, rng));
+        EXPECT_EQ(plans.back().performed, l != 4);
+        EXPECT_EQ(plans.back().counts.num_old_events, std::ssize(old[l].times));
+      }
+      apply_site_history_refreshes(t, plans);
+      auto n = std::array<int, 6>{}, delta = n, times_only = n;
+      auto net = 0, absolute = 0;
+      for (auto l = 0; l != 6; ++l) {
+        auto current = trace_site(t, l);
+        n[l] = std::ssize(current.times);
+        ASSERT_EQ(n[l], plans[l].counts.num_new_events);
+        delta[l] = n[l] - std::ssize(old[l].times);
+        net += delta[l];
+        absolute += std::abs(delta[l]);
+        times_only[l] = current.shape == old[l].shape && current.times != old[l].times;
+        sum[l] += n[l];
+        squares[l] += n[l] * n[l];
+      }
+      if (out.is_open()) {
+        out << seed << '\t' << draw << '\t' << net << '\t' << absolute;
+        for (auto l = 0; l != 6; ++l) { out << '\t' << n[l] << '\t' << delta[l] << '\t' << times_only[l]; }
+        out << '\n';
+      }
+      if (draw % 100 == 0) {
+        assert_phylo_tree_integrity(t, true);
+        for (auto v : index_order_traversal(t)) {
+          EXPECT_EQ(t.at(v).t, start.at(v).t);
+          EXPECT_EQ(t.at(v).parent, start.at(v).parent);
+          if (not t.at(v).is_tip()) { continue; }
+          for (auto l = 0; l < 6; ++l) {
+            EXPECT_EQ(missing(t, v, l), missing(start, v, l));
+            if (not missing(t, v, l)) { EXPECT_EQ(base(t, v, l), base(start, v, l)); }
+          }
+        }
+      }
+    }
+  }
+  // Independent block matrix exponential and pruning in tools/py/mixing/conditional_counts.py.
+  constexpr auto means = std::array{3.33397511237, 1.04959973312, 2.14009473334, 14.4821395566, 0.0, 5.70985e-13};
+  constexpr auto vars = std::array{3.34888759040, 2.20630904449, 1.60642337284, 13.9814237511, 0.0, 1.14197e-12};
+  constexpr auto m4 = std::array{38.8414644194, 19.6164924857, 10.6751250252, 599.98240398, 0.0, 4.56789e-12};
+  constexpr auto n = 30000.0;
+  for (auto l = 0; l != 6; ++l) {
+    auto mean = sum[l] / n;
+    auto var = (squares[l] - sum[l] * mean) / (n - 1);
+    std::cout << "site=" << l << " mean=" << mean << " variance=" << var << '\n';
+    EXPECT_NEAR(mean, means[l], 6 * std::sqrt(vars[l] / n));
+    EXPECT_NEAR(var, vars[l], 6 * std::sqrt((m4[l] - (n - 3) / (n - 1) * vars[l] * vars[l]) / n));
+  }
 }
 
 }  // namespace
