@@ -334,6 +334,7 @@ class Subrun {
  private:
   friend class Spr_trace;
   friend struct Kernel_test_peer;
+  friend struct Spr_experiment;
   Spr_trace* spr_trace_ = nullptr;
 
   absl::BitGenRef bitgen_;

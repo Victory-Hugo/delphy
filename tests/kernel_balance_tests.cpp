@@ -683,6 +683,37 @@ TEST(Spr_trace_test, rejects_ambiguous_membership_and_existing_directory) {
   std::filesystem::remove_all(path);
 }
 
+TEST(Spr_trace_test, validates_snapshot_plan_and_refuses_reuse) {
+  auto scope = Local_arena_scope{};
+  auto path = std::filesystem::temp_directory_path() / "spr-snapshot-plan";
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  auto cfg = path / "sets";
+  auto plan = path / "plan";
+  std::ofstream{cfg} << "pair track 1 s0 s1\n";
+  auto pool = ctpl::thread_pool{1};
+  auto run = batch_run(pool, 5u, false);
+  auto i = 0;
+  for (auto line : {"", "0 s1", "-3 s1", "2 unknown", "1 s1\n1 s0", "2 s0 extra"}) {
+    auto dir = path / std::to_string(++i);
+    auto trace = Spr_trace{run->tree(), cfg.string(), dir.string()};
+    std::ofstream{plan} << line << '\n';
+    EXPECT_THROW(trace.plan_snapshots(plan.string(), dir.string()), std::invalid_argument);
+  }
+  std::ofstream{plan} << "2 s0\n4 s1\n";
+  for (auto reuse : {false, true}) {
+    auto dir = path / std::to_string(++i);
+    auto trace = Spr_trace{run->tree(), cfg.string(), dir.string()};
+    if (reuse) {
+      ASSERT_TRUE(std::filesystem::create_directory(dir / "snapshots"));
+      EXPECT_THROW(trace.plan_snapshots(plan.string(), dir.string()), std::invalid_argument);
+    } else {
+      trace.plan_snapshots(plan.string(), dir.string());
+      EXPECT_TRUE(std::filesystem::exists(dir / "snapshots" / "rates.tsv"));
+    }
+  }
+  std::filesystem::remove_all(path);
+}
+
 TEST(Spr_trace_test, paired_search_preserves_calibrated_batches) {
   auto path = std::filesystem::temp_directory_path() / "spr-trace-calibrated";
   ASSERT_TRUE(std::filesystem::create_directory(path));

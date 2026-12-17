@@ -165,6 +165,8 @@ if(NOT DEFINED EMSCRIPTEN)
   add_executable(delphy tools/delphy.cpp)
   target_include_directories(delphy PUBLIC tools)
   target_link_libraries(delphy delphy_core)
+  add_executable(delphy_spr_experiment EXCLUDE_FROM_ALL tools/delphy_spr_experiment.cpp)
+  target_link_libraries(delphy_spr_experiment delphy_core)
 
   add_executable(delphy_mcc tools/delphy_mcc.cpp)
   target_include_directories(delphy_mcc PUBLIC tools)
@@ -184,6 +186,8 @@ if(EMSCRIPTEN)
   # delphy WASM target
   add_executable(delphy tools/delphy_wasm.cpp)
   target_link_libraries(delphy delphy_core)
+  add_executable(delphy_spr_experiment EXCLUDE_FROM_ALL tools/delphy_spr_experiment.cpp)
+  target_link_libraries(delphy_spr_experiment delphy_core)
   target_link_options(delphy PRIVATE
     ${WASM_LINKER_FLAGS}
     --no-entry
