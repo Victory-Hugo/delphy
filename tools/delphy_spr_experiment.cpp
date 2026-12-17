@@ -160,12 +160,16 @@ struct Snapshot {
         in >> from >> site >> to;
         v.mutations.push_back({real_seq_letter_from_index(from), site, real_seq_letter_from_index(to), number(in)});
       }
-      for (auto j = 0; j < ni; ++j) {
+      // SPR1 stores the number of covered sites, not the number of intervals.
+      for (auto remaining = ni; remaining > 0; ) {
         tag(in, "I");
         auto l = 0, r = 0;
         in >> l >> r;
+        require(l >= 0 && r > l && r <= length && r-l <= remaining, "Invalid missing range");
+        remaining -= r-l;
         v.missations.intervals.insert({l, r});
       }
+      require(v.missations.intervals.num_sites() == ni, "Overlapping missing ranges");
       for (auto j = 0; j < nf; ++j) {
         tag(in, "F");
         auto l = 0, base = 0;
