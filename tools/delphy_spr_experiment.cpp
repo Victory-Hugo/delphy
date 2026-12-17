@@ -1,18 +1,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "absl/random/distributions.h"
+#include "absl/random/internal/generate_real.h"
 
 #include "exact_coalescent.h"
 #include "phylo_tree_calc.h"
@@ -233,6 +234,59 @@ auto draw_region(const Spr_study& study, int edge, const Mass& m, std::mt19937& 
   return last;
 }
 
+// Probe the existing ordered scan at fixed 64-bit inputs. No chain RNG is involved.
+struct Fixed_word {
+  using result_type = uint64_t;
+  uint64_t bits;
+  static constexpr auto min() -> uint64_t { return 0; }
+  static constexpr auto max() -> uint64_t { return std::numeric_limits<uint64_t>::max(); }
+  auto operator()() -> uint64_t { return bits; }
+};
+
+auto check_word_support(const Spr_study& study, int edge, std::ostream& out) -> void {
+  const auto& a = study.candidate_regions;
+  const auto n = static_cast<int>(a.size());
+  require(a.front().branch != edge && study.sum_W_over_Wmax >= 1.0, "Unexpected scan fallback");
+  // The index before the fallback to zero is nondecreasing in the input word.
+  auto index = [&](uint64_t bits) {
+    auto r = absl::random_internal::GenerateRealFromBits<double>(bits) * study.sum_W_over_Wmax;
+    require(r < study.sum_W_over_Wmax, "Uniform upper boundary");
+    for (auto i = 0; i < n; ++i) {
+      if (a[i].W_over_Wmax >= r) { return i; }
+      r -= a[i].W_over_Wmax;
+    }
+    return n;
+  };
+  auto check = [&](uint64_t bits) {
+    auto fixed = Fixed_word{bits};
+    auto i = index(bits);
+    require(study.pick_nexus_region(fixed) == (i == n ? 0 : i), "Native scan boundary mismatch");
+    return i;
+  };
+  auto last = [&](int before) {
+    uint64_t lo = 0, hi = Fixed_word::max();
+    while (lo < hi) {
+      auto mid = hi - (hi-lo)/2;
+      if (index(mid) < before) { lo = mid; }
+      else { hi = mid-1; }
+    }
+    require(check(lo) < before && (lo == Fixed_word::max() || check(lo+1) >= before), "Non-monotone scan");
+    return lo;
+  };
+  auto groups = 0;
+  uint64_t support = 0;
+  for (auto i = 0; i < n; ) {
+    if (a[i].branch != edge) { ++i; continue; }
+    auto left = i;
+    while (i < n && a[i].branch == edge) { ++i; }
+    support += last(i) - last(left);
+    ++groups;
+  }
+  auto f = mass(study, edge);
+  out << f.log_p(study) << '\t' << f.fp << '\t' << f.underflows << '\t' << groups << '\t'
+      << support << '\t' << std::ldexp(static_cast<double>(support), -64) << '\n';
+}
+
 }  // namespace
 
 struct Spr_experiment {
@@ -290,6 +344,11 @@ struct Spr_experiment {
     auto forward = study(sibling, old);
     auto f = mass(forward, dest);
     require(f.total > 0.0, "No forward support");
+    if (rep == -1) {
+      out << seed << '\t' << s.step << '\t';
+      check_word_support(forward, dest, out);
+      return;
+    }
     auto index = draw_region(forward, dest, f, gen);
     const auto& region = forward.candidate_regions.at(index);
     auto t = forward.pick_time_in_region(index, gen);
@@ -369,7 +428,8 @@ auto experiment(int argc, char** argv) -> int {
   require(argc == 7, "Expected: state seed focal_tip source_tip target_tip repetitions");
   auto scope = Local_arena_scope{};
   auto s = Snapshot{argv[1]};
-  auto seed = std::stoi(argv[2]), reps = std::stoi(argv[6]);
+  auto support = std::string{argv[6]} == "--support";
+  auto seed = std::stoi(argv[2]), reps = support ? 1 : std::stoi(argv[6]);
   require(seed >= 0 && reps > 0 && s.tree.at(s.x).name == argv[3], "Wrong seed, repetitions or focal tip");
   auto sibling = s.tree.at_parent_of(s.x).sibling_of(s.x);
   require(s.tree.at(sibling).name == argv[4], "Wrong source");
@@ -381,6 +441,11 @@ auto experiment(int argc, char** argv) -> int {
     }
   }
   require(dest != k_no_node, "Missing destination");
+  if (support) {
+    std::cout << std::setprecision(17);
+    Spr_experiment::run(s, seed, -1, dest, std::cout);
+    return 0;
+  }
   std::cout << std::setprecision(17)
             << "seed\tstep\trep\tx\tsource\ttarget\told_t\tt\tlo\tlambda_x\tf_regions\tf_count\tf_underflow"
             << "\tpf\tlog_pf\tr_regions\tr_count\tr_underflow\tpr\tlog_pr\tregion\tindex\tt_min\tt_max"
