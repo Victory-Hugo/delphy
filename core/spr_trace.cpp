@@ -310,6 +310,10 @@ auto Spr_trace::study(const Spr_study& actual, const Site_deltas& initial, const
                       bool root_allowed, int wide_limit, int64_t actual_ns) -> void {
   auto scope = Local_arena_scope{};
   const auto& tree = *actual.tree;
+  if (rates_.is_open()) {
+    rates_ << step_ << '\t' << actual.lambda_X << '\t' << actual.annealing_factor << '\t'
+           << tree.num_sites() - missing.num_sites() << '\n';
+  }
   predict(tree);
   auto wide = move_ == Trace_move::wide;
   auto start_time = std::chrono::steady_clock::now();

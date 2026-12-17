@@ -1278,6 +1278,7 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   auto spr = Spr_move{tree_, mu_JC, includes_run_root_,
     *evo_, lambda_i_, *ref_cum_Q_l_, num_sites_missing_at_every_node_};
 
+  if (spr_trace_ && spr_trace_->paired()) { spr_trace_->snapshot(*this, X); }
   auto old_graft = spr.analyze_graft(X);
   spr.peel_graft(old_graft);
   if (pruning_changes_root) {

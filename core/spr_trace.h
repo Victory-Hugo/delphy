@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,8 @@
 #include "spr_study.h"
 
 namespace delphy {
+
+class Subrun;
 
 // A leaf set is indexed by the sorted, original tip names. An edge is identified
 // by its descendants in the pruned tree, never by a persistent internal node ID.
@@ -36,6 +39,8 @@ struct Spr_record {
 class Spr_trace {
  public:
   Spr_trace(const Phylo_tree& tree, const std::string& file, const std::string& directory);
+  auto plan_snapshots(const std::string& file, const std::string& trace_dir) -> void;
+  auto snapshot(const Subrun& part, Node_index x) const -> void;
   auto begin(const Phylo_tree& global, const Phylo_tree& part, int64_t step) -> void;
   auto reassembled(const Phylo_tree& tree) -> void;
   auto finish(const Phylo_tree& tree, int64_t end, bool accepted, double ratio) -> void;
@@ -63,6 +68,9 @@ class Spr_trace {
     int seen = 0;
     bool edge = false;
   };
+  std::map<int64_t, std::string> snapshots_;
+  std::string snapshot_dir_;
+  std::ofstream rates_;
   std::vector<Target> targets_;
   absl::flat_hash_map<std::string, int> tips_;
   absl::flat_hash_map<Tip_mask, int> ids_;

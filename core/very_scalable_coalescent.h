@@ -48,6 +48,7 @@ class Very_scalable_coalescent_prior_part {
   auto calc_delta_partial_log_prior_after_displace_tip(double old_t, double new_t) -> double;
 
  private:
+  friend class Spr_trace;
   std::shared_ptr<const Pop_model> pop_model_;
   const Phylo_tree* subtree_;
   std::mt19937* prng_;

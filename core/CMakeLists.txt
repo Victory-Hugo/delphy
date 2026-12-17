@@ -40,6 +40,7 @@ add_library(delphy_core
   site_deltas.cpp
   site_states_tree_prober.cpp
   spr_move.cpp
+  spr_snapshot.cpp
   spr_study.cpp
   spr_trace.cpp
   subrun.cpp

@@ -349,6 +349,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        cxxopts::value<std::string>())
       ("v0-spr-targets", "Named tip sets and deterministic study strides for --v0-spr-trace.",
        cxxopts::value<std::string>())
+      ("v0-spr-snapshots", "Capture pre-peel states at listed paired SPR steps. One step and tip ID per line.",
+       cxxopts::value<std::string>())
       ("v0-spr-wide-fraction",
        "[Very Advanced] Fraction of the SPR moves that consider attachment points further than 1 mutation away from "
        "the current one.  Every such move scans the tree twice, which dominates the cost of the SPR moves.",
@@ -2570,15 +2572,19 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                 << "experimental, see doc/extended/exact_coalescent.md)\n";
     }
 
-    if (opts.count("v0-spr-trace") || opts.count("v0-spr-targets")) {
+    if (opts.count("v0-spr-trace") || opts.count("v0-spr-targets") || opts.count("v0-spr-snapshots")) {
       try {
         if (not opts.count("v0-spr-trace") || not opts.count("v0-spr-targets") ||
             threads != 1 || not run->exact_coalescent_correction()) {
           throw std::invalid_argument("Use --v0-spr-trace and --v0-spr-targets together with one thread and exact correction");
         }
         const auto& source = *run;
-        run->set_spr_trace(std::make_shared<Spr_trace>(
-            source.tree(), opts["v0-spr-targets"].as<std::string>(), opts["v0-spr-trace"].as<std::string>()));
+        auto dir = opts["v0-spr-trace"].as<std::string>();
+        auto trace = std::make_shared<Spr_trace>(source.tree(), opts["v0-spr-targets"].as<std::string>(), dir);
+        if (opts.count("v0-spr-snapshots")) {
+          trace->plan_snapshots(opts["v0-spr-snapshots"].as<std::string>(), dir);
+        }
+        run->set_spr_trace(std::move(trace));
       } catch (const std::exception& e) {
         std::cerr << "ERROR: --v0-spr-trace: " << e.what() << "\n";
         std::exit(EXIT_FAILURE);

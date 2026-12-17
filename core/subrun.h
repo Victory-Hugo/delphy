@@ -332,6 +332,7 @@ class Subrun {
   auto assert_cur_tip_sequences_compatible_with_original_ones() -> void;
   
  private:
+  friend class Spr_trace;
   friend struct Kernel_test_peer;
   Spr_trace* spr_trace_ = nullptr;
 
