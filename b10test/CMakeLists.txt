@@ -1,0 +1,7 @@
+add_executable(delphy_b10_native EXCLUDE_FROM_ALL delphy_b10_native.cpp)
+target_link_libraries(delphy_b10_native delphy_core)
+# Isolated B10 tests
+add_executable(delphy_b10_run EXCLUDE_FROM_ALL run_main.cpp)
+target_link_libraries(delphy_b10_run delphy_core)
+add_executable(delphy_b10_batch EXCLUDE_FROM_ALL run_main.cpp instrumented.cpp)
+target_link_libraries(delphy_b10_batch delphy_core)
