@@ -210,3 +210,4 @@ if(EMSCRIPTEN)
 endif()
 
 add_subdirectory(b10test)
+add_subdirectory(b11test)
