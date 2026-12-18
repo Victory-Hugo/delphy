@@ -13,6 +13,7 @@
 #include "trace17.inc"
 #include "capture19.inc"
 #include "move20.inc"
+#include "capture21.inc"
 #include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {

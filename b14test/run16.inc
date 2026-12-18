@@ -180,6 +180,12 @@
       hlog20<<"cycle\tvalid\taccepted\tT0\tT1\tproposed\tlogmh\tlogu\tkA\tkB\tmove_s"
                 "\tjac\tdeltaG\tdeltaCoal\tuniform\tfold_error\tforward_error\trev_error\trefresh_s\ta\tb\n";
     }
+    auto deep21=std::ofstream{};
+    const auto capture=std::getenv("DELPHY_B21_CAPTURE")!=nullptr;
+    if (capture) {
+      require(instrument20 && !env20 && !seed20 && cycles==2500,"B21 A only");
+      deep21=open_file(".deep21");
+    }
     auto r19=std::ofstream{};
     auto first19=std::vector<int>{}, second19=std::vector<int>{};
     const auto enabled19=std::getenv("DELPHY_B19_ROOT")!=nullptr;
@@ -227,6 +233,7 @@
       // Exact-target composition at the completed ordinary cycle boundary.
       if (i && env20) step20(r,panel.sizes,i,random20,mode20=="audit",hlog20);
       if (instrument20) scale20(r,i,slog20);
+      if (capture && i%10==0) capture21(r,panel.sizes,i,deep21);
       auto before = r.num_muts();
       auto pre = Monitor16{r.tree_,monitor,counts};
       require(before == pre.variable+pre.tail, "pre-event count");
@@ -326,6 +333,7 @@
     if (states17) { f17.close(); p17.close(); components.close(); terms17=nullptr; states17=nullptr; odds17=nullptr; }
     if (env20) hlog20.close();
     if (instrument20) slog20.close();
+    if (capture) deep21.close();
     if (enabled19) r19.close();
     ctrl = nullptr;
     std::cout << std::setprecision(17) << "PASS cycles=" << cycles << " blocks=" << schedule.calls
