@@ -21,6 +21,7 @@
 #include "history.hpp"
 #include "ledger.hpp"
 #include "boundary14.hpp"
+#include "adapter15.hpp"
 
 namespace delphy {
 namespace {

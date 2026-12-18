@@ -1,6 +1,11 @@
+#include "move.hpp"
 #include "support.inc"
 #include "operator.inc"
 #include "checkpoint15.inc"
+#include "restore15.inc"
+#include "probe15.inc"
+#include "selection15.inc"
+#include "exercise15.inc"
 #include "tests.inc"
 };
 auto b11_boundary(Run& r) -> void {
@@ -27,8 +32,13 @@ int main(int argc,char** argv) try {
   int pair=std::stoi(argv[5]),cycles=std::stoi(argv[6]);
   auto pool=ctpl::thread_pool{1};
   auto live=Kernel_test_peer::init(pool,s,seed);
+  if (mode == "--b15-restore") { Kernel_test_peer::restore15(*live, argv[8]); return 0; }
   auto panel=online::Panel(std::as_const(*live).tree(),live->calibrations(),{1841399,2539443,2572713,1865006});
   auto ctl=online::Control(panel,move_seed);
+  if (mode == "--b15-test") {
+    Kernel_test_peer::restore15(*live, argv[8]);
+    return Kernel_test_peer::exercise15(*live,panel,pair,cycles,argv[10],move_seed,argv[9]);
+  }
   auto prefix=std::string{argv[10]};
   auto events=std::ofstream(prefix+".events");
   events.exceptions(std::ios::badbit|std::ios::failbit);
