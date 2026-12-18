@@ -1,0 +1,51 @@
+#include "support.inc"
+#include "operator.inc"
+#include "tests.inc"
+};
+auto b11_boundary(Run& r) -> void {
+  auto* c=online::ctrl;
+  if (c && c->enabled) {c->result=Kernel_test_peer::exchange(r,*c);}
+}
+auto b11_gate(const Run&,double ratio,bool natural) -> bool {
+  auto* c=online::ctrl;
+  if (!c || !c->enabled) {return natural;}
+  ++c->batches;c->correction=ratio;c->natural_batch=natural;
+  c->last_batch=c->force_batch<0?natural:bool(c->force_batch);
+  return c->last_batch;
+}
+}  // namespace delphy
+int main(int argc,char** argv) try {
+  using namespace delphy;
+  auto start=online::Timer::now();
+  auto scope=Local_arena_scope{};
+  require(argc==11,"mode input seed move_seed pair cycles sha x target prefix");
+  auto mode=std::string(argv[1]);
+  auto s=Snapshot(argv[2]);
+  auto seed=std::stoul(argv[3]);
+  auto move_seed=std::stoull(argv[4]);
+  int pair=std::stoi(argv[5]),cycles=std::stoi(argv[6]);
+  auto pool=ctpl::thread_pool{1};
+  auto live=Kernel_test_peer::init(pool,s,seed);
+  auto panel=online::Panel(std::as_const(*live).tree(),live->calibrations(),{1841399,2539443,2572713,1865006});
+  auto ctl=online::Control(panel,move_seed);
+  auto prefix=std::string{argv[10]};
+  auto events=std::ofstream(prefix+".events");
+  events.exceptions(std::ios::badbit|std::ios::failbit);
+  events<<std::setprecision(19)<<online::event_header;
+  if (mode=="fixed") {
+    int x=panel.node.at(std::stoi(argv[8])),b=panel.node.at(std::stoi(argv[9]));
+    ctl.audit=true;
+    Kernel_test_peer::audit(*live);
+    auto initial=online::physical(std::as_const(*live).tree());
+    for (int i=0;i<cycles;++i) {
+      auto d=Kernel_test_peer::exchange(*live,ctl,x,b,true);
+      d.write(events,pair,i);
+    }
+    require(initial==online::physical(std::as_const(*live).tree()),"replicates mutated source");
+    return 0;
+  }
+  return Kernel_test_peer::run(*live,ctl,mode,start,cycles,pair,argv[7],prefix,events,s,argv[8]);
+} catch (const std::exception& e) {
+  std::cerr<<"B11 failure: "<<e.what()<<'\n';
+  return 1;
+}
