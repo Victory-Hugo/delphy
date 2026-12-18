@@ -1,6 +1,7 @@
   // Diagnostic target only. File handles are local to the single B16 test run.
   inline static std::ofstream* states17 = nullptr;
   inline static std::ofstream* odds17 = nullptr;
+  inline static std::ofstream* terms17 = nullptr;
   inline static int tick17 = 0;
   inline static constexpr std::array<int,13> sites17 =
       {1096,4475,4695,7532,18333,21760,35716,40016,41982,43082,44957,58228,65515};
@@ -83,10 +84,34 @@
       online::Proposal z(c,b,generator(r.evo_),sky(r));
       std::seed_seq seed{uint32_t(0x17d1),uint32_t(ctl.seed),uint32_t(ctl.seed>>32),uint32_t(tick17),uint32_t(label)};
       online::Engine aux(seed);
+      // Check the full partner probability against the three component weights.
+      auto min_dist = c.legal.front().distance;
+      auto target_dist = min_dist;
+      auto pa = -1;
+      auto nmin = 0;
+      for (const auto& item : c.legal) {
+        if (item.node==a) { pa=item.parent; continue; }
+        if (item.node==b) { target_dist=item.distance; }
+        if (!nmin || item.distance<min_dist) { min_dist=item.distance; nmin=0; }
+        if (item.distance==min_dist) { ++nmin; }
+      }
+      auto sibling = -1;
+      for (const auto& item : c.legal) {
+        if (item.node!=a && item.parent==pa) { sibling=item.node; }
+      }
+      const double flat=0.10/(count-1);
+      const double near=target_dist==min_dist ? 0.45/nmin : 0.;
+      const double tree=sibling<0 ? 0.45/(count-1) : (sibling==b ? 0.45 : 0.);
+      require(nmin>0 && pa>=0 && std::abs(pair.q_forward-flat-near-tree)<1.e-14,"B17 partner weights");
       double alpha=0.;
       for (int j=0;j<64;++j) {
         const double u=z.cb.draw(aux);
-        const double ell=z.terms(-t.at(p).t,u,pair).ratio();
+        auto h=z.terms(-t.at(p).t,u,pair);
+        const double ell=h.ratio();
+        *terms17 << tick17 << '\t' << label << '\t' << j << '\t' << u << '\t' << h.delta_sequence
+                 << '\t' << h.delta_exact << '\t' << h.delta_cal << '\t' << h.log_partner
+                 << '\t' << h.log_time << '\t' << h.log_selection << '\t' << ell
+                 << '\t' << flat << '\t' << near << '\t' << tree << '\n';
         require(std::isfinite(ell),"B17 log ratio");
         alpha+=std::exp(std::min(ell,0.))/64.;
       }

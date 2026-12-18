@@ -154,13 +154,16 @@
     };
     auto out = open_file(".tsv"), events = open_file(".extra"), original_events = open_file(".b11");
     auto sites = open_file(".sites");
-    auto f17=std::ofstream{}, p17=std::ofstream{};
+    auto f17=std::ofstream{}, p17=std::ofstream{}, components=std::ofstream{};
     if (std::getenv("DELPHY_B17_TRACE")!=nullptr) {
       require(mode=="live" && !stress,"B17 diagnostic: formal replays only");
       f17=open_file(".sites17");
       p17=open_file(".odds17");
       f17 << "cycle\tphase\tsite\tM\tD\tF\n";
       p17 << "cycle\tx\ttarget\told\tstatus\tlegal\tnsource\tqf\tqr\talpha\tprob\n";
+      components=open_file(".terms17");
+      components << "cycle\tx\tdraw\tage_days\tseq\tcoal\tcal\tpartner\tage\tselection\tell\tflat\tnear\ttree\n";
+      terms17=&components;
       states17=&f17; odds17=&p17;
     }
     original_events << event_header;
@@ -274,7 +277,7 @@
     require(period || random == original, "disabled block consumed random draws");
     sites << "site\tsum20\tsum40\n";
     for (auto i = 0; i < V; ++i) { sites << i+1 << '\t' << burden[0][i] << '\t' << burden[1][i] << '\n'; }
-    if (states17) { f17.close(); p17.close(); states17=nullptr; odds17=nullptr; }
+    if (states17) { f17.close(); p17.close(); components.close(); terms17=nullptr; states17=nullptr; odds17=nullptr; }
     ctrl = nullptr;
     std::cout << std::setprecision(17) << "PASS cycles=" << cycles << " blocks=" << schedule.calls
               << " elapsed=" << seconds << " final=" << physical(r.tree_) << " rng=" << streams(r) << std::endl;
