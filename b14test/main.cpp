@@ -10,6 +10,7 @@
 #include "tests.inc"
 #include "online16.inc"
 #include "trace17.inc"
+#include "capture19.inc"
 #include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {

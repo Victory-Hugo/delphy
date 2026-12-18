@@ -163,6 +163,14 @@
     };
     auto out = open_file(".tsv"), events = open_file(".extra"), original_events = open_file(".b11");
     auto sites = open_file(".sites");
+    auto r19=std::ofstream{};
+    auto first19=std::vector<int>{}, second19=std::vector<int>{};
+    const auto enabled19=std::getenv("DELPHY_B19_ROOT")!=nullptr;
+    if (enabled19) {
+      require(mode=="live" && !stress && !audit18 && std::getenv("DELPHY_B17_TRACE")==nullptr &&
+              std::getenv("DELPHY_B15_CAPTURE")==nullptr,"B19 fresh live replays only");
+      r19=open_file(".root19");
+    }
     auto f17=std::ofstream{}, p17=std::ofstream{}, components=std::ofstream{};
     if (std::getenv("DELPHY_B17_TRACE")!=nullptr) {
       require(mode=="live" && !stress,"B17 diagnostic: formal replays only");
@@ -257,6 +265,15 @@
           for (auto l = 0; l < V; ++l) { burden[k][l] += counts[l]; }
         }
       }
+      if (enabled19) {
+        first19.push_back(counts.at(4695-1));
+        second19.push_back(counts.at(44957-1));
+        if (i%50==0 || i==cycles) {
+          capture19(r,panel.sizes,i,r19,first19,second19);
+          first19.clear();
+          second19.clear();
+        }
+      }
       auto model_sha = model(r);
       auto detailed = verify || i == 0;
       auto physical_sha = detailed ? physical(r.tree_) : "NA";
@@ -287,6 +304,7 @@
     sites << "site\tsum20\tsum40\n";
     for (auto i = 0; i < V; ++i) { sites << i+1 << '\t' << burden[0][i] << '\t' << burden[1][i] << '\n'; }
     if (states17) { f17.close(); p17.close(); components.close(); terms17=nullptr; states17=nullptr; odds17=nullptr; }
+    if (enabled19) r19.close();
     ctrl = nullptr;
     std::cout << std::setprecision(17) << "PASS cycles=" << cycles << " blocks=" << schedule.calls
               << " elapsed=" << seconds << " final=" << physical(r.tree_) << " rng=" << streams(r) << std::endl;
