@@ -163,6 +163,23 @@
     };
     auto out = open_file(".tsv"), events = open_file(".extra"), original_events = open_file(".b11");
     auto sites = open_file(".sites");
+    const bool instrument20=mode=="live" && !table18 && !stress && period==0 &&
+        !std::getenv("DELPHY_B19_ROOT") && !std::getenv("DELPHY_B17_TRACE") &&
+        !std::getenv("DELPHY_B15_CAPTURE");
+    const auto env20=std::getenv("DELPHY_B20_MODE");
+    const auto seed20=std::getenv("DELPHY_B20_SEED");
+    const auto mode20=std::string{env20 ? env20 : ""};
+    require((!env20 && !seed20) || (instrument20 && seed20 &&
+            (mode20=="live" || mode20=="audit")), "H20 single-arm setup");
+    auto hlog20=std::ofstream{}, slog20=std::ofstream{};
+    auto random20=std::mt19937_64{};
+    if (instrument20) slog20=open_file(".scale20");
+    if (env20) {
+      random20.seed(std::stoull(seed20));
+      hlog20=open_file(".h20");
+      hlog20<<"cycle\tvalid\taccepted\tT0\tT1\tproposed\tlogmh\tlogu\tkA\tkB\tmove_s"
+                "\tjac\tdeltaG\tdeltaCoal\tuniform\tfold_error\tforward_error\trev_error\trefresh_s\ta\tb\n";
+    }
     auto r19=std::ofstream{};
     auto first19=std::vector<int>{}, second19=std::vector<int>{};
     const auto enabled19=std::getenv("DELPHY_B19_ROOT")!=nullptr;
@@ -207,6 +224,9 @@
                 c.result.final_pos == panel.position(r.tree_), "ordinary cadence or B11 ledger");
         c.result.write(original_events,pair[0]=='S' ? -std::stoi(pair.substr(1)) : std::stoi(pair),i);
       }
+      // Exact-target composition at the completed ordinary cycle boundary.
+      if (i && env20) step20(r,panel.sizes,i,random20,mode20=="audit",hlog20);
+      if (instrument20) scale20(r,i,slog20);
       auto before = r.num_muts();
       auto pre = Monitor16{r.tree_,monitor,counts};
       require(before == pre.variable+pre.tail, "pre-event count");
@@ -304,6 +324,8 @@
     sites << "site\tsum20\tsum40\n";
     for (auto i = 0; i < V; ++i) { sites << i+1 << '\t' << burden[0][i] << '\t' << burden[1][i] << '\n'; }
     if (states17) { f17.close(); p17.close(); components.close(); terms17=nullptr; states17=nullptr; odds17=nullptr; }
+    if (env20) hlog20.close();
+    if (instrument20) slog20.close();
     if (enabled19) r19.close();
     ctrl = nullptr;
     std::cout << std::setprecision(17) << "PASS cycles=" << cycles << " blocks=" << schedule.calls

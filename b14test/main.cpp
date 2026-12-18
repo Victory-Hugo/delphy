@@ -1,5 +1,6 @@
 #include "cadence.hpp"
 #include "move.hpp"
+#include "h20.hpp"
 #include "support.inc"
 #include "operator.inc"
 #include "checkpoint15.inc"
@@ -11,6 +12,7 @@
 #include "online16.inc"
 #include "trace17.inc"
 #include "capture19.inc"
+#include "move20.inc"
 #include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {
