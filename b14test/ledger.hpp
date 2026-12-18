@@ -1,5 +1,6 @@
 #pragma once
 #include <openssl/sha.h>
+#include "frozen18.hpp"
 namespace delphy::online {
 using Timer=std::chrono::steady_clock;
 auto digest(const std::string& s) -> std::string {
@@ -45,6 +46,7 @@ struct Outcome {
   }
 };
 struct Control {
+  ::b18::Frozen priority18;
   const Panel& panel;
   Engine select;
   uint64_t seed;

@@ -28,6 +28,13 @@ int main(int argc,char** argv) try {
   using namespace delphy;
   auto start=online::Timer::now();
   auto scope=Local_arena_scope{};
+  if (argc > 1 && std::string{argv[1]} == "--b18") {
+    require(argc==17 && std::string{argv[11]}=="-" &&
+            (std::string{argv[2]}=="live" || std::string{argv[2]}=="audit18") &&
+            std::getenv("DELPHY_B17_TRACE")==nullptr &&
+            std::getenv("DELPHY_B15_CAPTURE")==nullptr,"B18 fresh runs only");
+    return Kernel_test_peer::run16(16,argv,argv[16]);
+  }
   if (argc > 1 && std::string{argv[1]} == "--b16") { return Kernel_test_peer::run16(argc,argv); }
   require(argc==11,"mode input seed move_seed pair cycles sha x target prefix");
   auto mode=std::string(argv[1]);

@@ -32,7 +32,7 @@
     auto& t=r.tree_;
     Outcome d;
     ++ctl.calls;
-    int x=fixed>=0?fixed:panel.eligible[std::uniform_int_distribution<int>(0,static_cast<int>(panel.eligible.size())-1)(ctl.select)];
+    int x=fixed>=0?fixed:ctl.priority18.active()?ctl.priority18.draw(ctl.select):panel.eligible[std::uniform_int_distribution<int>(0,static_cast<int>(panel.eligible.size())-1)(ctl.select)];
     d.x=panel.id.at(x);
     d.before=d.after=calc_num_muts(t);
     d.prior_pos=d.final_pos=panel.position(t);
@@ -60,6 +60,10 @@
     d.t=-t.at(p).t;
     d.u=z.cb.draw(ctl.select);
     auto forward=z.terms(d.t,d.u,partner);
+    // A fixed label mixture cancels between the move and its reverse.
+    if (ctl.priority18.active()) {
+      require(fixed<0 && forward.log_selection==0 && ctl.priority18.probability(x)>0,"B18 selected source");
+    }
     d.ell=forward.ratio();d.seq=forward.delta_sequence;d.coal=forward.delta_exact;
     d.lq=forward.log_partner;d.lg=forward.log_time;
     d.logu=std::log(b11::junction_detail::open01(ctl.select));
@@ -84,6 +88,10 @@
       Columns rebuilt(candidate,panel.sizes);
       Cut back(rebuilt,panel,x);
       require(back.a==b,"reverse source");
+      if (ctl.priority18.active()) {
+        require(back.x==x && panel.node.at(d.x)==back.x &&
+                ctl.priority18.probability(back.x)==ctl.priority18.probability(x),"B18 reverse label");
+      }
       b11::PartnerKernel second(back.legal);
       require(second.same_inputs(partners),"partner inputs");
       auto rev_partner=second.pair(b,a);

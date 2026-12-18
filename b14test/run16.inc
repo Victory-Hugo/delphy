@@ -96,11 +96,13 @@
     std::cout << "PASS reconstructed B11 selections " << count << std::endl;
   }
 
-  static auto run16(int argc, char** argv) -> int {
+  static auto run16(int argc, char** argv, const char* table18=nullptr) -> int {
     using namespace online;
     require(argc == 16 || argc == 17,
             "--b16 mode source run_seed b11_seed pair arm cycles period sha checkpoint choice accept paths prefix [events]");
     auto mode = std::string{argv[2]};
+    const bool audit18 = table18 && mode=="audit18";
+    if (audit18) { mode="live"; }
     auto seed = static_cast<unsigned>(std::stoul(argv[4]));
     auto pair = std::string{argv[6]}, arm = std::string{argv[7]}, source = std::string{argv[10]};
     auto cycles = std::stoi(argv[8]), period = std::stoi(argv[9]);
@@ -133,6 +135,13 @@
     auto monitor = Boundary14{prefix,panel,r.calibrations_};
     auto c = Control{panel,std::stoull(argv[5])};
     c.enabled = c.lazy = true;
+    if (table18) {
+      std::ifstream file18{table18};
+      require(file18.is_open(),"B18 missing priority file");
+      c.priority18=::b18::Frozen{panel,file18};
+      c.audit=audit18;
+      c.lazy=!audit18;
+    }
     auto start_step = r.step_;
     auto start_batches = r.exact_batches_proposed_;
     require(start_step == 41700LL*start_batches && r.next_global_move_step_ <= start_step &&
