@@ -1,3 +1,4 @@
+#include "cadence.hpp"
 #include "move.hpp"
 #include "support.inc"
 #include "operator.inc"
@@ -7,6 +8,8 @@
 #include "selection15.inc"
 #include "exercise15.inc"
 #include "tests.inc"
+#include "online16.inc"
+#include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {
   auto* c=online::ctrl;
@@ -24,6 +27,7 @@ int main(int argc,char** argv) try {
   using namespace delphy;
   auto start=online::Timer::now();
   auto scope=Local_arena_scope{};
+  if (argc > 1 && std::string{argv[1]} == "--b16") { return Kernel_test_peer::run16(argc,argv); }
   require(argc==11,"mode input seed move_seed pair cycles sha x target prefix");
   auto mode=std::string(argv[1]);
   auto s=Snapshot(argv[2]);

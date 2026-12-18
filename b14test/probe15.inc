@@ -55,9 +55,30 @@
     auto lu = std::log1p(-::b15::u01(rng));
     return {std::move(changed),back,std::move(sample),ell,lu,lu<std::min(0.L,ell)};
   }
+  static auto stage15(Run& r, Phylo_tree candidate, const std::vector<int>& anchors, int fault)
+      -> std::unique_ptr<Run> {
+    auto next = std::make_unique<Run>(r);
+    // Run::normalize_root can re-reference the source at a completed cycle.
+    // Rebuild stale tables only on the staged copy, preserving rollback semantics.
+    if (not next->ref_cum_Q_l_is_current()) { (void)next->cur_ref_cum_Q_l(); }
+    if (not next->ref_site_stats_inputs_unchanged()) { (void)next->cur_ref_site_stats(); }
+    require(next->ref_cum_Q_l_is_current() && next->ref_site_stats_inputs_unchanged(), "invalid source reference");
+    next->tree_ = std::move(candidate);
+    next->invalidate_derived_quantities_same_reference();
+    next->calibration_nodes_ = anchors;
+    next->repartition();
+    next->validate_derived_quantities();
+    test15::interrupt(fault,3);
+    next->push_global_params_to_subruns();
+    next->subruns_.front().validate_derived_quantities();
+    next->bitgen_ = r.bitgen_;
+    next->subbitgens_[0] = r.subbitgens_[0];
+    return next;
+  }
+
   static auto step15(Run& r, int j, online::Tail tail, b15::Extension ext, double rho,
                      ::b15::RNG& rng, const ::b15::Watch& watch, const std::string& tip_hash,
-                     int fault, int forced = -1) -> Result15 {
+                     int fault, int forced = -1, ::b15::RNG* accept = nullptr, ::b15::RNG* paths = nullptr) -> Result15 {
     using namespace test15;
     auto start = online::Timer::now();
     auto d = Result15{};
@@ -66,7 +87,8 @@
     auto tree = layout(r.tree_,r.calibrations_,r.calibration_nodes_,rho);
     auto x = Frame{r.tree_,tail,r.evo_,sky(r),tree,j,ext};
     auto now = online::Timer::now();
-    auto a = forced < 0 ? math::propose(tree,j,x.b,ext,watch,rng) : fixture15(x,tree,ext,forced,watch,rng);
+    auto a = forced < 0 ? math::propose_split(tree,j,x.b,ext,watch,rng,
+        accept ? *accept : rng,paths ? *paths : rng) : fixture15(x,tree,ext,forced,watch,rng);
     d.core_s = online::elapsed(now);
     d.ell = a.ell;
     d.logu = a.logu;
@@ -115,18 +137,7 @@
 
     // Stage all writes on a Run copy. Rebind every local reference before accessing the new partition.
     now = online::Timer::now();
-    auto next = std::make_unique<Run>(r);
-    require(next->ref_cum_Q_l_is_current() && next->ref_site_stats_inputs_unchanged(), "invalid source reference");
-    next->tree_ = std::move(candidate);
-    next->invalidate_derived_quantities_same_reference();
-    next->calibration_nodes_ = anchors;
-    next->repartition();
-    next->validate_derived_quantities();
-    interrupt(fault,3);
-    next->push_global_params_to_subruns();
-    next->subruns_.front().validate_derived_quantities();
-    next->bitgen_ = r.bitgen_;
-    next->subbitgens_[0] = r.subbitgens_[0];
+    auto next = stage15(r,std::move(candidate),anchors,fault);
     d.refresh_s = online::elapsed(now);
     require(model(*next) == model(r) && streams(*next) == streams(r) &&
             next->step_ == r.step_ && next->next_global_move_step_ == r.next_global_move_step_ &&

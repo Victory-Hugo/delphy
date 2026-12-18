@@ -33,8 +33,8 @@ struct Candidate {
     Real ell,logu;
     bool accepted;
 };
-inline Candidate propose(const delphy::b15::Layout& tree,int j,const Block& b,
-                         delphy::b15::Extension ext,const Watch& watch,RNG& rng){
+inline Candidate propose_split(const delphy::b15::Layout& tree,int j,const Block& b,
+                         delphy::b15::Extension ext,const Watch& watch,RNG& rng,RNG& accept,RNG& paths){
     Mapping old(tree,j,ext);
     old.match(tree,b);
     Proposal q(b);
@@ -47,12 +47,16 @@ inline Candidate propose(const delphy::b15::Layout& tree,int j,const Block& b,
     auto w=b;w.age[2]=t;
     back.match(changed,w);
     auto now=Eval(b,r,t);
-    auto sample=history(now,watch,rng);
+    auto sample=history(now,watch,paths);
     // Draw is conditional on preserved boundary. Actual old histories do not enter this ratio.
     Real ratio=now.weight()-Eval(b,old.r,b.age[2]).weight()
              +Proposal(w).logq(old.r,b.age[2])-q.logq(r,t)
              +std::log(back.block.probability)-std::log(old.block.probability);
-    Real lu=std::log1p(-u01(rng));
+    Real lu=std::log1p(-u01(accept));
     return {std::move(changed),back,std::move(sample),ratio,lu,lu<std::min(0.L,ratio)};
+}
+inline Candidate propose(const delphy::b15::Layout& tree,int j,const Block& b,
+                         delphy::b15::Extension ext,const Watch& watch,RNG& rng){
+    return propose_split(tree,j,b,ext,watch,rng,rng,rng);
 }
 } // namespace b15
