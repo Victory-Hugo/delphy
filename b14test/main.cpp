@@ -1,5 +1,6 @@
 #include "support.inc"
 #include "operator.inc"
+#include "checkpoint15.inc"
 #include "tests.inc"
 };
 auto b11_boundary(Run& r) -> void {

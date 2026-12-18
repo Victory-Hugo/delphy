@@ -126,6 +126,9 @@
       if (b14 && online::Boundary14::due(pair,j)) {
         require(r.exact_coalescent_correction_ && r.num_parts_==1,"B14 exact single-thread mode");
         b14->record(r.tree_,r.evo_,sky(r),pair,j,n);
+        if (std::getenv("DELPHY_B15_CAPTURE") != nullptr) {
+          capture15(r, prefix + ".cycle" + std::to_string(j) + ".state");
+        }
       }
       auto logp=r.log_posterior();
       require(std::isfinite(logp) && n>=0,"posterior");
