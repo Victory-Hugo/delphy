@@ -154,6 +154,15 @@
     };
     auto out = open_file(".tsv"), events = open_file(".extra"), original_events = open_file(".b11");
     auto sites = open_file(".sites");
+    auto f17=std::ofstream{}, p17=std::ofstream{};
+    if (std::getenv("DELPHY_B17_TRACE")!=nullptr) {
+      require(mode=="live" && !stress,"B17 diagnostic: formal replays only");
+      f17=open_file(".sites17");
+      p17=open_file(".odds17");
+      f17 << "cycle\tphase\tsite\tM\tD\tF\n";
+      p17 << "cycle\tx\ttarget\told\tstatus\tlegal\tnsource\tqf\tqr\talpha\tprob\n";
+      states17=&f17; odds17=&p17;
+    }
     original_events << event_header;
     out << "pair\tarm\tsource_sha\tcycle\telapsed_s\tnumMuts\tage_X\tB6\trootHeight\tclockRate\tposterior\ttau"
            "\tresolution\tU5\tM5\tstrict\tdue\teligible\ttarget\taccepted\tlocal_ok\tdirect_hit\textra_s"
@@ -170,6 +179,7 @@
     auto begin = Timer::now();
     auto initial_calls = c.calls;
     for (auto i = 0; i <= cycles; ++i) try {
+      tick17=i;
       auto accepted = r.exact_batches_accepted_;
       if (i) {
         r.do_mcmc_steps(41700);
@@ -180,6 +190,7 @@
       auto before = r.num_muts();
       auto pre = Monitor16{r.tree_,monitor,counts};
       require(before == pre.variable+pre.tail, "pre-event count");
+      trace17(r.tree_,"before_extra",&counts);
       auto d = Draw16{};
       auto extra = 0.;
       auto due = i && schedule.tick(i,[&] {
@@ -216,6 +227,7 @@
       auto eligible = due && d.stop == 0;
       auto target = eligible && d.j == pre.j;
       auto state = d.taken ? Monitor16{r.tree_,monitor,counts} : pre;
+      trace17(r.tree_,"end",&counts);
       require(r.num_muts() == state.variable+state.tail && r.step_ == start_step+41700LL*i &&
               r.exact_batches_proposed_ == start_batches+i, "end of cycle");
       if (due) {
@@ -262,6 +274,7 @@
     require(period || random == original, "disabled block consumed random draws");
     sites << "site\tsum20\tsum40\n";
     for (auto i = 0; i < V; ++i) { sites << i+1 << '\t' << burden[0][i] << '\t' << burden[1][i] << '\n'; }
+    if (states17) { f17.close(); p17.close(); states17=nullptr; odds17=nullptr; }
     ctrl = nullptr;
     std::cout << std::setprecision(17) << "PASS cycles=" << cycles << " blocks=" << schedule.calls
               << " elapsed=" << seconds << " final=" << physical(r.tree_) << " rng=" << streams(r) << std::endl;

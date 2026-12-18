@@ -9,11 +9,12 @@
 #include "exercise15.inc"
 #include "tests.inc"
 #include "online16.inc"
+#include "trace17.inc"
 #include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {
   auto* c=online::ctrl;
-  if (c && c->enabled) {c->result=Kernel_test_peer::exchange(r,*c);}
+  if (c && c->enabled) {Kernel_test_peer::probe17(r,*c);c->result=Kernel_test_peer::exchange(r,*c);}
 }
 auto b11_gate(const Run&,double ratio,bool natural) -> bool {
   auto* c=online::ctrl;
