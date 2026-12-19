@@ -14,6 +14,7 @@
 #include "capture19.inc"
 #include "move20.inc"
 #include "capture21.inc"
+#include "move22.inc"
 #include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {

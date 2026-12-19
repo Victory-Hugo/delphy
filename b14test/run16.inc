@@ -186,6 +186,23 @@
       require(instrument20 && !env20 && !seed20 && cycles==2500,"B21 A only");
       deep21=open_file(".deep21");
     }
+    const auto env22=std::getenv("DELPHY_B22_MODE");
+    const auto seed22=std::getenv("DELPHY_B22_SEED");
+    const auto mode22=std::string{env22 ? env22 : ""};
+    require((!env22 && !seed22) || (instrument20 && !env20 && !seed20 && !capture && seed22 &&
+            (mode22=="live" || mode22=="audit")), "Y22 single-arm setup");
+    auto ylog22=std::ofstream{};
+    auto random22=std::mt19937_64{};
+    if (env22) {
+      const auto key=std::stoull(seed22);
+      require(std::to_string(key)==seed22,"Y22 seed format");
+      random22.seed(key);
+      std::cout<<"B22 seed="<<key<<" mode="<<mode22<<" sigma=1750"<<std::endl;
+      ylog22=open_file(".y22");
+      ylog22<<"cycle\tvalid\taccepted\tT0\tT1\tL0\tL1\tY0\tY1\tmu\tproposed\tlogmh\tlogu"
+             "\tkTL\tkTY\tkY1\tkY2\tmove_s\tjac\tdeltaG\tdeltaCoal\tuniform\tfold_error"
+             "\tforward_error\trev_error\trefresh_s\treason\tverified\tmutations\n";
+    }
     auto r19=std::ofstream{};
     auto first19=std::vector<int>{}, second19=std::vector<int>{};
     const auto enabled19=std::getenv("DELPHY_B19_ROOT")!=nullptr;
@@ -232,6 +249,7 @@
       }
       // Exact-target composition at the completed ordinary cycle boundary.
       if (i && env20) step20(r,panel.sizes,i,random20,mode20=="audit",hlog20);
+      if (i && env22) step22(r,panel.sizes,i,random22,mode22=="audit" || i==1 || i%250==0,ylog22);
       if (instrument20) scale20(r,i,slog20);
       if (capture && i%10==0) capture21(r,panel.sizes,i,deep21);
       auto before = r.num_muts();
@@ -331,6 +349,7 @@
     sites << "site\tsum20\tsum40\n";
     for (auto i = 0; i < V; ++i) { sites << i+1 << '\t' << burden[0][i] << '\t' << burden[1][i] << '\n'; }
     if (states17) { f17.close(); p17.close(); components.close(); terms17=nullptr; states17=nullptr; odds17=nullptr; }
+    if (env22) ylog22.close();
     if (env20) hlog20.close();
     if (instrument20) slog20.close();
     if (capture) deep21.close();
