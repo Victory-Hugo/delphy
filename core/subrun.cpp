@@ -1230,10 +1230,11 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   CHECK(calibrations_.empty() || calibration_targets_follow_topology());
 
   auto chooser = absl::Uniform(bitgen_, 0.0, 1.0);
+  if (spr1_forced_x_ != k_no_node) { chooser = 0.0; }
   auto limit =
       chooser < local_move_mix_.spr1_wide_fraction ? local_move_mix_.spr1_wide_max_muts :
       //chooser < 0.02 ? 2 :
-      1;
+      local_move_mix_.spr1_narrow_max_muts;
   
   // Effective mu for all Jukes-Cantor-like calculations
   auto mu_JC = lambda_i_.at(tree_.root) / (tree_.num_sites() - num_sites_missing_at_every_node_.at(tree_.root));
@@ -1245,13 +1246,15 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   // That way, we systematically somewhat under-propose the low-mutation regions found in the study,
   // which gives the MH criterion ample wiggle room to add corrections without accidentally
   // rejecting an otherwise great move
-  auto annealing_factor = 0.8;
+  auto annealing_factor = chooser < local_move_mix_.spr1_wide_fraction ? local_move_mix_.spr1_wide_annealing
+                                                                     : local_move_mix_.spr1_narrow_annealing;
 
   // choose a random node avoiding root
   auto X = Node_index{};
   do {
     X = pick_random_node();
   } while (tree_.root == X);
+  if (spr1_forced_x_ != k_no_node) { X = spr1_forced_x_; }
   if (spr_trace_) {
     spr_trace_->start(tree_, X, chooser < local_move_mix_.spr1_wide_fraction ? Trace_move::wide : Trace_move::narrow);
   }
@@ -1316,6 +1319,20 @@ auto Subrun::spr1_move(Spr_terms* terms) -> void {
   if (spr_trace_) { spr_trace_->selected(tree_, new_S, new_t_P, std::ssize(pre_study.candidate_regions)); }
 
   auto new_nexus_min_muts = pre_study.candidate_regions[new_nexus_region].min_muts;
+  if (spr1_forced_x_ != k_no_node) {
+    spr1_last_new_s_ = new_S;
+    spr1_last_t_ = new_t_P;
+    spr1_last_min_muts_ = new_nexus_min_muts;
+    spr1_last_regions_ = static_cast<int>(std::ssize(pre_study.candidate_regions));
+    spr1_last_old_min_muts_ = std::numeric_limits<int>::max();
+    spr1_last_top_.clear();
+    for (const auto& region : pre_study.candidate_regions) {
+      spr1_last_old_min_muts_ = std::min(spr1_last_old_min_muts_, region.min_muts);
+      spr1_last_top_.emplace_back(region.log_W_over_Wmax, region.branch, region.min_muts, region.t_min, region.t_max);
+    }
+    std::ranges::sort(spr1_last_top_, std::greater<>{});
+    if (std::ssize(spr1_last_top_) > 12) { spr1_last_top_.resize(12); }
+  }
   
   auto t_new_S = tree_.at(new_S).t;
   auto new_G = tree_.at(new_S).parent;  // may be k_no_node

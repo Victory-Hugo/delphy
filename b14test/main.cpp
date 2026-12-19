@@ -15,6 +15,8 @@
 #include "move20.inc"
 #include "capture21.inc"
 #include "move22.inc"
+#include "lr.inc"
+#include "ess.inc"
 #include "run16.inc"
 };
 auto b11_boundary(Run& r) -> void {
@@ -40,6 +42,7 @@ int main(int argc,char** argv) try {
             std::getenv("DELPHY_B15_CAPTURE")==nullptr,"B18 fresh runs only");
     return Kernel_test_peer::run16(16,argv,argv[16]);
   }
+  if (argc > 1 && std::string{argv[1]} == "--ess") { return Kernel_test_peer::ess(argc,argv); }
   if (argc > 1 && std::string{argv[1]} == "--b16") { return Kernel_test_peer::run16(argc,argv); }
   require(argc==11,"mode input seed move_seed pair cycles sha x target prefix");
   auto mode=std::string(argv[1]);

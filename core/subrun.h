@@ -158,6 +158,11 @@ struct Local_move_mix {
   // the old attachment point; the others study those within 1 mutation.
   double spr1_wide_fraction = 0.01;
   int spr1_wide_max_muts = std::numeric_limits<int>::max();
+  // Reach of the other (narrow) SPR studies, in mutations crossed from the old attachment point.
+  int spr1_narrow_max_muts = 1;
+  // Exponents that flatten the study weights of the narrow and the wide SPR studies.
+  double spr1_narrow_annealing = 0.8;
+  double spr1_wide_annealing = 0.8;
 
   auto operator==(const Local_move_mix& that) const -> bool = default;
 };
@@ -463,6 +468,12 @@ class Subrun {
     double delta_g = 0.0;
   };
   auto spr1_move(Spr_terms* terms = nullptr) -> void;
+  // Diagnostics only: when set, the next SPR moves use this X and the wide study.
+  Node_index spr1_forced_x_ = k_no_node;
+  Node_index spr1_last_new_s_ = k_no_node;
+  int spr1_last_min_muts_ = -1, spr1_last_regions_ = -1, spr1_last_old_min_muts_ = -1;
+  double spr1_last_t_ = 0.0;
+  std::vector<std::tuple<double, Node_index, int, double, double>> spr1_last_top_;
 
   auto spr_move_core(
       Node_index X,

@@ -18,12 +18,16 @@ auto Spr_trace::plan_snapshots(const std::string& file, const std::string& trace
     auto fields = std::istringstream{line};
     auto step = int64_t{};
     auto tip = std::string{}, extra = std::string{};
-    if (not (fields >> step >> tip) || step <= 0 || (fields >> extra) || not tips_.contains(tip)
+    if (fields >> step >> tip && tip == "*" && step > 0 && not (fields >> extra)
+        && not snapshots_.contains(step) && pending_snapshots_.insert(step).second) {
+      continue;
+    }
+    if (tip == "*" || step <= 0 || (fields >> extra) || not tips_.contains(tip)
         || not snapshots_.emplace(step, tip).second) {
       throw std::invalid_argument("Expected unique positive step and one known tip per line");
     }
   }
-  if (snapshots_.empty()) { throw std::invalid_argument("Empty SPR snapshot plan"); }
+  if (snapshots_.empty() && pending_snapshots_.empty()) { throw std::invalid_argument("Empty SPR snapshot plan"); }
   snapshot_dir_ = trace_dir + "/snapshots";
   if (not std::filesystem::create_directory(snapshot_dir_)) {
     throw std::invalid_argument("Expected a fresh SPR snapshot directory");
@@ -35,12 +39,18 @@ auto Spr_trace::plan_snapshots(const std::string& file, const std::string& trace
 
 auto Spr_trace::snapshot(const Subrun& part, Node_index x) const -> void {
   auto it = snapshots_.find(step_);
-  if (it == snapshots_.end()) { return; }
+  auto any_tip = it == snapshots_.end() && not pending_snapshots_.empty() && *pending_snapshots_.begin() <= step_;
+  if (it == snapshots_.end() && not any_tip) { return; }
+  if (any_tip) {
+    while (not pending_snapshots_.empty() && *pending_snapshots_.begin() <= step_) {
+      pending_snapshots_.erase(pending_snapshots_.begin());
+    }
+  }
   const auto& tree = part.tree_;
   const auto& evo = *part.evo_;
   const auto& coal = *part.coalescent_prior_part_;
   const auto* sky = dynamic_cast<const Skygrid_pop_model*>(coal.pop_model_.get());
-  if (tree.at(x).name != it->second || not part.derived_quantities_valid_ || not part.includes_run_root_
+  if ((not any_tip && tree.at(x).name != it->second) || not part.derived_quantities_valid_ || not part.includes_run_root_
       || not part.topology_moves_enabled_ || not sky) {
     throw std::runtime_error("SPR snapshot requires the planned tip, free topology, root part and Skygrid");
   }

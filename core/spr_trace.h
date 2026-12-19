@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,8 @@ class Spr_trace {
     bool edge = false;
   };
   std::map<int64_t, std::string> snapshots_;
+  // Lower step bounds planned with the tip `*`: one capture at the first paired SPR at or after each bound.
+  mutable std::set<int64_t> pending_snapshots_;
   std::string snapshot_dir_;
   std::ofstream rates_;
   std::vector<Target> targets_;

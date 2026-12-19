@@ -2871,6 +2871,14 @@ auto Run::set_local_move_mix(const Local_move_mix& val) -> void {
   if (not (val.spr1_wide_fraction >= 0.0 && val.spr1_wide_fraction <= 1.0)) {
     throw std::invalid_argument("The fraction of wide SPR moves should be between 0 and 1");
   }
+  for (auto f : {val.spr1_narrow_annealing, val.spr1_wide_annealing}) {
+    if (not (std::isfinite(f) && f > 0.0 && f <= 1.0)) {
+      throw std::invalid_argument("SPR study annealing exponents should be in (0, 1]");
+    }
+  }
+  if (val.spr1_narrow_max_muts < 1) {
+    throw std::invalid_argument("The reach of narrow SPR moves should be at least 1 mutation");
+  }
   if (val.spr1_wide_max_muts < 1) {
     throw std::invalid_argument("The reach of wide SPR moves should be at least 1 mutation");
   }
