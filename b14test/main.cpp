@@ -2,6 +2,7 @@
 #include "move.hpp"
 #include "h20.hpp"
 #include "lr_core.hpp"
+#include "lr_testgen.hpp"
 #include "support.inc"
 #include "operator.inc"
 #include "checkpoint15.inc"
@@ -18,6 +19,7 @@
 #include "move22.inc"
 #include "lr.inc"
 #include "describe.inc"
+#include "lrsmall.inc"
 #include "ess.inc"
 #include "run16.inc"
 };
@@ -45,6 +47,7 @@ int main(int argc,char** argv) try {
     return Kernel_test_peer::run16(16,argv,argv[16]);
   }
   if (argc > 1 && std::string{argv[1]} == "--ess") { return Kernel_test_peer::ess(argc,argv); }
+  if (argc > 1 && std::string{argv[1]} == "--lrsmall") { return Kernel_test_peer::lrsmall(argc,argv); }
   if (argc > 3 && std::string{argv[1]} == "--describe") {
     // --describe SNAPSHOT CLI-ARGS...: settings of the research driver's Run and of the CLI's Run.
     auto s=Snapshot(argv[2]);
