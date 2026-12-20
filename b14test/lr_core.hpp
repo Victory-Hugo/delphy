@@ -738,6 +738,10 @@ inline auto write_candidate(const Phylo_tree& src, Columns& w, const std::map<Ke
 struct Options {
   std::optional<std::string> forced_x;  // diagnostics: a state-independent choice of X by tip or node name
   Faults faults{};
+  // Tests only: enumerate a given X, target branch (bottom node) and time instead of drawing them.  The densities
+  // are those of drawing them; the random stream is used only for the paths.
+  std::optional<int> fixed_x, fixed_target;
+  std::optional<double> fixed_tau;
 };
 
 inline auto elapsed_since(std::chrono::steady_clock::time_point t0) -> double {
@@ -760,7 +764,10 @@ inline auto propose(const Phylo_tree& t, const Model& m, const Config& cfg, Engi
   auto [wx, wsum] = x_weights(t, lambda, cfg.tension);
   need(wsum > 0, "no eligible subtree");
   auto X = -1;
-  {
+  if (opt.fixed_x) {
+    need(*opt.fixed_x >= 0 && *opt.fixed_x < std::ssize(wx) && wx[*opt.fixed_x] > 0, "fixed X not selectable");
+    X = *opt.fixed_x;
+  } else {
     auto u = u01(rng) * wsum;
     for (auto v = 0; v < std::ssize(wx); ++v) {
       if (wx[v] <= 0) { continue; }
@@ -807,7 +814,11 @@ inline auto propose(const Phylo_tree& t, const Model& m, const Config& cfg, Engi
   need(!std::isnan(lse_fwd) && lse_fwd < std::numeric_limits<Real>::infinity(), "forward normalisation");
   if (!std::isfinite(lse_fwd)) { d.stop = k_no_target; return d; }
   auto S2 = -1;
-  {
+  if (opt.fixed_target) {
+    if (std::ranges::find(k_fwd, *opt.fixed_target) == k_fwd.end() ||
+        !std::isfinite(branch(*opt.fixed_target).bins.log_norm)) { d.stop = k_no_target; return d; }
+    S2 = *opt.fixed_target;
+  } else {
     auto u = static_cast<Real>(u01(rng));
     for (auto v : k_fwd) {
       if (!std::isfinite(branch(v).bins.log_norm)) { continue; }
@@ -847,7 +858,9 @@ inline auto propose(const Phylo_tree& t, const Model& m, const Config& cfg, Engi
   const auto& b_new = branch(S2);
   const auto& b_old = branch(S);
   auto k = 0;
-  if (cfg.legacy) {
+  if (opt.fixed_tau) {
+    // handled below
+  } else if (cfg.legacy) {
     auto bin_mass = std::vector<double>{};
     for (auto i = 0; i < cfg.bins; ++i) {
       bin_mass.push_back(static_cast<double>(std::exp(b_new.bins.logw[i] - b_new.bins.log_norm)) *
@@ -874,7 +887,7 @@ inline auto propose(const Phylo_tree& t, const Model& m, const Config& cfg, Engi
     }
     need(k >= 0, "bin choice");
   }
-  auto tau = b_new.bins.cut[k] + (b_new.bins.cut[k + 1] - b_new.bins.cut[k]) * u01(rng);
+  auto tau = opt.fixed_tau ? *opt.fixed_tau : b_new.bins.cut[k] + (b_new.bins.cut[k + 1] - b_new.bins.cut[k]) * u01(rng);
   auto t_g2 = t.at(G2).t, t_s2 = t.at(S2).t, t_g = t.at(G).t, t_s = t.at(S).t, t_p = t.at(P).t;
   d.t_old = t_p;
   d.tau = tau;
