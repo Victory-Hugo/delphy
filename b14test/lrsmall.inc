@@ -3,7 +3,10 @@
   // every cycle; every chain starts from its own dispersed random tree with the same tip data.  One row per cycle
   // in PREFIX.tsv (arm, chain, cycle, topology, node times, event count, log posterior).
   static auto lrsmall(int argc, char** argv) -> int {
-    require(argc == 8, "--lrsmall scenario chains cycles lrn seed prefix");
+    require(argc == 8 || (argc == 9 && std::string{argv[8]} == "check"), "--lrsmall scenario chains cycles lrn seed prefix [check]");
+    auto checking = argc == 9;
+    auto checked = 0, failed = 0;
+    auto worst = 0.0, worst_q = 0.0;
     auto which = std::stoi(argv[2]);
     auto chains = std::stoi(argv[3]);
     auto cycles = std::stoi(argv[4]);
@@ -99,8 +102,15 @@
             r.do_mcmc_steps(steps);
             if (arm == 1) {
               for (auto j = 0; j < lrn; ++j) {
-                auto d = lr_move(r, {0, 0, 0, 0}, cfg, lr_rng, false);
+                auto d = lr_move(r, {0, 0, 0, 0}, cfg, lr_rng, checking);
                 require(d.stop != lrc::k_invalid, "lrsmall invalid LR proposal");
+                if (checking && d.stop == lrc::k_none) {
+                  ++checked;
+                  auto e = std::abs(d.check_error), eq = std::abs(d.check_q);
+                  if (!(e <= 1e-6) || !(eq <= 1e-9)) { ++failed; }
+                  worst = std::max(worst, e);
+                  worst_q = std::max(worst_q, eq);
+                }
                 acc += d.taken;
               }
             }
@@ -114,6 +124,11 @@
         bind(r);
         audit(r);
       }
+    }
+    if (checking) {
+      std::cout << "lrsmall_check checked " << checked << " failed " << failed << " worst " << worst << " worst_q " << worst_q
+                << std::endl;
+      if (failed || checked == 0) { return 3; }
     }
     std::cout << "PASS lrsmall " << sc.name << " chains " << chains << " cycles " << cycles << std::endl;
     return 0;
