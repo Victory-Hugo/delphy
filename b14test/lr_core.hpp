@@ -23,6 +23,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -65,17 +66,23 @@ struct Columns {
   std::map<int, Row> cache;
   Row ref;
 
-  Columns(const Phylo_tree& t, Tail sizes) : tree{t} {
+  // `ref_mismatch`, if given, is tail_ref_mismatches(t, sizes) for this reference sequence.
+  Columns(const Phylo_tree& t, Tail sizes, const std::vector<int>* ref_mismatch = nullptr) : tree{t} {
     L = t.num_sites();
     auto total = std::size_t{0};
     for (auto s : sizes) { total += s; }
     need(total <= static_cast<std::size_t>(L), "grouped column counts exceed the alignment length");
     V = L - static_cast<int>(total);
     auto start = V;
-    for (auto i = 0; i < 4; ++i) {
-      bounds[i] = start + static_cast<int>(sizes[i]);
-      for (; start < bounds[i]; ++start) {
-        if (index_of(t.ref_sequence.at(start)) != i) { extra.push_back(start); }
+    for (auto i = 0; i < 4; ++i) { bounds[i] = start + static_cast<int>(sizes[i]); start = bounds[i]; }
+    if (ref_mismatch) {
+      extra = *ref_mismatch;
+    } else {
+      start = V;
+      for (auto i = 0; i < 4; ++i) {
+        for (; start < bounds[i]; ++start) {
+          if (index_of(t.ref_sequence.at(start)) != i) { extra.push_back(start); }
+        }
       }
     }
     for (auto i : index_order_traversal(t)) {
@@ -127,6 +134,20 @@ struct Columns {
     return cache.emplace(i, std::move(data)).first->second;
   }
 };
+
+// Grouped columns whose reference base differs from their group's base; depends on the reference sequence only.
+inline auto tail_ref_mismatches(const Phylo_tree& t, Tail sizes) -> std::vector<int> {
+  auto total = std::size_t{0};
+  for (auto s : sizes) { total += s; }
+  need(total <= static_cast<std::size_t>(t.num_sites()), "grouped column counts exceed the alignment length");
+  auto start = t.num_sites() - static_cast<int>(total);
+  auto out = std::vector<int>{};
+  for (auto i = 0; i < 4; ++i) {
+    auto end = start + static_cast<int>(sizes[i]);
+    for (; start < end; ++start) { if (index_of(t.ref_sequence.at(start)) != i) { out.push_back(start); } }
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Exact Kingman density of the node times for a staircase population curve, with tips at any times.
@@ -422,6 +443,10 @@ struct Model {
   std::vector<double> knots, gamma;
   const Calibration_set* calibrations = nullptr;
   std::vector<int> anchors;  // current calibration nodes
+  // Optional cache of tail_ref_mismatches for the current reference sequence.
+  std::shared_ptr<const std::vector<int>> ref_mismatch;
+  // Check the integrity of every candidate (tests); otherwise the caller checks only the candidates it commits.
+  bool verify_every_candidate = true;
 };
 enum Stop : int {
   k_none = 0, k_no_target = 1, k_missing_pattern = 2, k_calibration = 3, k_age_boundary = 4, k_reverse_shortlist = 5,
@@ -594,8 +619,8 @@ struct Unrepresentable {};
 
 // Draw the junction states and conditional paths of s' and write the candidate tree.
 inline auto write_candidate(const Phylo_tree& src, Columns& w, const std::map<Key, Group>& gs, const Matrix& q,
-                            int X, int P, int G, int S, int G2, int S2, double tau, Engine& rng, bool legacy)
-    -> Phylo_tree {
+                            int X, int P, int G, int S, int G2, int S2, double tau, Engine& rng, bool legacy,
+                            bool verify = true) -> Phylo_tree {
   auto t = src;
   auto t_g = t.at(G).t, t_s = t.at(S).t, t_x = t.at(X).t, t_g2 = t.at(G2).t, t_s2 = t.at(S2).t;
   auto a = b15ctmc::transition(q, tau - t_g2);
@@ -730,7 +755,7 @@ inline auto write_candidate(const Phylo_tree& src, Columns& w, const std::map<Ke
     }
     sort_mutations(v.mutations);
   }
-  assert_phylo_tree_integrity(t, true);
+  if (verify) { assert_phylo_tree_integrity(t, true); }
   return t;
 }
 
@@ -755,7 +780,7 @@ inline auto propose(const Phylo_tree& t, const Model& m, const Config& cfg, Engi
   need(cfg.cost >= 0 && cfg.shortlist >= 1 && cfg.bins >= 1 && cfg.tension >= 0 && std::isfinite(cfg.cost) &&
        std::isfinite(cfg.tension), "settings");
   auto d = Proposal{};
-  auto w = Columns{t, m.tail};
+  auto w = Columns{t, m.tail, m.ref_mismatch.get()};
   auto spectral = Spectral{m.q, cfg.legacy};
   auto lambda = lambda_of(m.q, w);
   need(std::isfinite(lambda) && lambda > 0, "total rate");
@@ -916,7 +941,7 @@ inline auto propose(const Phylo_tree& t, const Model& m, const Config& cfg, Engi
   d.stage[1] = elapsed_since(tick);
   auto gs = groups(w, m.tail, {G, S, X, G2, S2});
   try {
-    d.candidate = write_candidate(t, w, gs, m.q, X, P, G, S, G2, S2, tau, rng, cfg.legacy);
+    d.candidate = write_candidate(t, w, gs, m.q, X, P, G, S, G2, S2, tau, rng, cfg.legacy, m.verify_every_candidate);
   } catch (const Unrepresentable&) {
     d.stop = k_unrepresentable;
     return d;
@@ -968,7 +993,7 @@ inline auto accept(const Proposal& d, Engine& rng) -> bool {
 // Recomputation from scratch of log q (choice of X, target branch above `target`, time `tau`) in `t`, with the
 // path factors excluded.  -inf if `target` is outside the shortlist.
 inline auto log_q(const Phylo_tree& t, const Model& m, const Config& cfg, int X, int target, double tau) -> Real {
-  auto w = Columns{t, m.tail};
+  auto w = Columns{t, m.tail, m.ref_mismatch.get()};
   auto spectral = Spectral{m.q, cfg.legacy};
   auto lambda = lambda_of(m.q, w);
   auto [wx, wsum] = x_weights(t, lambda, cfg.tension);

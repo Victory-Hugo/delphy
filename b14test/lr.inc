@@ -23,6 +23,15 @@
     require(s != nullptr && s->type() == Skygrid_pop_model::Type::k_staircase, "LR needs a staircase Skygrid");
   }
 
+  // Cache of the grouped columns whose reference differs from their group base, per reference version.
+  struct Lr_ref_cache {
+    const void* run = nullptr;
+    int64_t version = -1;
+    online::Tail sizes{};
+    std::shared_ptr<const std::vector<int>> list;
+  };
+  static auto lr_ref_cache() -> Lr_ref_cache& { static auto c = Lr_ref_cache{}; return c; }
+
   static auto lr_model(const Run& r, online::Tail sizes) -> lrc::Model {
     lr_guard(r);
     auto m = lrc::Model{};
@@ -35,7 +44,34 @@
     m.gamma = sky(r).gamma();
     m.calibrations = &r.calibrations_;
     m.anchors = r.calibration_nodes_;
+    auto& c = lr_ref_cache();
+    if (c.run != &r || c.version != static_cast<int64_t>(r.ref_version_) || c.sizes != sizes || !c.list) {
+      c = Lr_ref_cache{&r, static_cast<int64_t>(r.ref_version_), sizes,
+                       std::make_shared<const std::vector<int>>(lrc::tail_ref_mismatches(r.tree_, m.tail))};
+    }
+    m.ref_mismatch = c.list;
+    m.verify_every_candidate = false;
     return m;
+  }
+
+  // Commit a checked candidate in place.  Equivalent to stage15 followed by a move: the generators are restored to
+  // their state before the commit, as stage15 does on its copy.
+  static auto lr_commit(Run& r, Phylo_tree candidate, const std::vector<int>& anchors) -> void {
+    assert_phylo_tree_integrity(candidate, true);
+    auto bitgen = r.bitgen_;
+    auto sub0 = r.subbitgens_[0];
+    if (not r.ref_cum_Q_l_is_current()) { (void)r.cur_ref_cum_Q_l(); }
+    if (not r.ref_site_stats_inputs_unchanged()) { (void)r.cur_ref_site_stats(); }
+    require(r.ref_cum_Q_l_is_current() && r.ref_site_stats_inputs_unchanged(), "LR commit: stale reference");
+    r.tree_ = std::move(candidate);
+    r.invalidate_derived_quantities_same_reference();
+    r.calibration_nodes_ = anchors;
+    r.repartition();
+    r.validate_derived_quantities();
+    r.push_global_params_to_subruns();
+    r.subruns_.front().validate_derived_quantities();
+    r.bitgen_ = bitgen;
+    r.subbitgens_[0] = sub0;
   }
 
   // One LR proposal on the Run.  With `checking`, the candidate is staged and the native posterior difference and the
@@ -88,6 +124,7 @@
         }
         return out;
       };
+      assert_phylo_tree_integrity(*p.candidate, true);
       auto w_old = lrc::Columns{r.tree_, m.tail};
       auto w_new = lrc::Columns{*p.candidate, m.tail};
       auto analytic = (raw(*p.candidate, w_new, {p.S, p.P, p.S2, p.X}) - raw(r.tree_, w_old, {p.P, p.S, p.X, p.S2}))
@@ -103,8 +140,12 @@
     }
     if (taken) {
       auto c0 = online::Timer::now();
-      auto next = stage15(r, std::move(*p.candidate), p.anchors, 0);
-      r = std::move(*next);
+      if (cfg.legacy) {
+        auto next = stage15(r, std::move(*p.candidate), p.anchors, 0);
+        r = std::move(*next);
+      } else {
+        lr_commit(r, std::move(*p.candidate), p.anchors);
+      }
       d.commit_s = online::elapsed(c0);
     }
     d.taken = taken;
