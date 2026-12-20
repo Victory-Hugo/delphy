@@ -14,6 +14,8 @@
     uint64_t lr_seed = 0;
     Lr_config lr;
     int threads = 1;          // tree parts and pool threads; only for the plain local mix
+    int trees_every = 0;      // write the tree every k cycles (diagnostics, no random numbers)
+    int colprof_every = 0;    // write original columns with >= 2 events every k cycles
     std::string text;
   };
 
@@ -61,6 +63,8 @@
       else if (key == "lseed") { c.lr_seed = std::stoull(value); }
       else if (key == "lrlegacy") { c.lr.legacy = integer() != 0; }
       else if (key == "threads") { c.threads = integer(); }
+      else if (key == "trees") { c.trees_every = integer(); }
+      else if (key == "colprof") { c.colprof_every = integer(); }
       else { require(false, ("unknown ESS option " + key).c_str()); }
     }
     return c;
@@ -240,6 +244,16 @@
       f << ";\n";
     };
     write_tree(prefix + ".start.nwk");
+    auto trees_out = std::ofstream{};
+    if (cfg.trees_every > 0) {
+      trees_out.open(prefix + ".trees.nwk");
+      trees_out.exceptions(std::ios::badbit | std::ios::failbit);
+    }
+    auto colprof_out = std::ofstream{};
+    if (cfg.colprof_every > 0) {
+      colprof_out.open(prefix + ".colprof");
+      colprof_out.exceptions(std::ios::badbit | std::ios::failbit);
+    }
     if (const char* n = std::getenv("ESS_LR_CHECK")) {
       // Diagnostics: every proposal is staged and the native posterior difference compared with the analytic one.
       auto worst = 0., worst_q = 0.;
@@ -425,6 +439,22 @@
           << (cfg.b11 && i ? c.result.status : std::string{"-"}) << '\t' << f << '\t' << fs
           << '\t' << ordinary << '\t' << (i % 100 == 0 ? online::digest(b11_rng.str()) : std::string{"-"}) << '\t' << extra_state
           << '\t' << extra_s << '\t' << lr_state << '\t' << lr_s << '\t' << lr_stops << '\t' << lr_commit_s << '\n';
+      if (cfg.trees_every > 0 && i % cfg.trees_every == 0) {
+        write_tree(prefix + ".tmp.nwk");
+        auto in = std::ifstream{prefix + ".tmp.nwk"};
+        trees_out << i << '\t' << in.rdbuf();
+        trees_out.flush();
+      }
+      if (cfg.colprof_every > 0 && i % cfg.colprof_every == 0) {
+        auto per = std::map<int,int>{};
+        for (auto v : index_order_traversal(r.tree_)) {
+          if (v == r.tree_.root) { continue; }
+          for (const auto& m : r.tree_.at(v).mutations) { if (m.site < online::V) { ++per[m.site]; } }
+        }
+        colprof_out << i;
+        for (const auto& [site, k] : per) { if (k >= 2) { colprof_out << '\t' << site + 1 << ':' << k; } }
+        colprof_out << '\n';
+      }
       if (i % 50 == 0) { out.flush(); }
     }
     out.close();
