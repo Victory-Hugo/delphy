@@ -13,6 +13,7 @@
     int lr_count = 1;         // proposals per invocation
     uint64_t lr_seed = 0;
     Lr_config lr;
+    int threads = 1;          // tree parts and pool threads; only for the plain local mix
     std::string text;
   };
 
@@ -58,6 +59,8 @@
       else if (key == "lrtension") { c.lr.tension = number(); }
       else if (key == "lrbins") { c.lr.bins = integer(); }
       else if (key == "lseed") { c.lr_seed = std::stoull(value); }
+      else if (key == "lrlegacy") { c.lr.legacy = integer() != 0; }
+      else if (key == "threads") { c.threads = integer(); }
       else { require(false, ("unknown ESS option " + key).c_str()); }
     }
     return c;
@@ -168,7 +171,17 @@
     auto cfg = parse_ess(argv[6]);
     auto prefix = std::string{argv[7]};
     require(cycles > 0, "ESS cycles");
-    auto pool = ctpl::thread_pool{1};
+    auto diagnostic = std::getenv("ESS_LR_CHECK") != nullptr || std::getenv("ESS_PROBE_TIP") != nullptr;
+    if (not diagnostic) {
+      // Chains never inherit diagnostic switches.
+      for (auto key : {"ESS_LR_FORCE_X", "ESS_PROBE_TRIES"}) {
+        require(std::getenv(key) == nullptr, (std::string{"diagnostic switch set: "} + key).c_str());
+      }
+    }
+    require(cfg.threads >= 1 && cfg.threads <= 64, "ESS threads");
+    require(cfg.threads == 1 || (not cfg.b11 && cfg.extra_every == 0 && cfg.lr_every == 0 && cfg.fitch_every == 0),
+            "ESS threads > 1 only for the plain local mix");
+    auto pool = ctpl::thread_pool{cfg.threads};
     auto live = init(pool, snap, run_seed);
     auto& r = *live;
     r.set_local_move_mix(cfg.mix);
@@ -179,6 +192,10 @@
     guard15(r);
     audit(r);
     require(r.step_ == 0 && r.exact_batches_proposed_ == 0 && r.local_moves_per_global_move_ == 41700, "ESS start");
+    if (cfg.threads > 1) {
+      r.set_num_parts(cfg.threads);
+      bind(r);
+    }
     require(cfg.extra_every == 0 || cfg.extra_seed != 0, "ESS extra update needs eseed");
     auto mix64 = [](uint64_t z) { z += 0x9e3779b97f4a7c15ULL; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
                                   z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); };
@@ -196,7 +213,7 @@
     out.exceptions(std::ios::badbit | std::ios::failbit);
     out << std::setprecision(17);
     out << "cycle\telapsed_s\tnumMuts\tn_orig\tn_added\trootHeight\tclockRate\tage_X\tposterior\ttau"
-           "\tbatch_accept\tb11_status\tfitch\tfitch_s\tordinary_s\tb11_rng_sha\textra\textra_s\tlr\tlr_s\n";
+           "\tbatch_accept\tb11_status\tfitch\tfitch_s\tordinary_s\tb11_rng_sha\textra\textra_s\tlr\tlr_s\tlr_stops\tlr_commit_s\n";
     auto prof = std::ofstream{};
     if (cfg.profile_every > 0) {
       require(cfg.fitch_every > 0 && cfg.profile_every % cfg.fitch_every == 0, "ESS profile cadence");
@@ -227,12 +244,22 @@
       // Diagnostics: every proposal is staged and the native posterior difference compared with the analytic one.
       auto worst = 0., worst_q = 0.;
       auto counts = std::map<std::string,int>{};
+      auto forced = std::optional<std::string>{};
+      if (const char* f = std::getenv("ESS_LR_FORCE_X")) { forced = std::string{f}; }
+      auto tol = 1e-6, tol_q = 1e-9;
+      auto checked = 0, checked_q = 0, nonfinite = 0, failed = 0;
       for (auto k = 0; k < std::stoi(n); ++k) {
-        auto dd = lr_move(r, panel.sizes, cfg.lr, lr_rng, true);
+        auto dd = lr_move(r, panel.sizes, cfg.lr, lr_rng, true, forced);
         auto state = dd.stop ? "stop" + std::to_string(dd.stop) : dd.taken ? std::string{"accept"} : std::string{"reject"};
         ++counts[state];
-        if (std::isfinite(dd.check_error)) { worst = std::max(worst, std::abs(dd.check_error)); }
-        if (std::isfinite(dd.check_q)) { worst_q = std::max(worst_q, std::abs(dd.check_q)); }
+        if (dd.stop == 0) {
+          if (std::isfinite(dd.check_error)) { ++checked; worst = std::max(worst, std::abs(dd.check_error)); failed += std::abs(dd.check_error) > tol; }
+          else { ++nonfinite; }
+          if (!forced) {
+            if (std::isfinite(dd.check_q)) { ++checked_q; worst_q = std::max(worst_q, std::abs(dd.check_q)); failed += std::abs(dd.check_q) > tol_q; }
+            else { ++nonfinite; }
+          }
+        }
         auto sib = [&](int v) {
           if (v < 0) { return std::string{"-"}; }
           auto st = std::vector<int>{v};
@@ -252,9 +279,13 @@
                   << ',' << dd.stage[2] << ',' << dd.stage[3] << '\n';
         if (dd.taken) { audit(r); }
       }
-      for (const auto& [k, v] : counts) { std::cout << "lrcount " << k << ' ' << v << '\n'; }
+      auto total = 0;
+      for (const auto& [k, v] : counts) { std::cout << "lrcount " << k << ' ' << v << '\n'; total += v; }
+      std::cout << "lrsummary attempts " << total << " checked_posterior " << checked << " checked_q " << checked_q
+                << " nonfinite " << nonfinite << " failed " << failed << " tol " << tol << " tol_q " << tol_q << '\n';
       std::cout << "lrworst " << worst << " q " << worst_q << std::endl;
-      return 0;
+      require(total == std::stoi(n), "LR check: unaccounted attempts");
+      return failed == 0 && nonfinite == 0 ? 0 : 3;
     }
     if (const char* probe = std::getenv("ESS_PROBE_TIP")) {
       // Diagnostics: repeated forced wide SPR on one tip of the subrun, outside the exact batch correction.
@@ -350,14 +381,18 @@
         require(r.step_ == 41700LL * i, "ESS extra update changed the step count");
       }
       auto lr_state = std::string{"-"};
-      auto lr_s = 0.;
+      auto lr_s = 0., lr_commit_s = 0.;
+      auto lr_stops = std::string{"-"};
       if (i && cfg.lr_every > 0 && i % cfg.lr_every == 0) {
         auto acc = 0, stops = 0;
+        lr_stops.clear();
         for (auto k = 0; k < cfg.lr_count; ++k) {
           auto dd = lr_move(r, panel.sizes, cfg.lr, lr_rng, false);
           lr_s += dd.seconds;
+          lr_commit_s += dd.commit_s;
           acc += dd.taken;
           stops += dd.stop != 0;
+          lr_stops += (k ? "," : "") + std::to_string(dd.stop) + (dd.taken ? "a" : dd.stop ? "" : "r");
         }
         lr_state = std::to_string(acc) + "/" + std::to_string(cfg.lr_count) + "/" + std::to_string(stops);
         require(r.step_ == 41700LL * i, "ESS long-range regraft changed the step count");
@@ -389,7 +424,7 @@
           << (r.exact_batches_accepted_ - accepted) << '\t'
           << (cfg.b11 && i ? c.result.status : std::string{"-"}) << '\t' << f << '\t' << fs
           << '\t' << ordinary << '\t' << (i % 100 == 0 ? online::digest(b11_rng.str()) : std::string{"-"}) << '\t' << extra_state
-          << '\t' << extra_s << '\t' << lr_state << '\t' << lr_s << '\n';
+          << '\t' << extra_s << '\t' << lr_state << '\t' << lr_s << '\t' << lr_stops << '\t' << lr_commit_s << '\n';
       if (i % 50 == 0) { out.flush(); }
     }
     out.close();

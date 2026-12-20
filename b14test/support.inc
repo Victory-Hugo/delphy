@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "run.h"
+#include "cmdline.h"
 #include "snapshot.inc"
 #include "history.hpp"
 #include "ledger.hpp"
