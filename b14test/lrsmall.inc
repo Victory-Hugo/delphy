@@ -51,6 +51,17 @@
       while (!up.contains(v)) { v = t.at(v).parent; }
       return t.at(v).t;
     };
+    // The generating state is a draw from the joint model the chains target: its summaries are the truth for
+    // simulation-based calibration.
+    {
+      auto muts = 0;
+      for (auto v = 0; v < std::ssize(data); ++v) { muts += static_cast<int>(std::ssize(data.at(v).mutations)); }
+      auto truth = std::ofstream{prefix + ".truth.tsv"};
+      truth.exceptions(std::ios::badbit | std::ios::failbit);
+      truth << std::setprecision(12) << "topology\troot_t\tt01\tt02\tnum_muts\n"
+            << topo(data) << '\t' << data.at_root().t << '\t' << mrca_t(data, "T0", "T1") << '\t' << mrca_t(data, "T0", "T2")
+            << '\t' << muts << '\n';
+    }
     // Generic GTR from the generator.
     auto m = parse_subst_model("GTR+FO");
     for (auto a : k_all_real_seq_letters) { m.pi_a[a] = in.pi[index_of(a)]; }
