@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "distributions.h"
+#include "long_range_regraft.h"
 #include "tree_partitioning.h"
 #include "phylo_tree_calc.h"
 #include "dates.h"
@@ -1376,10 +1377,16 @@ auto Run::do_mcmc_steps(int substeps) -> void {
         reassemble();
       }
       step_ += steps_before_next_global_move;
+      // A long-range regraft due at the end of this call runs after the final `normalize_root` below
+      if (step_ < target_step && long_range_regraft_due()) {
+        normalize_root();
+        run_long_range_regrafts();
+      }
     }
   }
   
   normalize_root();
+  if (long_range_regraft_due()) { run_long_range_regrafts(); }
   
   assert_cur_tip_sequences_compatible_with_original_ones();
   assert_phylo_tree_integrity(tree_, paranoid_);
@@ -2883,6 +2890,124 @@ auto Run::set_local_move_mix(const Local_move_mix& val) -> void {
     throw std::invalid_argument("The reach of wide SPR moves should be at least 1 mutation");
   }
   local_move_mix_ = val;
+}
+
+auto Run::check_long_range_regraft_supported() const -> void {
+  if (num_parts_ != 1) {
+    throw std::invalid_argument("The long-range regraft needs a single tree part (--v0-threads 1)");
+  }
+  if (not exact_coalescent_correction_) {
+    throw std::invalid_argument("The long-range regraft needs the exact coalescent correction");
+  }
+  if (not topology_moves_enabled_) {
+    throw std::invalid_argument("The long-range regraft changes the topology and cannot be used with a fixed topology");
+  }
+  if (evo_.num_partitions() != 1) {
+    throw std::invalid_argument("The long-range regraft needs a single site partition");
+  }
+  if (alpha_move_enabled_ || not evo_nu_l_all_ones()) {
+    throw std::invalid_argument("The long-range regraft does not support site rate heterogeneity");
+  }
+  if (mpox_hack_enabled_) {
+    throw std::invalid_argument("The long-range regraft does not support the mpox hack");
+  }
+  const auto* sky = dynamic_cast<const Skygrid_pop_model*>(pop_model_.get());
+  if (sky == nullptr || sky->type() != Skygrid_pop_model::Type::k_staircase) {
+    throw std::invalid_argument("The long-range regraft needs a staircase Skygrid population model");
+  }
+}
+
+auto Run::set_long_range_regraft_settings(const Long_range_regraft_settings& val) -> void {
+  if (val.every < 0) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The long-range regraft interval should be 0 (off) or a positive number of batches (got %d)", val.every));
+  }
+  if (val.every > 0 && val.count < 1) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The number of long-range regraft proposals should be at least 1 (got %d)", val.count));
+  }
+  auto grouped = int64_t{0};
+  for (auto n : val.grouped_constant_sites) {
+    if (n < 0) { throw std::invalid_argument("Grouped constant site counts should not be negative"); }
+    grouped += n;
+  }
+  if (grouped > tree_.num_sites()) {
+    throw std::invalid_argument(absl::StrFormat(
+        "%d grouped constant sites declared for the long-range regraft, but the alignment has only %d sites",
+        grouped, tree_.num_sites()));
+  }
+  if (val.every > 0) { check_long_range_regraft_supported(); }
+  long_range_regraft_ = val;
+  // The stream of a chain started at step 0 depends on the seed alone; a resumed chain gets a stream of its own.
+  auto mix = [](uint64_t z) {
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  };
+  auto s = mix(val.seed + 3);
+  if (step_ > 0) { s = mix(s ^ static_cast<uint64_t>(step_)); }
+  long_range_regraft_bitgen_.seed(s);
+  long_range_regraft_ref_mismatches_.reset();
+  long_range_regraft_ref_version_ = -1;
+}
+
+auto Run::long_range_regraft_due() const -> bool {
+  return long_range_regraft_.every > 0 && step_ > 0 && step_ == next_global_move_step_ &&
+      (step_ / local_moves_per_global_move_) % long_range_regraft_.every == 0;
+}
+
+auto Run::run_long_range_regrafts() -> void {
+  check_long_range_regraft_supported();
+  CHECK_EQ(std::ssize(subruns_), 1);
+  for (auto k = 0; k != long_range_regraft_.count; ++k) {
+    auto m = lr::Model{};
+    const auto& site_model = evo_.partition_evo_model.at(0);
+    for (auto a : k_all_real_seq_letters) {
+      for (auto b : k_all_real_seq_letters) { m.q[index_of(a)][index_of(b)] = site_model.mu * site_model.q_ab[a][b]; }
+    }
+    for (auto c = 0; c != 4; ++c) {
+      m.tail[c] = static_cast<std::size_t>(long_range_regraft_.grouped_constant_sites[c]);
+    }
+    const auto& sky = dynamic_cast<const Skygrid_pop_model&>(*pop_model_);
+    m.knots = sky.x();
+    m.gamma = sky.gamma();
+    m.calibrations = &calibrations_;
+    m.anchors = calibration_nodes_;
+    if (not long_range_regraft_ref_mismatches_ || long_range_regraft_ref_version_ != ref_version_) {
+      long_range_regraft_ref_mismatches_ =
+          std::make_shared<const std::vector<int>>(lr::tail_ref_mismatches(tree_, m.tail));
+      long_range_regraft_ref_version_ = ref_version_;
+    }
+    m.ref_mismatch = long_range_regraft_ref_mismatches_;
+    m.verify_every_candidate = false;
+
+    ++long_range_regraft_counts_.proposed;
+    auto p = lr::propose(tree_, m, lr::Config{}, long_range_regraft_bitgen_);
+    if (p.stop != lr::k_none) {
+      ++long_range_regraft_counts_.stopped;
+      continue;
+    }
+    if (not lr::accept(p, long_range_regraft_bitgen_)) { continue; }
+    ++long_range_regraft_counts_.accepted;
+
+    // Commit in place.  The run's own random number streams are left as they were.
+    assert_phylo_tree_integrity(*p.candidate, true);
+    auto bitgen = bitgen_;
+    auto subbitgen = subbitgens_.at(0);
+    if (not ref_cum_Q_l_is_current()) { (void)cur_ref_cum_Q_l(); }
+    if (not ref_site_stats_inputs_unchanged()) { (void)cur_ref_site_stats(); }
+    CHECK(ref_cum_Q_l_is_current() && ref_site_stats_inputs_unchanged());
+    tree_ = std::move(*p.candidate);
+    invalidate_derived_quantities_same_reference();
+    calibration_nodes_ = std::move(p.anchors);
+    repartition();
+    validate_derived_quantities();
+    push_global_params_to_subruns();
+    subruns_.front().validate_derived_quantities();
+    bitgen_ = bitgen;
+    subbitgens_.at(0) = subbitgen;
+  }
 }
 
 auto Run::set_ratio_move_weight(double weight) -> void {

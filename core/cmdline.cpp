@@ -359,6 +359,25 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "[Very Advanced] How many mutations away from the current attachment point those SPR moves may look; 0 for no "
        "limit.",
        cxxopts::value<int>()->default_value("0"))
+      ("v0-spr-narrow-max-muts",
+       "[Very Advanced] How many mutations away from the current attachment point the other SPR moves may look; "
+       "the historical value is 1.",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-long-range-regraft-every",
+       "[Experimental] After every this many batches of local moves (see --v0-local-moves-per-node-per-global-move), "
+       "make --v0-long-range-regraft-count long-range regraft proposals: a subtree is moved to a branch anywhere in "
+       "the tree, with the histories of the affected branches integrated out, and the move is accepted or rejected "
+       "against the full posterior.  The sampled distribution is unchanged.  Needs --v0-threads 1, "
+       "--v0-exact-coalescent-correction, a staircase Skygrid population model, one site partition, no site rate "
+       "heterogeneity and a free topology.  0 (the default) turns it off.",
+       cxxopts::value<int>()->default_value("0"))
+      ("v0-long-range-regraft-count",
+       "[Experimental] Number of long-range regraft proposals each time (see --v0-long-range-regraft-every)",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-long-range-regraft-seed",
+       "[Experimental] Seed of the random number stream of the long-range regraft, which is separate from the stream "
+       "of the other moves (default: derived from --v0-seed)",
+       cxxopts::value<uint64_t>())
       ("v0-skip-fixed-tip-moves",
        "Leave the tip-date move out of the local move mix in every part of the tree whose tips all have a "
        "fixed sampling date (identical lower and upper date bound), where that move cannot change the "
@@ -1006,6 +1025,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     auto human_mode = opts["v0-human-mode"].as<bool>();
     auto human_no_time_signal = false;
     auto human_observed_sites = 0;  // sites that are observed in at least one sample
+    auto human_constant_sites_appended = Seq_vector<Site_index>{0, 0, 0, 0};
     if (not human_mode) {
       for (const auto* name : {"v0-human-reference-standard", "v0-human-expected-length", "v0-human-reference-fasta",
                                "v0-human-reference-id", "v0-human-metadata", "v0-human-uniform-sample-date",
@@ -1161,6 +1181,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
         }
         human_no_time_signal = result.audit.no_time_signal;
         human_observed_sites = result.audit.num_sites - result.audit.num_never_observed_sites;
+        human_constant_sites_appended = result.audit.num_constant_sites_appended;
         maple_file = std::move(result.maple);
       } catch (const Human_input_error& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
@@ -1683,6 +1704,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       mix.subtree_slide = weights[3];
       mix.spr1 = weights[4];
       mix.spr1_wide_fraction = opts["v0-spr-wide-fraction"].as<double>();
+      mix.spr1_narrow_max_muts = opts["v0-spr-narrow-max-muts"].as<int>();
       auto wide_max_muts = opts["v0-spr-wide-max-muts"].as<int>();
       if (wide_max_muts != 0) { mix.spr1_wide_max_muts = wide_max_muts; }
       try {
@@ -2770,6 +2792,29 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                || opts.count("v0-marginal-node-time-window") > 0) {
       std::cerr << "ERROR: --v0-marginal-node-time-weight and --v0-marginal-node-time-window need "
                 << "--v0-marginal-node-time-move\n";
+      std::exit(EXIT_FAILURE);
+    }
+
+    if (opts["v0-long-range-regraft-every"].as<int>() != 0) {
+      auto lr = Run::Long_range_regraft_settings{};
+      lr.every = opts["v0-long-range-regraft-every"].as<int>();
+      lr.count = opts["v0-long-range-regraft-count"].as<int>();
+      lr.seed = opts.count("v0-long-range-regraft-seed") > 0
+          ? opts["v0-long-range-regraft-seed"].as<uint64_t>()
+          : (uint64_t{run->prng_seed()} << 32) ^ 0x4c52'5267'7261'6674ULL;
+      for (auto a : k_all_real_seq_letters) { lr.grouped_constant_sites[index_of(a)] = human_constant_sites_appended[a]; }
+      try {
+        run->set_long_range_regraft_settings(lr);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-long-range-regraft-every: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << absl::StreamFormat(
+          "Long-range regraft: ON (%d proposal%s after every %d batch%s; experimental)\n",
+          lr.count, lr.count == 1 ? "" : "s", lr.every, lr.every == 1 ? "" : "es");
+    } else if (opts.count("v0-long-range-regraft-seed") > 0 || opts["v0-long-range-regraft-count"].as<int>() != 1) {
+      std::cerr << "ERROR: --v0-long-range-regraft-count and --v0-long-range-regraft-seed need "
+                << "--v0-long-range-regraft-every\n";
       std::exit(EXIT_FAILURE);
     }
 

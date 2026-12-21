@@ -2,11 +2,13 @@
 #define DELPHY_RUN_H_
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <typeinfo>
 #include <utility>
+#include <vector>
 
 #include "ctpl_stl.h"
 
@@ -152,6 +154,32 @@ class Run {
   auto local_move_mix() const -> const Local_move_mix& { return local_move_mix_; }
   auto set_local_move_mix(const Local_move_mix& val) -> void;
   auto set_spr_trace(std::shared_ptr<Spr_trace> trace) -> void { spr_trace_ = std::move(trace); }
+
+  // Opt-in long-range integrated regraft (see `long_range_regraft.h`): after every `every`-th batch of local moves,
+  // `count` proposals that move a subtree anywhere in the tree with the histories of the affected branches integrated
+  // out, each accepted or rejected by Metropolis-Hastings against the full posterior.  Its random numbers come from
+  // a stream of their own, derived from `seed`, so that turning it on does not change the other moves' streams.
+  // `grouped_constant_sites` are the counts of the constant sites of state A, C, G and T that were appended, in that
+  // order, after the input sites (see `--v0-human-snp-only-constant-sites`); they only speed up the proposal.
+  // It needs one tree part, the exact coalescent correction, one site partition without site rate heterogeneity, a
+  // staircase Skygrid population model and a free topology; `set_long_range_regraft_settings` and every use check
+  // this.  `every == 0` (the default) turns it off and leaves the chain unchanged.
+  struct Long_range_regraft_settings {
+    int every = 0;
+    int count = 1;
+    uint64_t seed = 0;
+    std::array<int64_t, 4> grouped_constant_sites{};
+  };
+  struct Long_range_regraft_counts {
+    int64_t proposed = 0;
+    int64_t accepted = 0;
+    int64_t stopped = 0;  // proposals without a valid candidate or reverse move, never committed
+  };
+  auto long_range_regraft_settings() const -> const Long_range_regraft_settings& { return long_range_regraft_; }
+  auto set_long_range_regraft_settings(const Long_range_regraft_settings& val) -> void;
+  auto long_range_regraft_counts() const -> const Long_range_regraft_counts& { return long_range_regraft_counts_; }
+  // Throws `std::invalid_argument` naming the first model setting the long-range regraft does not support
+  auto check_long_range_regraft_supported() const -> void;
   // Number of (population size, growth rate) move pairs made in every global step of an exponential
   // population model; the historical value is 50.
   auto pop_moves_per_global_move() const -> int { return pop_moves_per_global_move_; }
@@ -872,6 +900,14 @@ class Run {
   double coal_prior_fixed_t_step_ = 0.0;
   bool skip_fixed_tip_moves_ = false;
   Local_move_mix local_move_mix_{};
+  Long_range_regraft_settings long_range_regraft_{};
+  Long_range_regraft_counts long_range_regraft_counts_{};
+  std::mt19937_64 long_range_regraft_bitgen_{};
+  // Grouped constant sites whose reference state differs from their group's state, for `long_range_regraft_ref_version_`
+  std::shared_ptr<const std::vector<int>> long_range_regraft_ref_mismatches_;
+  int64_t long_range_regraft_ref_version_ = -1;
+  auto long_range_regraft_due() const -> bool;
+  auto run_long_range_regrafts() -> void;
   int pop_moves_per_global_move_ = 50;
   bool fast_global_step_ = false;
   double root_displace_scale_factor_ = 1.0;
