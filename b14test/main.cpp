@@ -20,6 +20,7 @@
 #include "lr.inc"
 #include "describe.inc"
 #include "lrsmall.inc"
+#include "lrequiv.inc"
 #include "ess.inc"
 #include "run16.inc"
 };
@@ -48,6 +49,7 @@ int main(int argc,char** argv) try {
   }
   if (argc > 1 && std::string{argv[1]} == "--ess") { return Kernel_test_peer::ess(argc,argv); }
   if (argc > 1 && std::string{argv[1]} == "--lrsmall") { return Kernel_test_peer::lrsmall(argc,argv); }
+  if (argc > 1 && std::string{argv[1]} == "--lrequiv") { return Kernel_test_peer::lrequiv(argc,argv); }
   if (argc > 3 && std::string{argv[1]} == "--describe") {
     // --describe SNAPSHOT CLI-ARGS...: settings of the research driver's Run and of the CLI's Run.
     auto s=Snapshot(argv[2]);
