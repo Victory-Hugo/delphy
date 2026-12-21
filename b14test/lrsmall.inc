@@ -1,10 +1,13 @@
-  // --lrsmall SCENARIO CHAINS CYCLES LRN SEED PREFIX: the long-range regraft combined with Delphy's ordinary
+  // --lrsmall SCENARIO CHAINS CYCLES LRN SEED PREFIX [check|truth]: the long-range regraft combined with Delphy's ordinary
   // updates on a small generated data set.  Arm 0 runs the ordinary updates only, arm 1 adds LRN proposals after
   // every cycle; every chain starts from its own dispersed random tree with the same tip data.  One row per cycle
   // in PREFIX.tsv (arm, chain, cycle, topology, node times, event count, log posterior).
   static auto lrsmall(int argc, char** argv) -> int {
-    require(argc == 8 || (argc == 9 && std::string{argv[8]} == "check"), "--lrsmall scenario chains cycles lrn seed prefix [check]");
-    auto checking = argc == 9;
+    require(argc == 8 || (argc == 9 && (std::string{argv[8]} == "check" || std::string{argv[8]} == "truth")),
+            "--lrsmall scenario chains cycles lrn seed prefix [check|truth]");
+    // truth: every chain starts from the generating state, an exact posterior draw, so every later state is one too.
+    auto checking = argc == 9 && std::string{argv[8]} == "check";
+    auto from_truth = argc == 9 && std::string{argv[8]} == "truth";
     auto checked = 0, failed = 0;
     auto worst = 0.0, worst_q = 0.0;
     auto which = std::stoi(argv[2]);
@@ -82,7 +85,7 @@
     auto sky_model = std::make_shared<Skygrid_pop_model>(in.knots, in.gamma, Skygrid_pop_model::Type::k_staircase);
     for (auto arm = 0; arm < 2; ++arm) {
       for (auto c = 0; c < chains; ++c) {
-        auto start = lrtest::random_start(data, in, scale, g);
+        auto start = from_truth ? data : lrtest::random_start(data, in, scale, g);
         auto pool = ctpl::thread_pool{1};
         auto chain_seed = static_cast<unsigned>(seed * 1000 + arm * 100 + c);
         auto p = std::make_unique<Run>(pool, std::mt19937{chain_seed}, chain_seed, start, scale / 50);
