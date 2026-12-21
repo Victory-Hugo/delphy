@@ -2435,6 +2435,7 @@ TEST(History_operator_parallel_refresh, the_number_of_threads_does_not_change_th
   for (auto weights : {Run::Site_refresh_weights::uniform, Run::Site_refresh_weights::alignment_variable}) {
     auto states = std::vector<std::string>{};
     auto refreshed = std::vector<int64_t>{};
+    auto expected = 0.0;
     for (auto threads : {1, 2, 5, 8}) {
       auto pool = ctpl::thread_pool{threads};
       auto run = history_test_run(pool, 61);
@@ -2446,8 +2447,23 @@ TEST(History_operator_parallel_refresh, the_number_of_threads_does_not_change_th
       run->do_mcmc_steps(30 * 200);
       states.push_back(state_string(*run));
       refreshed.push_back(run->history_gibbs_stats().site_refreshes);
+      if (threads == 1) {
+        // A parallel refresh draws 24 sites and refreshes each distinct one once, so a global move refreshes
+        // sum_l 1 - (1 - p_l)^24 sites on average, with p_l the chance of drawing site l
+        auto L = run->tree().num_sites();
+        auto V = std::ssize(run->alignment_variable_sites());
+        auto is_variable = std::vector<bool>(L, false);
+        for (auto l : run->alignment_variable_sites()) { is_variable[l] = true; }
+        auto uniform_part = (weights == Run::Site_refresh_weights::uniform || V == 0) ? 1.0 : 0.25;
+        expected = 0.0;
+        for (auto l = 0; l != L; ++l) {
+          auto p = uniform_part / L + (is_variable[l] ? (1.0 - uniform_part) / V : 0.0);
+          expected += 200 * (1.0 - std::pow(1.0 - p, 24));
+        }
+      }
     }
-    EXPECT_GT(refreshed[0], 200 * 20);
+    // The count varies by about 0.5% between random streams; 5% below the mean means the refresh did not run
+    EXPECT_GT(refreshed[0], 0.95 * expected);
     for (auto i = 1; i != std::ssize(states); ++i) {
       EXPECT_EQ(states[i], states[0]) << i;
       EXPECT_EQ(refreshed[i], refreshed[0]);

@@ -426,8 +426,11 @@ TEST(Kernel_balance, equal_endpoint_skip_law) {
     EXPECT_GT(pairs, 0);
     EXPECT_LT(std::abs(stop - expected), 1e-19L + expected * 1e-12L);
     EXPECT_LT(std::abs(actual2 - p2), 1e-19L + p2 * 1e-12L);
-    // The reference is evaluated in long double, which is only as precise as double on some platforms
-    EXPECT_LT(std::abs(actual0 - p0), 2e-18L + 2 * std::numeric_limits<long double>::epsilon());
+    // The reference is evaluated in long double, whose type and math functions are no more precise than
+    // double on some platforms (macOS arm64, WebAssembly); scale the tolerance to the precision delivered.
+    const auto e = 2.71828182845904523536028747135266249775724709369995L;
+    auto math_eps = std::max(std::numeric_limits<long double>::epsilon(), std::abs(std::exp(1.0L) - e) / e);
+    EXPECT_LT(std::abs(actual0 - p0), 2e-18L + 8 * math_eps);
   }
 }
 
