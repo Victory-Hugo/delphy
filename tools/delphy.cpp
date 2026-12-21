@@ -489,6 +489,12 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
           batches, c.run->exact_coalescent_batches_accepted(),
           100.0 * c.run->exact_coalescent_batches_accepted() / batches);
     }
+    const auto& lr = c.run->long_range_regraft_counts();
+    if (lr.proposed > 0) {
+      std::cerr << absl::StreamFormat(
+          "Long-range regraft: proposed %12d, accepted %12d (%.2f%%), stopped without a candidate %d\n",
+          lr.proposed, lr.accepted, 100.0 * lr.accepted / lr.proposed, lr.stopped);
+    }
   }
 
   if (beasty_log_output) {
