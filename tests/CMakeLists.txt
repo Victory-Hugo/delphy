@@ -33,6 +33,7 @@ add_executable(tests
   io_tests.cpp
   joint_model_mcmc_tests.cpp
   kernel_balance_tests.cpp
+  long_range_regraft_tests.cpp
   missation_map_tests.cpp
   newick_tests.cpp
   no_bit_gen_tests.cpp
