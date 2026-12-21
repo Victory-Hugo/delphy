@@ -426,7 +426,8 @@ TEST(Kernel_balance, equal_endpoint_skip_law) {
     EXPECT_GT(pairs, 0);
     EXPECT_LT(std::abs(stop - expected), 1e-19L + expected * 1e-12L);
     EXPECT_LT(std::abs(actual2 - p2), 1e-19L + p2 * 1e-12L);
-    EXPECT_LT(std::abs(actual0 - p0), 2e-18L);
+    // The reference is evaluated in long double, which is only as precise as double on some platforms
+    EXPECT_LT(std::abs(actual0 - p0), 2e-18L + 2 * std::numeric_limits<long double>::epsilon());
   }
 }
 

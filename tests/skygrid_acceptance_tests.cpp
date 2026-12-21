@@ -620,7 +620,11 @@ TEST(Skygrid_move_test, the_hmc_forces_are_the_gradient_of_the_potential_the_mov
         // Relative 1e-4 of the force's scale, unless the central difference itself cannot resolve
         // that much: where the chain visits very small populations, |U| is large enough for the
         // round-off floor of the difference to dominate (see skygrid_hmc_max_force_discrepancy_over_resolution).
-        EXPECT_LT(run->skygrid_hmc_max_force_discrepancy_over_resolution(), 1.0)
+        // That floor, eps |U| / h, underestimates the round-off of a potential summed from many terms of
+        // both signs, so the gate allows a factor of 10.  Over 400 chain seeds of every case, the largest
+        // ratio was 7.0, and the ratio grows as h shrinks, as round-off does.  Where the relative gate
+        // applies, a force error of 1% of the force's scale gives a ratio of 100.
+        EXPECT_LT(run->skygrid_hmc_max_force_discrepancy_over_resolution(), 10.0)
             << c.name << " type=" << static_cast<int>(type) << " barrier=" << barrier
             << " over " << run->skygrid_hmc_force_checks() << " checks"
             << "; relative discrepancy=" << run->skygrid_hmc_max_force_discrepancy()
