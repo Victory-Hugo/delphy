@@ -126,6 +126,23 @@ auto rewire_tree_through_sequential_accretion(
 auto randomize_tree(Phylo_tree& tree, absl::BitGenRef bitgen) -> void;
 
 auto randomize_mutation_times(Phylo_tree& tree, absl::BitGenRef bitgen) -> void;
+
+// Draws a new time for every mutation on the P-X branch, uniformly on (t_P, t_X], keeping the
+// substitution of each mutation and the order in which each site's mutations occur.  The result is
+// returned in the order of `tree.at(X).mutations`, so that element i is the same substitution as
+// element i of the input: the caller may therefore difference the two histories element by element.
+// The result is NOT sorted by time; a caller that installs it on the tree must call `sort_mutations`
+// first.  `randomize_branch_mutation_times` is this function followed by that sort.
+//
+// Sites carrying more than one mutation are handled by walking each site's own mutations in one pass,
+// rather than rescanning the whole branch once per site, which would cost O(u*m) site comparisons for
+// a branch with m mutations spread over u sites.
+auto draw_branch_mutation_times(
+    Phylo_tree& tree,
+    Branch_index X,
+    absl::BitGenRef bitgen)
+    -> Scratch_vector<Mutation>;
+
 auto randomize_branch_mutation_times(
     Phylo_tree& tree,
     Branch_index X,

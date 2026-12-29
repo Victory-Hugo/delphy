@@ -2,6 +2,8 @@
 
 #include <absl/log/check.h>
 
+#include <cmath>
+
 namespace delphy {
 
 Tree_editing_session::Tree_editing_session(
@@ -9,14 +11,16 @@ Tree_editing_session::Tree_editing_session(
       Node_index X,
       const Global_evo_model& evo,
       Node_vector<double>& lambda_i,
-      const std::vector<double>& ref_cum_Q_l,
-      Node_vector<int>& num_sites_missing_at_every_node)
+      Rate_view ref_cum_Q_l,
+      Node_vector<int>& num_sites_missing_at_every_node,
+      std::span<double> rho)
     : tree{&tree},
       X{X},
       evo{&evo},
       lambda_i{&lambda_i},
-      ref_cum_Q_l{&ref_cum_Q_l},
+      ref_cum_Q_l{ref_cum_Q_l},
       num_sites_missing_at_every_node{&num_sites_missing_at_every_node},
+      rho{rho},
       deltas_nexus_to_X{} {
 
   CHECK_NE(X, this->tree->root);
@@ -48,6 +52,15 @@ auto Tree_editing_session::slide_P_along_branch(double new_t_P) -> void {
       << [&](){ std::cerr << *tree << "\n"; return "\n"; }();
   DCHECK(are_mutation_times_in_range(tree->at(S).mutations, t_P, t_S));
 
+  // Under a relaxed clock the stretch between the old and the new position of P changes hands between the branch
+  // that ends at P and the one that ends at S, which have different rates
+  auto rho_P = rho.empty() ? 1.0 : rho[P];
+  auto rho_S = rho.empty() ? 1.0 : rho[S];
+  auto track_rates = not rho.empty() && rho_P != rho_S;
+  auto swept_exposure = 0.0;   // integral of lambda over the stretch that changes hands
+  auto num_swept_muts = 0;
+  auto last_t = old_t_P;
+
   if (new_t_P < old_t_P) {
     // Moving P upstream: move last mutations from G-P into P-S into child branches
 
@@ -76,6 +89,11 @@ auto Tree_editing_session::slide_P_along_branch(double new_t_P) -> void {
           tree->at(X).missations.set_from_state(m.site, m.from, tree->ref_sequence);
         }
 
+        if (track_rates) {
+          swept_exposure += lambda_i->at(P) * (last_t - m.t);
+          last_t = m.t;
+          ++num_swept_muts;
+        }
         lambda_i->at(P) += evo->mu_l(m.site) * evo->nu_l.at(m.site) *
           (-evo->q_l_a(m.site, m.to) + evo->q_l_a(m.site, m.from));
       }
@@ -101,6 +119,11 @@ auto Tree_editing_session::slide_P_along_branch(double new_t_P) -> void {
           tree->at(X).missations.set_from_state(m.site, m.to, tree->ref_sequence);
         }
 
+        if (track_rates) {
+          swept_exposure += lambda_i->at(P) * (m.t - last_t);
+          last_t = m.t;
+          ++num_swept_muts;
+        }
         lambda_i->at(P) += evo->mu_l(m.site) * evo->nu_l.at(m.site) *
           (-evo->q_l_a(m.site, m.from) + evo->q_l_a(m.site, m.to));
       }
@@ -108,12 +131,23 @@ auto Tree_editing_session::slide_P_along_branch(double new_t_P) -> void {
     }
   }
   
+  if (track_rates) {
+    swept_exposure += lambda_i->at(P) * std::abs(new_t_P - last_t);
+    // Upstream, the stretch leaves the branch that ends at P for the one that ends at S; downstream, the reverse
+    auto rho_before = (new_t_P < old_t_P) ? rho_P : rho_S;
+    auto rho_after = (new_t_P < old_t_P) ? rho_S : rho_P;
+    delta_log_G_rate += -(rho_after - rho_before) * swept_exposure
+        + num_swept_muts * (std::log(rho_after) - std::log(rho_before));
+  }
+
   tree->at(P).t = new_t_P;
 }
 
 auto Tree_editing_session::slide_root(double new_t_P) -> void {
   auto P = tree->at(X).parent;
   CHECK_EQ(P, tree->root);
+  // Sliding the root changes which branches exist, the variable-dimension case of protocol M20 section 4
+  CHECK(rho.empty()) << "sliding the root is not supported under a relaxed clock";
   auto old_t_P = tree->at(P).t;
   auto S = tree->at(P).sibling_of(X);
   
@@ -176,6 +210,12 @@ auto Tree_editing_session::do_hop_up(Node_index X) -> void {
 
   auto S = tree->at(P).sibling_of(X);
 
+  if (not rho.empty()) {
+    // P takes over the branch above G, mutations and all, so it takes over its rate as well (see the header)
+    CHECK_NE(G, tree->root) << "hopping over the root is not supported under a relaxed clock";
+    std::swap(rho[P], rho[G]);
+  }
+
   // Shuffle mutations and missations around G & P (see picture in tree_editing.h)
   // -----------------------------------------------------------------------------
   
@@ -225,7 +265,7 @@ auto Tree_editing_session::do_hop_up(Node_index X) -> void {
   num_sites_missing_at_every_node->at(P) = num_sites_missing_at_every_node->at(G);
   
   lambda_i->at(G) = lambda_i->at(P) +
-      calc_delta_lambda_across_missations(*evo, tree->ref_sequence, *ref_cum_Q_l, tree->at(G).missations);
+      calc_delta_lambda_across_missations(*evo, tree->ref_sequence, ref_cum_Q_l, tree->at(G).missations);
   num_sites_missing_at_every_node->at(G) = num_sites_missing_at_every_node->at(P) +
       tree->at(G).missations.num_sites();
 }
@@ -272,7 +312,7 @@ auto Tree_editing_session::flip() -> void {
   
   // Update lambda_i and num_sites_missing_at_every_node for P
   lambda_i->at(P) = lambda_i->at(G) +
-      calc_delta_lambda_across_missations(*evo, tree->ref_sequence, *ref_cum_Q_l, tree->at(P).missations);
+      calc_delta_lambda_across_missations(*evo, tree->ref_sequence, ref_cum_Q_l, tree->at(P).missations);
   num_sites_missing_at_every_node->at(P) = num_sites_missing_at_every_node->at(G) +
       tree->at(P).missations.num_sites();
 }

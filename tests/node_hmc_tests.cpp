@@ -512,4 +512,319 @@ TEST(Node_hmc_dynamics, the_move_needs_the_exact_correction) {
   EXPECT_EQ(run->node_hmc_trajectories(), 0);
 }
 
+
+// The node-age HMC together with the long-range regraft
+// ==============================================================================
+
+namespace {
+
+// The root and one clade of 3 to 6 samples, lognormal around their current ages: few enough calibrations for the
+// long-range regraft to find moves that keep them
+auto make_sparse_calibrations(const Phylo_tree& tree) -> Calibration_set {
+  auto cfg = std::ostringstream{};
+  cfg.precision(17);
+  cfg << "version 1\n\n";
+  auto write = [&](const std::string& name, Node_index node, bool all) {
+    cfg << "calibration " << name << "\n  taxa ";
+    if (all) { cfg << "all"; } else { for (const auto& s : tips_under(tree, node)) { cfg << s << " "; } }
+    cfg << "\n  age_units years_bp\n  age_reference_year 2020\n  distribution lognormal\n  median "
+        << -tree.at(node).t / 365.0 * 1.1 << "\n  sigma 0.3\nend\n";
+  };
+  write("root", tree.root, true);
+  for (Node_index node = 0; node != std::ssize(tree); ++node) {
+    if (tree.at(node).is_tip() || node == tree.root) { continue; }
+    auto n = std::ssize(tips_under(tree, node));
+    if (n >= 3 && n <= 6) { write("clade", node, false); break; }
+  }
+  auto is = std::istringstream{cfg.str()};
+  return read_calibration_config(is);
+}
+
+// Everything a rejected trajectory must leave untouched, bit for bit
+auto exact_state(const Run& run) -> std::string {
+  auto os = std::ostringstream{};
+  os << std::hexfloat << run.mu() << ' ';
+  if (const auto* e = dynamic_cast<const Exp_pop_model*>(&run.pop_model()); e != nullptr) {
+    os << e->pop_at_t0() << ' ' << e->growth_rate();
+  } else if (const auto* s = dynamic_cast<const Skygrid_pop_model*>(&run.pop_model()); s != nullptr) {
+    for (auto g : s->gamma()) { os << g << ' '; }
+  }
+  os << '\n';
+  const auto& t = run.tree();
+  for (Node_index v = 0; v != std::ssize(t); ++v) {
+    os << v << ' ' << t.at(v).parent << ' ' << t.at(v).t;
+    for (const auto& m : t.at(v).mutations) { os << ' ' << m.site << ':' << m.t; }
+    os << '\n';
+  }
+  for (auto c : run.calibration_nodes()) { os << c << ' '; }
+  return os.str();
+}
+
+// The cached posterior against a recomputation from scratch, and the calibrated nodes against a binding of the
+// calibrations' sample sets to the current tree
+auto expect_caches_match(Run& run, const char* where) -> void {
+  SCOPED_TRACE(where);
+  auto cached = run.log_posterior();
+  auto cached_calibration = run.log_calibration_prior();
+  run.invalidate_derived_quantities();
+  auto fresh = run.log_posterior();
+  EXPECT_NEAR(cached, fresh, 1e-9 * std::max(1.0, std::abs(fresh)));
+  EXPECT_NEAR(cached_calibration, run.log_calibration_prior(), 1e-9 * std::max(1.0, std::abs(cached_calibration)));
+  EXPECT_EQ(run.calibration_nodes(), bind_calibrations_ignoring_times(run.calibrations(), run.tree()));
+  assert_phylo_tree_integrity(run.tree(), true);
+}
+
+// The run's own target at the point q of `hmc`, evaluated from scratch on a new run: the tree with q written into
+// it, the same calibrations, mu and population model at q
+auto independent_target(ctpl::thread_pool& pool, const Run& run, const Case& c, const Node_hmc& hmc,
+                        const std::vector<double>& q) -> double {
+  auto tree_copy = run.tree();
+  auto values = hmc.apply(q, tree_copy);
+  if (not values) { return std::numeric_limits<double>::quiet_NaN(); }
+  auto fresh = make_run(pool, tree_copy, Case{c.tips, c.dated, c.pop, false, c.hky_and_partitions});
+  if (run.has_calibrations()) { fresh->set_calibrations(run.calibrations()); }
+  fresh->set_mu(values->mu);
+  fresh->set_pop_model(std::const_pointer_cast<Pop_model>(values->pop_model));
+  return fresh->log_posterior();
+}
+
+auto lr_settings(uint64_t seed, int count) -> Run::Long_range_regraft_settings {
+  auto s = Run::Long_range_regraft_settings{};
+  s.every = 1;
+  s.count = count;
+  s.seed = seed;
+  return s;
+}
+
+}  // namespace
+
+// Long-range regrafts at every batch boundary alternate with node-age HMC trajectories, accepted and rejected.  After
+// every step the cached posterior, the calibration term and the calibrated nodes equal a recomputation from scratch,
+// a rejected trajectory leaves the state unchanged bit for bit, and the three hand-overs (an HMC trajectory right
+// after an accepted regraft, a rejected trajectory, a regraft right after an accepted trajectory) all occur.
+TEST(Node_hmc_with_long_range_regraft, alternating_moves_keep_caches_and_posterior_consistent) {
+  for (auto threads : {1, 2}) {
+    for (auto pop : {Pop::constant, Pop::exponential, Pop::staircase, Pop::log_linear}) {
+      auto pool = ctpl::thread_pool{threads};
+      auto c = Case{.tips = 16, .dated = true, .pop = pop, .calibrated = false, .hky_and_partitions = pop == Pop::exponential};
+      SCOPED_TRACE(describe(c) + absl::StrFormat(", %d thread(s)", threads));
+      auto tree = make_tree(spread_tip_times(c.tips, c.dated), 47);
+      auto run = make_run(pool, tree, c);
+      run->set_calibrations(make_sparse_calibrations(tree));
+      if (threads > 1) {
+        run->set_num_parts(threads);
+        run->set_threshold_partitioning(true);
+      }
+      run->set_local_moves_per_global_move(30);
+      run->set_long_range_regraft_settings(lr_settings(91, 3));
+      run->do_mcmc_steps(0);
+
+      auto rng = std::mt19937_64{5};
+      auto hmc_after_lr_accept = 0, hmc_rejected = 0, hmc_accepted = 0, lr_after_hmc_accept = 0, outside = 0;
+      auto last_hmc_accepted = false;
+      for (auto round = 0; round != 120; ++round) {
+        auto lr_accepted_before = run->long_range_regraft_counts().accepted;
+        run->do_mcmc_steps(30);
+        auto lr_accepted = run->long_range_regraft_counts().accepted > lr_accepted_before;
+        if (lr_accepted && last_hmc_accepted) { ++lr_after_hmc_accept; }
+        expect_caches_match(*run, "after a batch and its regrafts");
+
+        auto momenta = std::vector<double>(std::ssize(run->tree()) + 4);
+        for (auto& p : momenta) { p = std::normal_distribution<double>{}(rng); }
+        auto uniform_draw = round % 2 == 0 ? 0.0 : 1.0;  // accept whatever reaches the end, or only dH <= 0
+        auto before = exact_state(*run);
+        auto result = run->node_hmc_move_with(0.04, momenta, uniform_draw);
+        last_hmc_accepted = result.accepted;
+        if (result.outside) { ++outside; }
+        if (lr_accepted && not result.outside) { ++hmc_after_lr_accept; }
+        if (result.accepted) {
+          ++hmc_accepted;
+        } else {
+          EXPECT_EQ(exact_state(*run), before) << "round " << round;
+          if (not result.outside) { ++hmc_rejected; }
+        }
+        expect_caches_match(*run, "after an HMC trajectory");
+      }
+      std::cerr << describe(c) << ", " << threads << " thread(s): regrafts accepted "
+                << run->long_range_regraft_counts().accepted << "/" << run->long_range_regraft_counts().proposed
+                << ", HMC accepted " << hmc_accepted << ", rejected " << hmc_rejected << ", outside " << outside
+                << ", HMC after an accepted regraft " << hmc_after_lr_accept << ", regraft after an accepted HMC "
+                << lr_after_hmc_accept << "\n";
+      EXPECT_GT(hmc_after_lr_accept, 0);
+      EXPECT_GT(hmc_rejected, 0);
+      EXPECT_GT(lr_after_hmc_accept, 0);
+    }
+  }
+}
+
+// The same through the run's own schedule: trajectories inside every global step, regrafts at every boundary; the
+// counts of both moves are non-zero and the state stays consistent
+TEST(Node_hmc_with_long_range_regraft, both_run_in_the_global_schedule) {
+  auto pool = ctpl::thread_pool{1};
+  auto c = Case{.tips = 16, .dated = true, .pop = Pop::staircase};
+  auto tree = make_tree(spread_tip_times(c.tips, c.dated), 53);
+  auto run = make_run(pool, tree, c);
+  run->set_calibrations(make_sparse_calibrations(tree));
+  run->set_local_moves_per_global_move(30);
+  run->set_node_hmc_trajectories(2);
+  run->set_long_range_regraft_settings(lr_settings(17, 2));
+  for (auto i = 0; i != 80; ++i) { run->do_mcmc_steps(30); }
+  const auto& h = run->node_hmc_stats();
+  const auto& lr = run->long_range_regraft_counts();
+  EXPECT_GT(h.proposed, 0);
+  EXPECT_GT(h.accepted, 0);
+  EXPECT_GT(lr.proposed, 0);
+  EXPECT_GT(lr.decided, 0);
+  EXPECT_GT(lr.accepted, 0);
+  expect_caches_match(*run, "after the run");
+}
+
+// The gradient of `Node_hmc::log_density` against a central difference of a function that does not use it: the
+// run's target recomputed from scratch on a new run at each point, plus `log_extra`.  The points are generic, away
+// from the kinks where two coalescences swap order (the closest of three step sizes is used, as above).
+TEST(Node_hmc_numerics, the_gradient_matches_a_difference_of_the_independent_target) {
+  auto pool = ctpl::thread_pool{1};
+  auto worst = 0.0;
+  for (auto pop : {Pop::constant, Pop::exponential, Pop::staircase, Pop::log_linear}) {
+    auto c = Case{.tips = 10, .dated = true, .pop = pop, .calibrated = true, .hky_and_partitions = pop == Pop::staircase};
+    SCOPED_TRACE(describe(c));
+    auto tree = make_tree(spread_tip_times(c.tips, c.dated), 61);
+    auto run = make_run(pool, tree, c);
+    auto hmc = run->make_node_hmc();
+    auto rng = std::mt19937_64{9};
+    auto q = hmc.initial_q();
+    for (auto& x : q) { x += 0.02 * std::normal_distribution<double>{}(rng); }
+    auto gradient = std::vector<double>{};
+    ASSERT_TRUE(hmc.log_density(q, &gradient).has_value());
+    auto f = [&](const std::vector<double>& y) { return independent_target(pool, *run, c, hmc, y) + hmc.log_extra(y); };
+    for (auto j = 0; j != hmc.dimension(); ++j) {
+      auto err = std::numeric_limits<double>::infinity();
+      auto fd = 0.0;
+      for (auto rel_h : {1e-4, 1e-5, 1e-6}) {
+        auto h = rel_h * std::max(1.0, std::abs(q[j]));
+        auto at = [&](double k) { auto y = q; y[j] += k * h; return f(y); };
+        auto d = (8.0 * (at(1) - at(-1)) - (at(2) - at(-2))) / (12.0 * h);
+        auto e = std::abs(gradient[j] - d) / std::max(1.0, std::abs(d));
+        if (e < err) { err = e; fd = d; }
+      }
+      worst = std::max(worst, err);
+      EXPECT_LT(err, 1e-5) << "coordinate " << j << ": " << gradient[j] << " vs " << fd;
+    }
+  }
+  std::cerr << "largest relative difference " << worst << "\n";
+}
+
+// At a hard calibration bound the density is not differentiable: points beyond a uniform calibration's support are
+// outside (calibration bound) rather than evaluated, the last point inside is finite with a finite gradient, and a
+// trajectory that leaves the support is abandoned with the state unchanged bit for bit
+TEST(Node_hmc_numerics, a_uniform_calibration_bound_is_the_edge_of_the_support) {
+  auto pool = ctpl::thread_pool{1};
+  auto c = Case{.tips = 10, .dated = false, .pop = Pop::constant};
+  auto tree = make_tree(spread_tip_times(c.tips, c.dated), 67);
+  auto run = make_run(pool, tree, c);
+  auto age = -tree.at_root().t / 365.0;
+  auto text = absl::StrFormat("version 1\n\ncalibration root\n  taxa all\n  age_units years_bp\n  "
+                              "age_reference_year 2020\n  distribution uniform\n  youngest %.17g\n  oldest %.17g\nend\n",
+                              0.9 * age, 1.1 * age);
+  auto is = std::istringstream{text};
+  run->set_calibrations(read_calibration_config(is));
+  auto hmc = run->make_node_hmc();
+  auto q = hmc.initial_q();
+  auto gradient = std::vector<double>{};
+  ASSERT_TRUE(hmc.log_density(q, &gradient).has_value());
+
+  // Walk eta up and down until the root leaves [0.9, 1.1] x its age; bisect the edge
+  for (auto direction : {+1.0, -1.0}) {
+    SCOPED_TRACE(direction > 0 ? "oldest" : "youngest");
+    auto inside = q[0], out = q[0];
+    auto why = Node_hmc_outside::none;
+    for (auto k = 1; k != 200; ++k) {
+      auto y = q;
+      y[0] = q[0] + direction * 0.01 * k;
+      if (not hmc.log_density(y, nullptr, &why)) { out = y[0]; break; }
+      inside = y[0];
+    }
+    ASSERT_EQ(why, Node_hmc_outside::calibration_bound);
+    for (auto k = 0; k != 60; ++k) {
+      auto mid = 0.5 * (inside + out);
+      auto y = q;
+      y[0] = mid;
+      if (hmc.log_density(y, nullptr)) { inside = mid; } else { out = mid; }
+    }
+    auto y = q;
+    y[0] = inside;
+    auto value = hmc.log_density(y, &gradient);
+    ASSERT_TRUE(value.has_value());
+    EXPECT_TRUE(std::isfinite(*value));
+    for (auto g : gradient) { EXPECT_TRUE(std::isfinite(g)); }
+    y[0] = out;
+    why = Node_hmc_outside::none;
+    EXPECT_FALSE(hmc.log_density(y, &gradient, &why).has_value());
+    EXPECT_EQ(why, Node_hmc_outside::calibration_bound);
+  }
+
+  // A trajectory pushed hard along eta leaves the support: abandoned, counted, nothing changed
+  run->do_mcmc_steps(0);
+  auto before = exact_state(*run);
+  auto posterior = run->log_posterior();
+  auto momenta = std::vector<double>(std::ssize(run->tree()) + 4, 0.0);
+  momenta[0] = 50.0;
+  auto stats_before = run->node_hmc_stats();
+  auto result = run->node_hmc_move_with(0.2, momenta, 0.0);
+  EXPECT_TRUE(result.outside);
+  EXPECT_FALSE(result.accepted);
+  EXPECT_EQ(result.why, Node_hmc_outside::calibration_bound);
+  EXPECT_EQ(run->node_hmc_stats().outside, stats_before.outside + 1);
+  EXPECT_EQ(run->node_hmc_stats().outside_by_reason[static_cast<int>(Node_hmc_outside::calibration_bound)],
+            stats_before.outside_by_reason[static_cast<int>(Node_hmc_outside::calibration_bound)] + 1);
+  EXPECT_EQ(exact_state(*run), before);
+  EXPECT_EQ(run->log_posterior(), posterior);
+}
+
+// The energy change of a trajectory against an independent recomputation: the leapfrog integration repeated here,
+// and H = -(target + log_extra) + kinetic energy with the target evaluated from scratch on a new run at both ends
+TEST(Node_hmc_dynamics, the_energy_change_matches_an_independent_recomputation) {
+  auto pool = ctpl::thread_pool{1};
+  for (auto pop : {Pop::constant, Pop::exponential, Pop::staircase}) {
+    auto c = Case{.tips = 14, .dated = true, .pop = pop, .calibrated = true, .hky_and_partitions = pop == Pop::exponential};
+    SCOPED_TRACE(describe(c));
+    auto tree = make_tree(spread_tip_times(c.tips, c.dated), 71);
+    auto run = make_run(pool, tree, c);
+    run->set_node_hmc_steps(12);
+    run->do_mcmc_steps(0);
+    auto rng = std::mt19937_64{13};
+    auto checked = 0;
+    for (auto trial = 0; trial != 6; ++trial) {
+      auto momenta = std::vector<double>(std::ssize(run->tree()) + 4);
+      for (auto& p : momenta) { p = std::normal_distribution<double>{}(rng); }
+      auto dt = 0.03;
+      auto hmc = run->make_node_hmc();
+      const auto& m = hmc.masses();
+      auto d = hmc.dimension();
+      auto q = hmc.initial_q();
+      auto p = std::vector<double>(d);
+      for (auto i = 0; i != d; ++i) { p[i] = momenta[i] * std::sqrt(m[i]); }
+      auto kinetic = [&] { auto k = 0.0; for (auto i = 0; i != d; ++i) { k += 0.5 * p[i] * p[i] / m[i]; } return k; };
+      auto H0 = -(independent_target(pool, *run, c, hmc, q) + hmc.log_extra(q)) + kinetic();
+      auto ok = true;
+      auto gradient = std::vector<double>{};
+      for (auto step = 0; step != run->node_hmc_steps() && ok; ++step) {
+        for (auto i = 0; i != d; ++i) { q[i] += 0.5 * dt * p[i] / m[i]; }
+        if (not hmc.log_density(q, &gradient)) { ok = false; break; }
+        for (auto i = 0; i != d; ++i) { p[i] += dt * gradient[i]; }
+        for (auto i = 0; i != d; ++i) { q[i] += 0.5 * dt * p[i] / m[i]; }
+      }
+      auto H1 = ok ? -(independent_target(pool, *run, c, hmc, q) + hmc.log_extra(q)) + kinetic() : 0.0;
+
+      auto result = run->node_hmc_move_with(dt, momenta, 1.0);  // rejected unless dH <= 0
+      ASSERT_EQ(result.outside, not ok);
+      if (not ok) { continue; }
+      for (auto i = 0; i != d; ++i) { EXPECT_NEAR(result.final_momenta[i], p[i] / std::sqrt(m[i]), 1e-12); }
+      EXPECT_NEAR(result.delta_H, H1 - H0, 1e-8 * (1.0 + std::abs(H0)));
+      ++checked;
+    }
+    EXPECT_GT(checked, 0);
+  }
+}
+
 }  // namespace delphy

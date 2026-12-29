@@ -97,6 +97,31 @@ static auto exchangeability_class_name(const Exchangeability_grouping& grouping,
 
 // One column per free exchangeability.  The HKY85 grouping keeps the historical single `kappa`
 // column, so the log of a default run is unchanged.
+// FreeRate site rates: the weight and the rate of every category (nothing without FreeRate)
+static auto output_freerate_headers(std::ostream& os, const Run& run) -> void {
+  if (not run.freerate()) { return; }
+  for (auto k = 1; k <= run.freerate()->num_categories(); ++k) { os << "freerate.weight" << k << "\t"; }
+  for (auto k = 1; k <= run.freerate()->num_categories(); ++k) { os << "freerate.rate" << k << "\t"; }
+}
+
+static auto output_freerate_values(std::ostream& os, const Run& run) -> void {
+  if (not run.freerate()) { return; }
+  for (auto w : run.freerate()->w) { os << w << "\t"; }
+  for (auto r : run.freerate()->r) { os << r << "\t"; }
+}
+
+// Relaxed clock: the dispersion and two summaries of the multipliers (nothing with a strict clock)
+static auto output_relaxed_clock_headers(std::ostream& os, const Run& run) -> void {
+  if (not run.relaxed_clock()) { return; }
+  os << "relaxed.s\trelaxed.rhoMean\trelaxed.rhoCoefVar\t";
+}
+
+static auto output_relaxed_clock_values(std::ostream& os, const Run& run) -> void {
+  if (not run.relaxed_clock()) { return; }
+  auto summary = summarize_branch_rates(run.branch_rates(), run.tree().root);
+  os << run.relaxed_clock()->s << "\t" << summary.mean << "\t" << summary.coefficient_of_variation << "\t";
+}
+
 static auto output_subst_model_headers(std::ostream& os, const Run& run) -> void {
   if (run.is_hky()) {
     os << "kappa\t";
@@ -169,6 +194,8 @@ class Beasty_log_output_2_x_x : public Beasty_log_output_version_impl {
       if (run.alpha_move_enabled()) {
         os << "gammaShape\t";
       }
+      output_freerate_headers(os, run);
+      output_relaxed_clock_headers(os, run);
       output_subst_model_headers(os, run);
       os << "Coalescent\t";
       
@@ -280,6 +307,8 @@ class Beasty_log_output_2_x_x : public Beasty_log_output_version_impl {
       if (run.alpha_move_enabled()) {
         os << run.alpha() << "\t";
       }
+      output_freerate_values(os, run);
+      output_relaxed_clock_values(os, run);
       output_subst_model_values(os, run);
 
       // Coalescent prior has units of (1/time)^(# coalescences)
@@ -418,6 +447,8 @@ class Beasty_log_output_X_10_5_0 : public Beasty_log_output_version_impl {
     if (run.alpha_move_enabled()) {
       os << "alpha\t";
     }
+    output_freerate_headers(os, run);
+    output_relaxed_clock_headers(os, run);
     if (not run.mpox_hack_enabled()) {
       if (run.mu_move_enabled()) {
         os << "clock.rate\t";
@@ -533,6 +564,8 @@ class Beasty_log_output_X_10_5_0 : public Beasty_log_output_version_impl {
     if (run.alpha_move_enabled()) {
       os << run.alpha() << "\t";
     }
+    output_freerate_values(os, run);
+    output_relaxed_clock_values(os, run);
     if (not run.mpox_hack_enabled()) {
       if (run.mu_move_enabled()) {
         os << (run.mu() * 365.0) << "\t";
@@ -703,7 +736,7 @@ auto Beasty_trees_output::output_headers(const Run& run) -> void {
 
 auto Beasty_trees_output::output_tree(const Run& run) -> void {
   *os_ << "tree STATE_" << run.step() << " = ";
-  output_newick_tree(run.tree());
+  write_beasty_newick_tree(run.tree(), node_to_tip_, significant_digits_, *os_, run.branch_rates());
   *os_ << "\n";
 }
 
@@ -729,7 +762,8 @@ auto write_beasty_newick_tree(
     const Phylo_tree& tree,
     const Node_vector<Node_index>& node_to_tip,
     int significant_digits,
-    std::ostream& os)
+    std::ostream& os,
+    std::span<const double> rho)
     -> void {
   //
   // BEAST X and BEAST2 differ slightly in tree output:
@@ -778,8 +812,17 @@ auto write_beasty_newick_tree(
             "%c%d%c,%.*g", to_char(m.from), m.site+1, to_char(m.to),
             significant_digits, (m.t - t_parent) / 365.0));  // years!
       }
+      // With a relaxed clock every branch carries its rate multiplier; with a strict clock (an empty span) the
+      // annotation is exactly what it has always been.
+      auto annotations = std::vector<std::string>{};
       if (not mutations.empty()) {
-        os << "[&mutations={" << absl::StrJoin(mutations, ",") << "}]";
+        annotations.push_back(absl::StrFormat("mutations={%s}", absl::StrJoin(mutations, ",")));
+      }
+      if (not rho.empty() && node != tree.root) {
+        annotations.push_back(absl::StrFormat("rate=%.*g", significant_digits, rho[node]));
+      }
+      if (not annotations.empty()) {
+        os << "[&" << absl::StrJoin(annotations, ",") << "]";
       }
       
       // Days (internal) -> Years (output)

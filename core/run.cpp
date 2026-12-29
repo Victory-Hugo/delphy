@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "distributions.h"
+#include "local_block_update.h"
 #include "long_range_regraft.h"
 #include "tree_partitioning.h"
 #include "phylo_tree_calc.h"
@@ -238,6 +239,9 @@ auto Run::repartition() -> void {
   assert_phylo_tree_integrity(tree_, paranoid_);
   
   // Make subruns
+  if (history_profile_ != History_profile::off) {
+    for (const auto& part : subruns_) { history_cost_.releases += part.has_history_sampler(); }
+  }
   subruns_.clear();
   for (auto& partition_part : tree_partition_.parts()) {
     auto subroot = partition_part.info().cut_point;
@@ -245,6 +249,7 @@ auto Run::repartition() -> void {
     const auto& ref_seq = tree_.ref_sequence;
 
     auto subtree = Phylo_tree{partition_part.size()};
+    if (history_profile_ != History_profile::off) { long_cost_.ref_copy += std::ssize(ref_seq); }
     subtree.ref_sequence = ref_seq;
     copy_topology(partition_part, subtree);
 
@@ -296,6 +301,7 @@ auto Run::repartition() -> void {
     }
     subrun.set_incremental_calibration_targets(incremental_calibration_targets_);
   }
+  push_branch_rates_to_subruns();
 
   if (threshold_partitioning_active()) { constrain_threshold_root_part(); }
 
@@ -612,7 +618,24 @@ auto Run::reassemble() -> void {
     subrun.reset_move_counts();
     timing_.moves += subrun.timing();
     subrun.reset_timing();
+    if (history_profile_ != History_profile::off && subrun.has_history_sampler()) {
+      auto& cost = history_cost_;
+      auto kind = subrun.history_first();
+      auto index = kind == Move_kind::branch_history_gibbs ? 0 : kind == Move_kind::node_state_gibbs ? 1 : 2;
+      ++cost.first[index];
+      cost.first_ns[index] += subrun.history_first_nanos();
+      ++cost.builds;
+      cost.copies += subrun.history_model_copied();
+      cost.calls += subrun.history_calls();
+      cost.build_ns += subrun.history_build_nanos();
+      auto scan = subrun.history_scan();
+      cost.scans += scan.elements != 0;
+      cost.elements += scan.elements;
+      cost.scan_ns += scan.nanos;
+      cost.reused += scan.reused;
+    }
     history_gibbs_stats_ += subrun.history_gibbs_stats();
+    for (auto j : {0, 1}) { sparse_stats_[j] += subrun.sparse_stats()[j]; }
     subrun.reset_history_gibbs_stats();
 
     assert_phylo_tree_integrity(subrun.tree());
@@ -684,7 +707,10 @@ auto Run::normalize_root() -> void {
   // The cached per-partition state counts of the reference sequence follow the rewrite exactly
   auto& c = ref_site_stats_;
   auto counts_follow = ref_site_stats_inputs_unchanged();
+  auto update_index = reference_counts_ && counts_version_ == ref_version_;
+  auto changed = std::vector<Site_index>{};
   for (const auto& m : tree_.at_root().mutations) {
+    if (update_index) { changed.push_back(m.site); }
     --state_frequencies_of_ref_sequence_[m.from];
     ++state_frequencies_of_ref_sequence_[m.to];
     if (counts_follow) {
@@ -695,21 +721,58 @@ auto Run::normalize_root() -> void {
   }
   rereference_to_root_sequence(tree_);
   ++ref_version_;
+  if (update_index) { refresh_counts(std::move(changed)); }
   if (counts_follow) {
     c.ref_version = ref_version_;
     c.ntwiddle_valid = false;
   }
 }
 
+// The relaxed-clock multipliers of every part, by the part's own node indices.  The branch above a part's root is
+// not in that part, so its entry stays at one.  Called whenever the parts are rebuilt and before every local
+// batch: the multipliers move in a global step, between batches.
+auto Run::push_branch_rates_to_subruns() -> void {
+  if (not relaxed_clock_) { return; }
+  CHECK_EQ(std::ssize(subruns_), std::ssize(tree_partition_.parts()));
+  for (auto i = 0; i != std::ssize(subruns_); ++i) {
+    const auto& partition_part = tree_partition_.parts()[i];
+    auto subroot = partition_part.info().cut_point;
+    auto part_rho = Node_vector<double>(partition_part.size(), 1.0);
+    for (const auto& partition_node : index_order_traversal(partition_part)) {
+      auto node = partition_part.at(partition_node).orig_tree_index();
+      if (node != subroot) { part_rho[partition_node] = rho_[node]; }
+    }
+    subruns_[i].set_branch_rates(std::move(part_rho));
+  }
+}
+
 auto Run::push_global_params_to_subruns() -> void {
   auto start = timing_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  if (history_profile_ != History_profile::off) {
+    ++history_cost_.pushes;
+    history_cost_.parts += std::ssize(subruns_);
+  }
   // Drop the parts' references first, so that a changed model or table can be rewritten in place instead of copied
+  if (history_profile_ != History_profile::off) {
+    for (const auto& part : subruns_) { history_cost_.releases += part.has_history_sampler(); }
+  }
   for (auto& subrun : subruns_) { subrun.set_evo(std::shared_ptr<const Global_evo_model>{}); }
   auto shared_evo = cur_shared_evo();
   auto ref_cum_Q_l = cur_ref_cum_Q_l();
   const auto& state_frequencies = cur_ref_site_stats().state_frequencies;
+  // Only this thread may populate the rate-version cache. Bind the answer
+  // to this exact snapshot and still rebuild all Q-dependent quantities.
+  auto unit_rates = std::optional<bool>{};
+  if (history_storage_ == History_storage::cached && history_gibbs_weight_ > 0.
+      && history_mode_ != History_mode::off && not relaxed_clock_
+      && shared_evo->num_partitions() == 1 && not shared_evo->nu_l.empty()) {
+    unit_rates = evo_nu_l_all_ones();
+  }
   for (auto& subrun : subruns_) {
     subrun.set_t_max_tip(t_max_tip_);
+    subrun.set_history_storage(history_storage_);
+    subrun.set_history_profile(history_profile_);
+    subrun.set_history_mode(history_mode_);
     subrun.set_history_gibbs_weight(history_gibbs_weight_);
     subrun.set_history_gibbs_sites_per_move(history_gibbs_sites_per_move_);
     subrun.set_marginal_node_time_weight(marginal_node_time_weight_);
@@ -718,6 +781,7 @@ auto Run::push_global_params_to_subruns() -> void {
     subrun.set_ratio_move_window(ratio_move_window_);
     subrun.set_ratio_move_anchor_calibrated(ratio_move_anchor_calibrated_);
     subrun.set_evo(shared_evo);
+    subrun.unit_rates_ = unit_rates;
     DCHECK(subrun.tree().ref_sequence == tree_.ref_sequence);  // the tables below describe this reference
     subrun.set_ref_site_tables(ref_cum_Q_l, state_frequencies);
     subrun.set_only_displacing_inner_nodes(only_displacing_inner_nodes_);
@@ -728,6 +792,7 @@ auto Run::push_global_params_to_subruns() -> void {
     subrun.set_timing_enabled(timing_enabled_);
     subrun.set_mutation_flux_enabled(mutation_flux_enabled_);
   }
+  push_branch_rates_to_subruns();
   reset_very_scalable_coalescent_parts();  // TODO: Should only push kbars and k(t)?
   if (timing_enabled_) { timing_.push_global_params_nanos += nanos_since(start); }
 }
@@ -767,6 +832,17 @@ auto Run::set_coalescent_prior_t_step(double t_step) -> void {
   // Very scalable coalescent should pick up new t_step in reset_very_scalable_coalescent_parts()
 }
 
+auto Run::trim_coal_prior_grid() -> bool {
+  if (not (coal_prior_fixed_t_step_ > 0.0) || coalescent_prior_.k_bars().empty()) { return false; }
+  auto root_t = tree_.at_root().t;
+  auto span = t_max_tip() - root_t;
+  auto t_step = coalescent_prior_.t_step();
+  auto excess = root_t - coalescent_prior_.cell_lbound(0);
+  if (not (excess > 4.0 * span + 64.0 * t_step)) { return false; }
+  set_coalescent_prior_t_step(t_step);
+  return true;
+}
+
 auto Run::calc_coal_prior_grid_excess() const -> Coalescent_grid_excess {
   return calc_coalescent_grid_excess(
       coalescent_event_times_of(tree_), *pop_model_, t_max_tip(), coalescent_prior_.t_step(),
@@ -804,9 +880,14 @@ auto Run::recalc_derived_quantities() const -> void {
   // `ref_site_stats_`, which recomputes them only when one of their inputs has changed (see run.h).
   derive_evo();
   auto state_frequencies_per_partition = cur_ref_site_stats().state_frequencies;
-  log_G_ = ref_cum_Q_l_is_current()
-      ? calc_log_G_with(state_frequencies_per_partition, *ref_cum_Q_l_)
-      : calc_log_G_with(state_frequencies_per_partition, calc_cum_Q_l_for_sequence(tree_.ref_sequence, evo_));
+  if (ref_cum_Q_l_is_current()) {
+    if (history_profile_ != History_profile::off) { ++long_cost_.table_hits; }
+    log_G_ = calc_log_G_with(state_frequencies_per_partition, *ref_cum_Q_l_);
+  } else if (use_reference_counts()) {
+    log_G_ = calc_log_G_with(state_frequencies_per_partition, *cur_ref_cum_Q_l());
+  } else {
+    log_G_ = calc_log_G_with(state_frequencies_per_partition, temporary_rates());
+  }
   Ttwiddle_beta_a_ = calc_cur_Ttwiddle_beta_a();
   num_muts_ = calc_cur_num_muts();
   num_muts_ab_ = calc_cur_num_muts_ab();
@@ -831,7 +912,7 @@ auto Run::check_derived_quantities() const -> void {
     { auto expected = calc_cur_log_G();
       CHECK(std::abs(log_G_ - expected) < 1e-6)
           << log_G_ << " != " << expected; }
-    { auto expected = calc_Ttwiddle_beta_a(tree_, evo_);  // from scratch, not from `ref_site_stats_`
+    { auto expected = calc_Ttwiddle_beta_a(tree_, evo_, rho_);  // from scratch, not from `ref_site_stats_`
       CHECK((taxicab_distance(Ttwiddle_beta_a_, expected)
              / static_cast<double>(tree_.num_sites())) < 1e-8)
           << absl::StrJoin(Ttwiddle_beta_a_, ",", absl::StreamFormatter())
@@ -994,17 +1075,17 @@ auto Run::calc_cur_log_G() const -> double {
 
 auto Run::calc_log_G_with(
     const Partition_vector<Seq_vector<int>>& state_frequencies_per_partition,
-    const std::vector<double>& ref_cum_Q_l) const
+    Rate_view ref_cum_Q_l) const
     -> double {
   auto lambda_i = calc_lambda_i(tree_, evo_, ref_cum_Q_l);
   auto result = 0.0;
   result += calc_log_root_prior(tree_, evo_, state_frequencies_per_partition);
-  result += calc_log_G_below_root(tree_, evo_, lambda_i, state_frequencies_per_partition);
+  result += calc_log_G_below_root(tree_, evo_, lambda_i, state_frequencies_per_partition, rho_);
   return result;
 }
 
 auto Run::calc_cur_Ttwiddle_beta_a() const -> Partition_vector<Seq_vector<double>> {
-  return calc_Ttwiddle_beta_a(tree_, evo_, cur_ref_site_stats().ntwiddle_beta_a);
+  return calc_Ttwiddle_beta_a(tree_, evo_, cur_ref_site_stats().ntwiddle_beta_a, rho_);
 }
 
 auto Run::ref_site_stats_inputs_unchanged() const -> bool {
@@ -1019,7 +1100,11 @@ auto Run::cur_ref_site_stats() const -> const Ref_site_stats& {
   if (not ref_site_stats_inputs_unchanged()) {
     c.ref_version = ref_version_;
     c.site_layout_version = site_layout_version_;
+    auto timed = history_profile_ == History_profile::full;
+    auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     c.state_frequencies = calc_state_frequencies_per_partition_of(tree_.ref_sequence, evo_);
+    if (history_profile_ != History_profile::off) { long_cost_.ref_scan += tree_.num_sites(); }
+    if (timed) { long_cost_.stats_ns += nanos_since(start); }
     c.ntwiddle_valid = false;
     c.valid = true;
   }
@@ -1033,6 +1118,7 @@ auto Run::cur_ref_site_stats() const -> const Ref_site_stats& {
         for (auto a : k_all_real_seq_letters) { c.ntwiddle_beta_a[beta][a] = c.state_frequencies[beta][a]; }
       }
     } else {
+      if (history_profile_ != History_profile::off) { long_cost_.weighted_scan += tree_.num_sites(); }
       c.ntwiddle_beta_a = calc_ref_ntwiddle_beta_a(tree_.ref_sequence, evo_);
     }
     c.ntwiddle_valid = true;
@@ -1042,7 +1128,13 @@ auto Run::cur_ref_site_stats() const -> const Ref_site_stats& {
 
 auto Run::evo_nu_l_all_ones() const -> bool {
   if (nu_l_all_ones_version_ != evo_nu_l_version_) {
-    nu_l_all_ones_ = std::ranges::all_of(evo_.nu_l, [](double nu_l) { return nu_l == 1.0; });
+    auto scan = History_scan{};
+    nu_l_all_ones_ = check_unit_rates(evo_.nu_l, scan, history_profile_ == History_profile::full);
+    if (history_profile_ != History_profile::off) {
+      ++history_cost_.global_scans;
+      history_cost_.global_elements += scan.elements;
+      history_cost_.global_scan_ns += scan.nanos;
+    }
     nu_l_all_ones_version_ = evo_nu_l_version_;
   }
   return nu_l_all_ones_;
@@ -1060,15 +1152,36 @@ static auto same_site_evo_models(const Partition_vector<Site_evo_model>& a, cons
 }
 
 auto Run::cur_shared_evo() const -> std::shared_ptr<const Global_evo_model> {
-  if (not (shared_evo_ != nullptr
-           && shared_evo_site_layout_version_ == site_layout_version_
-           && shared_evo_nu_l_version_ == evo_nu_l_version_
+  auto layout_matches = shared_evo_ && shared_evo_site_layout_version_ == site_layout_version_
+      && std::ssize(shared_evo_->partition_for_site) == std::ssize(evo_.partition_for_site);
+  auto rates_match = shared_evo_ && shared_evo_nu_l_version_ == evo_nu_l_version_
+      && std::ssize(shared_evo_->nu_l) == std::ssize(evo_.nu_l);
+  if (not (layout_matches && rates_match
            && same_site_evo_models(shared_evo_->partition_evo_model, evo_.partition_evo_model))) {
-    if (shared_evo_ != nullptr && shared_evo_.use_count() == 1) {
-      *shared_evo_ = evo_;  // no subrun reads the old copy: overwrite it in place
-    } else {
-      shared_evo_ = std::make_shared<Global_evo_model>(evo_);
+    auto timed = history_profile_ == History_profile::full;
+    auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto update = shared_evo_ && shared_evo_.use_count() == 1;
+    auto copy_layout = not (split_model_ && layout_matches);
+    auto copy_rates = not (split_model_ && rates_match);
+    if (history_profile_ != History_profile::off) {
+      if (copy_layout) { long_cost_.layout_elements += std::ssize(evo_.partition_for_site); }
+      if (copy_rates) { long_cost_.rate_elements += std::ssize(evo_.nu_l); }
+      ++(update ? history_cost_.overwrites : history_cost_.snapshots);
     }
+    if (copy_layout && copy_rates) {
+      if (update) { *shared_evo_ = evo_; }
+      else { shared_evo_ = std::make_shared<Global_evo_model>(evo_); }
+    } else {
+      auto next = update ? shared_evo_ : std::make_shared<Global_evo_model>(
+          Site_vector<Partition_index>{}, Site_vector<double>{}, Partition_vector<Site_evo_model>{});
+      if (copy_layout) { next->partition_for_site = evo_.partition_for_site; }
+      else if (not update) { next->partition_for_site.share_from(shared_evo_->partition_for_site); }
+      if (copy_rates) { next->nu_l = evo_.nu_l; }
+      else if (not update) { next->nu_l.share_from(shared_evo_->nu_l); }
+      next->partition_evo_model = evo_.partition_evo_model;
+      shared_evo_ = std::move(next);
+    }
+    if (timed) { long_cost_.model_ns += nanos_since(start); }
     shared_evo_site_layout_version_ = site_layout_version_;
     shared_evo_nu_l_version_ = evo_nu_l_version_;
   }
@@ -1079,6 +1192,83 @@ auto Run::cur_shared_evo() const -> std::shared_ptr<const Global_evo_model> {
   return shared_evo_;
 }
 
+auto Run::set_count_rates(bool enabled, std::optional<Tail_counts> tail) -> void {
+  count_rates_ = enabled;
+  reference_tail_ = tail;
+  ref_cum_Q_l_.reset();
+  reference_counts_.reset();
+  counts_version_ = -1;
+  invalidate_derived_quantities_same_reference();
+}
+
+auto Run::refresh_counts(std::vector<Site_index> changed) const -> void {
+  auto timed = history_profile_ == History_profile::full;
+  auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  if (not changed.empty()) {
+    reference_counts_ = std::make_shared<const Reference_counts>(
+        tree_.ref_sequence, *reference_counts_, std::move(changed));
+  } else {
+    auto head = tree_.num_sites();
+    for (auto n : *reference_tail_) {
+      if (n < 0 || n > head) { throw std::invalid_argument("Invalid audited constant-site counts"); }
+      head -= n;
+    }
+    tail_callable_ = true;
+    for (auto x : index_order_traversal(tree_)) {
+      for (const auto& interval : tree_.at(x).missations.intervals) {
+        if (interval.second > head) { tail_callable_ = false; }
+      }
+    }
+    reference_counts_.reset();
+    if (tail_callable_) {
+      reference_counts_ = std::make_shared<const Reference_counts>(tree_.ref_sequence, *reference_tail_);
+      if (history_profile_ != History_profile::off) { long_cost_.tail_scan += tree_.num_sites() - head; }
+    }
+  }
+  counts_version_ = ref_version_;
+  if (history_profile_ != History_profile::off && reference_counts_) {
+    long_cost_.head_scan += reference_counts_->head();
+  }
+  if (timed) { long_cost_.index_ns += nanos_since(start); }
+}
+
+auto Run::use_reference_counts() const -> bool {
+  if (not count_rates_ || not reference_tail_ || relaxed_clock_ || evo_.num_partitions() != 1
+      || evo_.nu_l.empty() || not evo_nu_l_all_ones()) { return false; }
+  if (counts_version_ != ref_version_) { refresh_counts({}); }
+  return tail_callable_ && reference_counts_ && reference_counts_->length() == tree_.num_sites();
+}
+
+auto Run::fill_dense_rates(std::vector<double>& out, bool temporary) const -> void {
+  if (history_profile_ != History_profile::off) {
+    auto& cost = long_cost_;
+    cost.fallback += count_rates_;
+    ++(temporary ? cost.temporary : cost.shared_fill);
+    cost.fill_elements += tree_.num_sites();
+    cost.repeat_fill += last_fill_ref_ == ref_version_ && last_fill_layout_ == site_layout_version_
+        && last_fill_rate_ == evo_nu_l_version_ && same_site_evo_models(last_fill_models_, evo_.partition_evo_model);
+    last_fill_ref_ = ref_version_;
+    last_fill_layout_ = site_layout_version_;
+    last_fill_rate_ = evo_nu_l_version_;
+    last_fill_models_ = evo_.partition_evo_model;
+    cost.cold += not ref_cum_Q_l_;
+    cost.ref_miss += ref_cum_Q_l_ref_version_ != ref_version_;
+    cost.layout_miss += ref_cum_Q_l_site_layout_version_ != site_layout_version_;
+    cost.rate_miss += ref_cum_Q_l_nu_l_version_ != evo_nu_l_version_;
+    cost.model_miss += not same_site_evo_models(ref_cum_Q_l_partition_models_, evo_.partition_evo_model);
+  }
+  auto timed = history_profile_ == History_profile::full;
+  auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  fill_cum_Q_l_for_sequence(tree_.ref_sequence, evo_, out);
+  if (timed) { long_cost_.fill_ns += nanos_since(start); }
+}
+
+auto Run::temporary_rates() const -> std::vector<double> {
+  auto out = std::vector<double>{};
+  fill_dense_rates(out, true);
+  return out;
+}
+
 auto Run::ref_cum_Q_l_is_current() const -> bool {
   return ref_cum_Q_l_ != nullptr
       && ref_cum_Q_l_ref_version_ == ref_version_
@@ -1087,17 +1277,23 @@ auto Run::ref_cum_Q_l_is_current() const -> bool {
       && same_site_evo_models(ref_cum_Q_l_partition_models_, evo_.partition_evo_model);
 }
 
-auto Run::cur_ref_cum_Q_l() const -> std::shared_ptr<const std::vector<double>> {
+auto Run::cur_ref_cum_Q_l() const -> std::shared_ptr<const Reference_rates> {
   if (not ref_cum_Q_l_is_current()) {
-    if (ref_cum_Q_l_ == nullptr || ref_cum_Q_l_.use_count() > 1) {  // a subrun still reads the old table
-      ref_cum_Q_l_.reset();
-      ref_cum_Q_l_ = std::make_shared<std::vector<double>>();
+    if (use_reference_counts()) {
+      ref_cum_Q_l_ = std::make_shared<Reference_rates>(reference_counts_, evo_.partition_evo_model.front());
+      if (history_profile_ != History_profile::off) { ++long_cost_.indexed; }
+    } else {
+      if (not ref_cum_Q_l_ || ref_cum_Q_l_.use_count() > 1 || ref_cum_Q_l_->index) {
+        ref_cum_Q_l_ = std::make_shared<Reference_rates>();
+      }
+      fill_dense_rates(ref_cum_Q_l_->dense, false);
     }
-    fill_cum_Q_l_for_sequence(tree_.ref_sequence, evo_, *ref_cum_Q_l_);
     ref_cum_Q_l_ref_version_ = ref_version_;
     ref_cum_Q_l_site_layout_version_ = site_layout_version_;
     ref_cum_Q_l_nu_l_version_ = evo_nu_l_version_;
     ref_cum_Q_l_partition_models_ = evo_.partition_evo_model;
+  } else if (history_profile_ != History_profile::off) {
+    ++long_cost_.table_hits;
   }
   return ref_cum_Q_l_;
 }
@@ -1192,6 +1388,22 @@ auto Run::calc_cur_log_other_priors() const -> double {
     log_prior += (mu_prior_alpha_ - 1) * std::log(mpox_mu_) - mu_prior_beta_ * mpox_mu_;
   }
 
+  if (relaxed_clock_) {
+    // Relaxed clock: the multipliers are iid LogNormal with mean one, and their dispersion has an exponential
+    // prior (protocol M20, doc/extended/relaxed_clock.md)
+    log_prior += calc_log_branch_rate_prior(rho_, tree_.root, relaxed_clock_->s);
+    log_prior += calc_log_dispersion_prior(relaxed_clock_->s, relaxed_clock_->s_prior_mean);
+  }
+
+  if (freerate_) {
+    // FreeRate: pi(w, x) and the category of every site, prod_l w_{c_l}
+    log_prior += calc_log_freerate_prior(*freerate_);
+    for (auto k = 0; k != freerate_->num_categories(); ++k) {
+      if (freerate_category_counts_[k] > 0) {
+        log_prior += static_cast<double>(freerate_category_counts_[k]) * std::log(freerate_->w[k]);
+      }
+    }
+  } else {
   // Alpha - Exponential prior with mean 1.0
   const auto mean_alpha = 1.0;
   log_prior += -alpha_ / mean_alpha - std::log(mean_alpha);
@@ -1212,6 +1424,7 @@ auto Run::calc_cur_log_other_priors() const -> double {
     nu_sums_version_ = nu_version_;
   }
   log_prior += (alpha_ - 1) * nu_sum_log_ - alpha_ * nu_sum_;
+  }
 
   if (not mpox_hack_enabled_) {
     // State frequencies - uniform prior on the simplex when they are estimated, nothing otherwise.
@@ -1336,6 +1549,7 @@ static auto subrun_exec(
 
 // Do `substeps` local moves spread over the subruns, then one global move
 auto Run::do_mcmc_steps(int substeps) -> void {
+  if (relaxed_clock_) { check_relaxed_clock_supported(); }
   auto target_step = step_ + substeps;
 
   // Ensure that changes to tree, such as from normalize_root() at the end of the last mcmc_iterations call
@@ -1378,15 +1592,15 @@ auto Run::do_mcmc_steps(int substeps) -> void {
       }
       step_ += steps_before_next_global_move;
       // A long-range regraft due at the end of this call runs after the final `normalize_root` below
-      if (step_ < target_step && long_range_regraft_due()) {
+      if (step_ < target_step && (long_range_regraft_due() || local_block_due())) {
         normalize_root();
-        run_long_range_regrafts();
+        run_boundary_moves();
       }
     }
   }
   
   normalize_root();
-  if (long_range_regraft_due()) { run_long_range_regrafts(); }
+  run_boundary_moves();
   
   assert_cur_tip_sequences_compatible_with_original_ones();
   assert_phylo_tree_integrity(tree_, paranoid_);
@@ -1427,6 +1641,7 @@ auto Run::run_corrected_local_batch(int count) -> void {
     subruns_.front().set_spr_trace(spr_trace_.get());
   }
   validate_derived_quantities();
+  auto retained = std::array{sparse_stats_[0].retained, sparse_stats_[1].retained};
   auto delta_before = log_coal_exact_correction_;
   // The batch never changes the reference sequence of `tree_` (see `reassemble`), so the snapshot leaves it out
   auto ref_sequence = std::move(tree_.ref_sequence);
@@ -1447,6 +1662,7 @@ auto Run::run_corrected_local_batch(int count) -> void {
     return;
   }
 
+  for (auto j : {0, 1}) { sparse_stats_[j].retained = retained[j]; }
   snapshot.ref_sequence = std::move(tree_.ref_sequence);
   tree_ = std::move(snapshot);
   ++ref_version_;
@@ -1598,6 +1814,14 @@ auto Run::run_global_moves() -> void {
     alpha_moves();  // Gibbs samples all nu's as part of the alpha move
     check_derived_quantities();
   }
+  if (freerate_ && evo_moves_due) {
+    freerate_moves();  // (w, x) with the categories summed out, then every category
+    check_derived_quantities();
+  }
+  if (relaxed_clock_ && evo_moves_due) {
+    relaxed_clock_moves();  // one proposal per branch on log rho, then one on log s
+    check_derived_quantities();
+  }
   lap(timing_.global_subst_nanos);
 
   // 4-pre. Adjust resolution of staircases used in coalescent prior if they're really out of whack
@@ -1606,7 +1830,8 @@ auto Run::run_global_moves() -> void {
   auto cur_t_step = coalescent_prior_.t_step();
   auto span = max_t - min_t;
   if (coal_prior_fixed_t_step_ > 0.0) {
-    // The grid is pinned by the user; see set_coal_prior_fixed_t_step().
+    // The grid is pinned by the user; see set_coal_prior_fixed_t_step().  Only cells beyond the root may be dropped.
+    trim_coal_prior_grid();
   } else if (coal_prior_grid_tolerance_ > 0.0) {
     // With a tolerance in force, the resolution is set by the measured discretization excess rather
     // than by the span alone, so the trigger watches the span instead of the cell width: refine
@@ -2893,8 +3118,9 @@ auto Run::set_local_move_mix(const Local_move_mix& val) -> void {
 }
 
 auto Run::check_long_range_regraft_supported() const -> void {
-  if (num_parts_ != 1) {
-    throw std::invalid_argument("The long-range regraft needs a single tree part (--v0-threads 1)");
+  if (num_parts_ != 1 && not threshold_partitioning_) {
+    throw std::invalid_argument(
+        "The long-range regraft with more than one thread needs threshold partitioning (--v0-threshold-partition)");
   }
   if (not exact_coalescent_correction_) {
     throw std::invalid_argument("The long-range regraft needs the exact coalescent correction");
@@ -2902,18 +3128,20 @@ auto Run::check_long_range_regraft_supported() const -> void {
   if (not topology_moves_enabled_) {
     throw std::invalid_argument("The long-range regraft changes the topology and cannot be used with a fixed topology");
   }
-  if (evo_.num_partitions() != 1) {
-    throw std::invalid_argument("The long-range regraft needs a single site partition");
-  }
-  if (alpha_move_enabled_ || not evo_nu_l_all_ones()) {
-    throw std::invalid_argument("The long-range regraft does not support site rate heterogeneity");
-  }
   if (mpox_hack_enabled_) {
     throw std::invalid_argument("The long-range regraft does not support the mpox hack");
   }
-  const auto* sky = dynamic_cast<const Skygrid_pop_model*>(pop_model_.get());
-  if (sky == nullptr || sky->type() != Skygrid_pop_model::Type::k_staircase) {
-    throw std::invalid_argument("The long-range regraft needs a staircase Skygrid population model");
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (tree_.at(node).is_tip() && tree_.at(node).t_min != tree_.at(node).t_max) {
+      throw std::invalid_argument(absl::StrFormat(
+          "The long-range regraft needs deterministic tip dates, but tip %s has a date range",
+          tree_.at(node).name));
+    }
+  }
+  const auto& pop = *pop_model_;
+  if (typeid(pop) != typeid(Const_pop_model) && typeid(pop) != typeid(Exp_pop_model) &&
+      typeid(pop) != typeid(Skygrid_pop_model)) {
+    throw std::invalid_argument("The long-range regraft does not support this population model");
   }
 }
 
@@ -2926,15 +3154,47 @@ auto Run::set_long_range_regraft_settings(const Long_range_regraft_settings& val
     throw std::invalid_argument(absl::StrFormat(
         "The number of long-range regraft proposals should be at least 1 (got %d)", val.count));
   }
+  if (val.auto_tune.warmup_steps < 0 || val.auto_tune.decided < 0 || val.auto_tune.accepted < 0 ||
+      val.auto_tune.accepted > val.auto_tune.decided) {
+    throw std::invalid_argument("Invalid warm-up tuning state of the long-range regraft");
+  }
+  if (not (val.full_support >= 0.0 && val.full_support < 1.0)) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The full-support share of the long-range regraft should be in [0, 1) (got %g)", val.full_support));
+  }
+  if (not (val.full_temperature > 0.0 && std::isfinite(val.full_temperature))) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The full-support temperature of the long-range regraft should be positive and finite (got %g)",
+        val.full_temperature));
+  }
   auto grouped = int64_t{0};
-  for (auto n : val.grouped_constant_sites) {
-    if (n < 0) { throw std::invalid_argument("Grouped constant site counts should not be negative"); }
-    grouped += n;
+  for (const auto& block : val.grouped_constant_sites) {
+    for (auto n : block) {
+      if (n < 0) { throw std::invalid_argument("Grouped constant site counts should not be negative"); }
+      grouped += n;
+    }
   }
   if (grouped > tree_.num_sites()) {
     throw std::invalid_argument(absl::StrFormat(
         "%d grouped constant sites declared for the long-range regraft, but the alignment has only %d sites",
         grouped, tree_.num_sites()));
+  }
+  if (grouped > 0) {
+    // Every run of grouped sites (one block and base) must lie inside one site partition
+    const auto& partition_for_site = evo_.partition_for_site;
+    auto start = tree_.num_sites() - grouped;
+    for (const auto& block : val.grouped_constant_sites) {
+      for (auto n : block) {
+        for (auto l = start; l < start + n; ++l) {
+          if (partition_for_site[l] != partition_for_site[start]) {
+            throw std::invalid_argument(absl::StrFormat(
+                "Grouped constant sites %d and %d of one block and state belong to different site partitions",
+                start, l));
+          }
+        }
+        start += n;
+      }
+    }
   }
   if (val.every > 0) { check_long_range_regraft_supported(); }
   long_range_regraft_ = val;
@@ -2950,64 +3210,377 @@ auto Run::set_long_range_regraft_settings(const Long_range_regraft_settings& val
   long_range_regraft_bitgen_.seed(s);
   long_range_regraft_ref_mismatches_.reset();
   long_range_regraft_ref_version_ = -1;
+  long_range_regraft_tail_stats_.reset();
+  long_range_regraft_tail_nu_version_ = -1;
+  long_range_regraft_last_step_ = -1;
 }
 
+// Proposals are due at a batch boundary whose batch index is a multiple of `every`, once per boundary.
 auto Run::long_range_regraft_due() const -> bool {
   return long_range_regraft_.every > 0 && step_ > 0 && step_ == next_global_move_step_ &&
+      step_ != long_range_regraft_last_step_ &&
       (step_ / local_moves_per_global_move_) % long_range_regraft_.every == 0;
 }
 
-auto Run::run_long_range_regrafts() -> void {
-  check_long_range_regraft_supported();
-  CHECK_EQ(std::ssize(subruns_), 1);
-  for (auto k = 0; k != long_range_regraft_.count; ++k) {
-    auto m = lr::Model{};
+auto Run::fill_long_range_regraft_model(lr::Model& m) -> void {
+  derive_evo();
+  m = lr::Model{};
+  for (const auto& block : long_range_regraft_.grouped_constant_sites) {
+    m.tail.push_back({static_cast<std::size_t>(block[0]), static_cast<std::size_t>(block[1]),
+                      static_cast<std::size_t>(block[2]), static_cast<std::size_t>(block[3])});
+  }
+  if (evo_.num_partitions() == 1) {
     const auto& site_model = evo_.partition_evo_model.at(0);
     for (auto a : k_all_real_seq_letters) {
       for (auto b : k_all_real_seq_letters) { m.q[index_of(a)][index_of(b)] = site_model.mu * site_model.q_ab[a][b]; }
     }
-    for (auto c = 0; c != 4; ++c) {
-      m.tail[c] = static_cast<std::size_t>(long_range_regraft_.grouped_constant_sites[c]);
+  } else {
+    // Q_l = mu_l nu_l Q_partition(l), where mu_l already includes the partition's relative rate (`derive_evo`)
+    for (const auto& site_model : evo_.partition_evo_model) {
+      auto q = lr::Matrix{};
+      for (auto a : k_all_real_seq_letters) {
+        for (auto b : k_all_real_seq_letters) { q[index_of(a)][index_of(b)] = site_model.mu * site_model.q_ab[a][b]; }
+      }
+      m.partition_q.push_back(q);
     }
-    const auto& sky = dynamic_cast<const Skygrid_pop_model&>(*pop_model_);
-    m.knots = sky.x();
-    m.gamma = sky.gamma();
-    m.calibrations = &calibrations_;
-    m.anchors = calibration_nodes_;
-    if (not long_range_regraft_ref_mismatches_ || long_range_regraft_ref_version_ != ref_version_) {
+    m.partition_for_site = &evo_.partition_for_site.read();
+  }
+  if (not evo_nu_l_all_ones()) {
+    m.nu = &evo_.nu_l.read();
+    if (not long_range_regraft_tail_stats_ || long_range_regraft_tail_nu_version_ != evo_nu_l_version_) {
+      long_range_regraft_tail_stats_ =
+          std::make_shared<const lr::Tail_stats>(lr::make_tail_stats(tree_.num_sites(), m.tail, evo_.nu_l.read()));
+      long_range_regraft_tail_nu_version_ = evo_nu_l_version_;
+    }
+    m.tail_stats = long_range_regraft_tail_stats_;
+  }
+  const auto* sky = dynamic_cast<const Skygrid_pop_model*>(pop_model_.get());
+  if (sky != nullptr && sky->type() == Skygrid_pop_model::Type::k_staircase) {
+    m.knots = sky->x();
+    m.gamma = sky->gamma();
+  } else {
+    m.pop = pop_model_.get();
+  }
+  m.calibrations = &calibrations_;
+  m.anchors = calibration_nodes_;
+  if (not long_range_regraft_ref_mismatches_ || long_range_regraft_ref_version_ != ref_version_) {
+    if (std::ssize(long_range_regraft_.grouped_constant_sites) == 1
+        && reference_tail_ == long_range_regraft_.grouped_constant_sites.front() && use_reference_counts()) {
+      // Columns still merges and deduplicates all tree event sites on every proposal.
+      long_range_regraft_ref_mismatches_ = std::shared_ptr<const std::vector<int>>{
+          reference_counts_, &reference_counts_->mismatches()};
+      if (history_profile_ != History_profile::off) { ++long_cost_.lr_reuse; }
+    } else {
+      auto timed = history_profile_ == History_profile::full;
+      auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      if (history_profile_ != History_profile::off) {
+        for (const auto& block : m.tail) {
+          for (auto n : block) { long_cost_.lr_scan += n; }
+        }
+      }
       long_range_regraft_ref_mismatches_ =
           std::make_shared<const std::vector<int>>(lr::tail_ref_mismatches(tree_, m.tail));
-      long_range_regraft_ref_version_ = ref_version_;
+      if (timed) { long_cost_.lr_scan_ns += nanos_since(start); }
     }
-    m.ref_mismatch = long_range_regraft_ref_mismatches_;
-    m.verify_every_candidate = false;
+    long_range_regraft_ref_version_ = ref_version_;
+  }
+  m.ref_mismatch = long_range_regraft_ref_mismatches_;
+  m.verify_every_candidate = false;
+}
 
+auto Run::run_long_range_regrafts() -> void {
+  check_long_range_regraft_supported();
+  auto start = std::chrono::steady_clock::now();
+  long_range_regraft_last_step_ = step_;
+  ++long_range_regraft_counts_.scheduled;
+  validate_derived_quantities();
+  // Part of every node in the last partition, to count accepted proposals that cross parts
+  auto part_of = tree_partition_.tree_index_to_partition_index();
+  for (auto k = 0; k != long_range_regraft_.count; ++k) {
+    auto m = lr::Model{};
+    auto model_start = std::chrono::steady_clock::now();
+    fill_long_range_regraft_model(m);
+    long_range_regraft_counts_.model_nanos += nanos_since(model_start);
     ++long_range_regraft_counts_.proposed;
-    auto p = lr::propose(tree_, m, lr::Config{}, long_range_regraft_bitgen_);
+    auto cfg = lr::Config{};
+    cfg.full_support = long_range_regraft_.full_support;
+    cfg.full_temperature = long_range_regraft_.full_temperature;
+    cfg.cross_root = long_range_regraft_.cross_root;
+    cfg.move_missing_boundaries = long_range_regraft_.move_missing_boundaries;
+    cfg.remap_calibrations = long_range_regraft_.remap_calibrations;
+    auto p = lr::propose(tree_, m, cfg, long_range_regraft_bitgen_);
+    {
+      auto prev = 0.0;
+      for (auto i = 0; i != std::ssize(p.stage); ++i) {
+        if (p.stage[i] <= 0) { continue; }
+        long_range_regraft_counts_.stage_nanos[i] += static_cast<int64_t>(1e9 * (p.stage[i] - prev));
+        prev = p.stage[i];
+      }
+    }
+    long_range_regraft_counts_.series_groups += p.series.groups;
+    long_range_regraft_counts_.series_fallbacks += p.series.fallback_groups;
+    long_range_regraft_counts_.single_columns += p.series.single_columns;
     if (p.stop != lr::k_none) {
       ++long_range_regraft_counts_.stopped;
+      ++long_range_regraft_counts_.stops.at(p.stop);
       continue;
     }
+    ++long_range_regraft_counts_.decided;
+    auto& tune = long_range_regraft_.auto_tune;
+    if (tune.active()) { ++tune.decided; }
     if (not lr::accept(p, long_range_regraft_bitgen_)) { continue; }
     ++long_range_regraft_counts_.accepted;
+    if (tune.active()) { ++tune.accepted; }
+    if (p.X < std::ssize(part_of) && p.S2 < std::ssize(part_of) && part_of[p.X] != part_of[p.S2]) {
+      ++long_range_regraft_counts_.cross_part;
+    }
+    if (p.G == k_no_node) { ++long_range_regraft_counts_.root_removed; }
+    if (p.G2 == k_no_node) { ++long_range_regraft_counts_.above_root; }
+    if (p.anchored_old > 0 || p.anchored_new > 0) { ++long_range_regraft_counts_.moved_boundaries; }
+    if (p.remapped) { ++long_range_regraft_counts_.remapped; }
 
-    // Commit in place.  The run's own random number streams are left as they were.
+    // Commit in place.  No random number is drawn here: the next batch starts from a fresh partition of the new
+    // tree, drawn from the run's own stream at that point.
+    auto check_start = std::chrono::steady_clock::now();
     assert_phylo_tree_integrity(*p.candidate, true);
-    auto bitgen = bitgen_;
-    auto subbitgen = subbitgens_.at(0);
+    long_range_regraft_counts_.check_nanos += nanos_since(check_start);
+    auto recompute_start = std::chrono::steady_clock::now();
     if (not ref_cum_Q_l_is_current()) { (void)cur_ref_cum_Q_l(); }
     if (not ref_site_stats_inputs_unchanged()) { (void)cur_ref_site_stats(); }
     CHECK(ref_cum_Q_l_is_current() && ref_site_stats_inputs_unchanged());
     tree_ = std::move(*p.candidate);
     invalidate_derived_quantities_same_reference();
     calibration_nodes_ = std::move(p.anchors);
-    repartition();
+    force_repartition_ = true;
     validate_derived_quantities();
-    push_global_params_to_subruns();
-    subruns_.front().validate_derived_quantities();
-    bitgen_ = bitgen;
-    subbitgens_.at(0) = subbitgen;
+    long_range_regraft_counts_.recompute_nanos += nanos_since(recompute_start);
   }
+  freeze_auto_tune_if_due(long_range_regraft_.auto_tune, long_range_regraft_.count);
+  long_range_regraft_counts_.nanos += nanos_since(start);
+}
+
+// Boundary moves after a batch of local moves: long-range regrafts and local block updates, in the order of
+// `boundary_move_order_`.  Whether each is due depends on the step alone, not on the other.  Nothing happens (and no
+// random number is drawn) when neither is due.
+auto Run::run_boundary_moves() -> void {
+  if (boundary_move_order_ == Boundary_move_order::block_first) {
+    if (local_block_due()) { run_local_blocks(); }
+    if (long_range_regraft_due()) { run_long_range_regrafts(); }
+  } else {
+    if (long_range_regraft_due()) { run_long_range_regrafts(); }
+    if (local_block_due()) { run_local_blocks(); }
+  }
+}
+
+// At the end of the first boundary at or after the warm-up at which the move ran: the tuned count, frozen from then on
+auto Run::freeze_auto_tune_if_due(Auto_tune& a, int& count) -> void {
+  if (not a.active() || step_ < a.warmup_steps) { return; }
+  if (a.decided > 0) {
+    auto rate = static_cast<double>(a.accepted) / static_cast<double>(a.decided);
+    count = std::clamp(static_cast<int>(std::lround(k_auto_tune_scale * rate)), 1, k_auto_tune_max_count);
+  }
+  a.frozen = true;
+}
+
+auto Run::long_range_regraft_stream_state() const -> std::string {
+  auto os = std::ostringstream{};
+  os << long_range_regraft_bitgen_;
+  return os.str();
+}
+
+auto Run::set_long_range_regraft_stream_state(const std::string& state) -> void {
+  auto is = std::istringstream{state};
+  auto gen = std::mt19937_64{};
+  is >> gen;
+  if (not is) { throw std::invalid_argument("Invalid state of the long-range regraft's random number stream"); }
+  long_range_regraft_bitgen_ = gen;
+}
+
+auto Run::local_block_stream_states() const -> std::vector<std::string> {
+  auto out = std::vector<std::string>{};
+  for (const auto* gen : {&local_block_choice_bitgen_, &local_block_accept_bitgen_, &local_block_paths_bitgen_}) {
+    auto os = std::ostringstream{};
+    os << *gen;
+    out.push_back(os.str());
+  }
+  return out;
+}
+
+auto Run::set_local_block_stream_states(const std::vector<std::string>& states) -> void {
+  if (std::ssize(states) != 3) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The local block update has 3 random number streams, not %d", std::ssize(states)));
+  }
+  auto gens = std::array<std::mt19937_64, 3>{};
+  for (auto k = 0; k != 3; ++k) {
+    auto is = std::istringstream{states[k]};
+    is >> gens[k];
+    if (not is) { throw std::invalid_argument("Invalid state of a local block update random number stream"); }
+  }
+  local_block_choice_bitgen_ = gens[0];
+  local_block_accept_bitgen_ = gens[1];
+  local_block_paths_bitgen_ = gens[2];
+}
+
+auto Run::check_local_block_supported() const -> void {
+  if (num_parts_ != 1 && not threshold_partitioning_) {
+    throw std::invalid_argument(
+        "The local block update with more than one thread needs threshold partitioning (--v0-threshold-partition)");
+  }
+  if (not exact_coalescent_correction_) {
+    throw std::invalid_argument("The local block update needs the exact coalescent correction");
+  }
+  if (not topology_moves_enabled_) {
+    throw std::invalid_argument(
+        "The local block update changes the topology and cannot be used with a fixed topology");
+  }
+  if (mpox_hack_enabled_) {
+    throw std::invalid_argument("The local block update does not support the mpox hack");
+  }
+  const auto& pop = *pop_model_;
+  if (typeid(pop) != typeid(Const_pop_model) && typeid(pop) != typeid(Exp_pop_model) &&
+      typeid(pop) != typeid(Skygrid_pop_model)) {
+    throw std::invalid_argument("The local block update does not support this population model");
+  }
+}
+
+auto Run::set_local_block_settings(const Local_block_settings& val) -> void {
+  if (val.every < 0) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The local block interval should be 0 (off) or a positive number of batches (got %d)", val.every));
+  }
+  if (val.every > 0 && val.count < 1) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The number of local block proposals should be at least 1 (got %d)", val.count));
+  }
+  if (val.auto_tune.warmup_steps < 0 || val.auto_tune.decided < 0 || val.auto_tune.accepted < 0 ||
+      val.auto_tune.accepted > val.auto_tune.decided) {
+    throw std::invalid_argument("Invalid warm-up tuning state of the local block update");
+  }
+  auto grouped = int64_t{0};
+  for (const auto& block : val.grouped_constant_sites) {
+    for (auto n : block) {
+      if (n < 0) { throw std::invalid_argument("Grouped constant site counts should not be negative"); }
+      grouped += n;
+    }
+  }
+  if (grouped > tree_.num_sites()) {
+    throw std::invalid_argument(absl::StrFormat(
+        "%d grouped constant sites declared for the local block update, but the alignment has only %d sites",
+        grouped, tree_.num_sites()));
+  }
+  if (grouped > 0) {
+    const auto& partition_for_site = evo_.partition_for_site;
+    auto start = tree_.num_sites() - grouped;
+    for (const auto& block : val.grouped_constant_sites) {
+      for (auto n : block) {
+        for (auto l = start; l < start + n; ++l) {
+          if (partition_for_site[l] != partition_for_site[start]) {
+            throw std::invalid_argument(absl::StrFormat(
+                "Grouped constant sites %d and %d of one block and state belong to different site partitions",
+                start, l));
+          }
+        }
+        start += n;
+      }
+    }
+  }
+  if (val.every > 0) { check_local_block_supported(); }
+  local_block_ = val;
+  auto mix = [](uint64_t z) {
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  };
+  auto s = mix(val.seed + 11);
+  if (step_ > 0) { s = mix(s ^ static_cast<uint64_t>(step_)); }
+  local_block_choice_bitgen_.seed(mix(s + 1));
+  local_block_accept_bitgen_.seed(mix(s + 2));
+  local_block_paths_bitgen_.seed(mix(s + 3));
+  local_block_ref_mismatches_.reset();
+  local_block_ref_version_ = -1;
+  local_block_tail_stats_.reset();
+  local_block_tail_nu_version_ = -1;
+  local_block_last_step_ = -1;
+}
+
+// Proposals are due at a batch boundary whose batch index is a multiple of `every`, once per boundary.
+auto Run::local_block_due() const -> bool {
+  return local_block_.every > 0 && step_ > 0 && step_ == next_global_move_step_ &&
+      step_ != local_block_last_step_ &&
+      (step_ / local_moves_per_global_move_) % local_block_.every == 0;
+}
+
+auto Run::run_local_blocks() -> void {
+  check_local_block_supported();
+  auto start = std::chrono::steady_clock::now();
+  local_block_last_step_ = step_;
+  ++local_block_counts_.scheduled;
+  validate_derived_quantities();
+  auto streams = lblock::Streams{local_block_choice_bitgen_, local_block_accept_bitgen_, local_block_paths_bitgen_};
+  for (auto k = 0; k != local_block_.count; ++k) {
+    derive_evo();
+    auto m = lblock::Model{};
+    for (const auto& block : local_block_.grouped_constant_sites) {
+      m.tail.push_back({static_cast<std::size_t>(block[0]), static_cast<std::size_t>(block[1]),
+                        static_cast<std::size_t>(block[2]), static_cast<std::size_t>(block[3])});
+    }
+    // Q_p = mu_p Q_p, where mu_p already includes the partition's relative rate (`derive_evo`)
+    for (const auto& site_model : evo_.partition_evo_model) {
+      auto q = lr::Matrix{};
+      for (auto a : k_all_real_seq_letters) {
+        for (auto b : k_all_real_seq_letters) { q[index_of(a)][index_of(b)] = site_model.mu * site_model.q_ab[a][b]; }
+      }
+      m.q.push_back(q);
+    }
+    if (evo_.num_partitions() > 1) { m.partition_for_site = &evo_.partition_for_site.read(); }
+    m.pop = pop_model_.get();
+    if (const auto* sky = dynamic_cast<const Skygrid_pop_model*>(pop_model_.get()); sky != nullptr) {
+      m.knots = sky->x();
+    }
+    m.calibrations = &calibrations_;
+    m.anchors = calibration_nodes_;
+    if (not local_block_ref_mismatches_ || local_block_ref_version_ != ref_version_) {
+      local_block_ref_mismatches_ = std::make_shared<const std::vector<int>>(lr::tail_ref_mismatches(tree_, m.tail));
+      local_block_ref_version_ = ref_version_;
+    }
+    m.ref_mismatch = local_block_ref_mismatches_;
+    if (not evo_nu_l_all_ones()) {
+      m.nu = &evo_.nu_l.read();
+      if (not local_block_tail_stats_ || local_block_tail_nu_version_ != evo_nu_l_version_) {
+        local_block_tail_stats_ =
+            std::make_shared<const lr::Tail_stats>(lr::make_tail_stats(tree_.num_sites(), m.tail, evo_.nu_l.read()));
+        local_block_tail_nu_version_ = evo_nu_l_version_;
+      }
+      m.tail_stats = local_block_tail_stats_;
+    }
+
+    ++local_block_counts_.proposed;
+    auto p = lblock::propose(tree_, m, lblock::Config{}, streams);
+    ++local_block_counts_.stops.at(p.stop);
+    auto& tune = local_block_.auto_tune;
+    if (tune.active() && p.stop == lblock::k_none) { ++tune.decided; }
+    if (p.stop != lblock::k_none || not p.accepted) { continue; }
+    ++local_block_counts_.accepted;
+    if (tune.active()) { ++tune.accepted; }
+    if (p.r_new != p.r_old) { ++local_block_counts_.resolution_changed; }
+
+    // Commit in place, drawing no random number from the run's own stream (as for the long-range regraft)
+    assert_phylo_tree_integrity(*p.candidate, true);
+    if (not ref_cum_Q_l_is_current()) { (void)cur_ref_cum_Q_l(); }
+    if (not ref_site_stats_inputs_unchanged()) { (void)cur_ref_site_stats(); }
+    CHECK(ref_cum_Q_l_is_current() && ref_site_stats_inputs_unchanged());
+    tree_ = std::move(*p.candidate);
+    invalidate_derived_quantities_same_reference();
+    force_repartition_ = true;
+    validate_derived_quantities();
+  }
+  local_block_choice_bitgen_ = streams.choice;
+  local_block_accept_bitgen_ = streams.accept;
+  local_block_paths_bitgen_ = streams.paths;
+  freeze_auto_tune_if_due(local_block_.auto_tune, local_block_.count);
+  local_block_counts_.nanos += nanos_since(start);
 }
 
 auto Run::set_ratio_move_weight(double weight) -> void {
@@ -3151,12 +3724,12 @@ auto Run::site_history_refresh_moves() -> void {
       // The original interleaving of site draws and refreshes on one stream
       for (auto i = 0; i != site_history_refreshes_per_global_move_; ++i) {
         auto l = absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L);
-        auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_);
+        auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_, rho_);
         count(result.num_old_events, result.num_new_events, result.num_states_changed);
       }
     } else {
       for (auto l : draw_site_history_refresh_sites()) {
-        auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_);
+        auto result = gibbs_refresh_site_history(tree_, l, sampler, bitgen_, rho_);
         count(result.num_old_events, result.num_new_events, result.num_states_changed);
       }
     }
@@ -3178,7 +3751,7 @@ auto Run::site_history_refresh_moves() -> void {
         auto seq = std::seed_seq{prng_seed_, static_cast<uint32_t>(step), static_cast<uint32_t>(step >> 32),
                                  static_cast<uint32_t>(l), 0x43335245u};
         auto gen = std::mt19937{seq};
-        plans[i] = plan_site_history_refresh(tree_, l, sampler, gen);
+        plans[i] = plan_site_history_refresh(tree_, l, sampler, gen, rho_);
       }
     };
     auto futures = std::vector<std::future<void>>{};
@@ -3523,7 +4096,7 @@ auto Run::set_subst_model(Subst_model model) -> void {
   model.mu = subst_model_.mu;
   model.validate();
   subst_model_ = std::move(model);
-  invalidate_derived_quantities();
+  invalidate_model();
 }
 
 auto Run::hky_kappa() const -> double {
@@ -3735,7 +4308,7 @@ auto Run::gibbs_sample_all_nus() -> void {
   // We can Gibbs sample a new value of nu_l using a Gamma with
   // shape alpha = M^(l) + alpha and rate beta = mu^(l) * TTwiddle^(l) + alpha
 
-  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_);
+  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_, rho_);
   auto M_l = calc_num_muts_l(tree_);
   auto old_sum_nu = 0.0;
   auto new_sum_nu = 0.0;
@@ -3813,14 +4386,14 @@ static auto calc_log_p_alpha(
 
 auto Run::calc_cur_log_p_alpha(double alpha) const -> double {
   validate_derived_quantities();
-  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_);
+  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_, rho_);
   auto M_l = calc_num_muts_l(tree_);
   return calc_log_p_alpha(evo_, alpha, Ttwiddle_l, M_l);
 }
 
 auto Run::alpha_moves() -> void {
   validate_derived_quantities();
-  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_);
+  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_, rho_);
   auto M_l = calc_num_muts_l(tree_);
 
   // exponential prior for alpha:
@@ -3871,6 +4444,245 @@ auto Run::alpha_moves() -> void {
   
   // IMPORTANT: Since alpha has changed, all the values of nu_l need to be Gibbs sampled!
   gibbs_sample_all_nus();
+}
+
+auto Run::set_freerate(std::optional<Freerate_model> model) -> void {
+  if (not model) {
+    if (freerate_) {
+      freerate_.reset();
+      freerate_category_.clear();
+      freerate_category_counts_.clear();
+      set_nu(std::vector<double>(tree_.num_sites(), 1.0));
+    }
+    return;
+  }
+  validate_freerate(*model);
+  if (alpha_move_enabled_) {
+    throw std::invalid_argument("FreeRate site rates cannot be combined with continuous Gamma site rates");
+  }
+  if (mpox_hack_enabled_) {
+    throw std::invalid_argument("FreeRate site rates are not supported with the mpox hack");
+  }
+  auto K = model->num_categories();
+  auto L = tree_.num_sites();
+
+  // A restored run: every nu_l is one of the rates
+  auto categories = std::vector<uint8_t>(L);
+  auto restored = true;
+  for (auto l = Site_index{0}; l != L && restored; ++l) {
+    auto it = std::ranges::find(model->r, nu_[l]);
+    if (it == model->r.end()) {
+      restored = false;
+    } else {
+      categories[l] = static_cast<uint8_t>(it - model->r.begin());
+    }
+  }
+  if (not restored) {
+    auto nearest = 0;
+    for (auto k = 1; k != K; ++k) {
+      if (std::abs(model->r[k] - 1.0) < std::abs(model->r[nearest] - 1.0)) { nearest = k; }
+    }
+    std::ranges::fill(categories, static_cast<uint8_t>(nearest));
+  }
+
+  freerate_ = std::move(model);
+  freerate_category_ = std::move(categories);
+  freerate_category_counts_.assign(K, 0);
+  auto new_nu = std::vector<double>(L);
+  for (auto l = Site_index{0}; l != L; ++l) {
+    ++freerate_category_counts_[freerate_category_[l]];
+    new_nu[l] = freerate_->r[freerate_category_[l]];
+  }
+  set_nu(new_nu);
+}
+
+auto Run::freerate_moves() -> void {
+  CHECK(freerate_.has_value());
+  validate_derived_quantities();
+  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_, rho_);
+  auto M_l = calc_num_muts_l(tree_);
+  auto exposure_l = std::vector<double>(tree_.num_sites());
+  for (auto l = Site_index{0}; l != tree_.num_sites(); ++l) { exposure_l[l] = evo_.mu_l(l) * Ttwiddle_l[l]; }
+  auto grouped = group_freerate_sites(M_l, exposure_l);
+  freerate_collapsed_moves(*freerate_, grouped.groups, bitgen_, 10, freerate_move_counts_);
+  draw_freerate_categories(grouped, M_l, exposure_l);
+}
+
+auto Run::gibbs_sample_freerate_categories() -> void {
+  CHECK(freerate_.has_value());
+  validate_derived_quantities();
+  auto Ttwiddle_l = calc_Ttwiddle_l(tree_, evo_, rho_);
+  auto M_l = calc_num_muts_l(tree_);
+  auto exposure_l = std::vector<double>(tree_.num_sites());
+  for (auto l = Site_index{0}; l != tree_.num_sites(); ++l) { exposure_l[l] = evo_.mu_l(l) * Ttwiddle_l[l]; }
+  draw_freerate_categories(group_freerate_sites(M_l, exposure_l), M_l, exposure_l);
+}
+
+auto Run::draw_freerate_categories(
+    const Freerate_site_groups& grouped,
+    const std::vector<int>& M_l,
+    const std::vector<double>& exposure_l)
+    -> void {
+  // Every site draws its category given (w, x) and takes the rate of that category
+  auto K = freerate_->num_categories();
+  auto cum_probs = std::vector<double>(std::ssize(grouped.groups) * K);
+  for (auto g = 0; g != std::ssize(grouped.groups); ++g) {
+    auto probs = calc_freerate_category_probs(grouped.groups[g].num_muts, grouped.groups[g].exposure,
+                                              freerate_->w, freerate_->r);
+    auto acc = 0.0;
+    for (auto k = 0; k != K; ++k) {
+      acc += probs[k];
+      cum_probs[g * K + k] = acc;
+    }
+  }
+  std::ranges::fill(freerate_category_counts_, 0);
+  auto delta_log_G = 0.0;
+  for (auto l = Site_index{0}; l != tree_.num_sites(); ++l) {
+    const auto* cum = &cum_probs[grouped.group_of_site[l] * K];
+    auto u = absl::Uniform(bitgen_, 0.0, cum[K - 1]);
+    auto k = 0;
+    while (k != K - 1 && cum[k] <= u) { ++k; }
+    freerate_category_[l] = static_cast<uint8_t>(k);
+    ++freerate_category_counts_[k];
+    auto old_nu_l = nu_[l];
+    auto new_nu_l = freerate_->r[k];
+    if (new_nu_l != old_nu_l) {
+      delta_log_G += -exposure_l[l] * (new_nu_l - old_nu_l) + M_l[l] * std::log(new_nu_l / old_nu_l);
+      nu_[l] = new_nu_l;
+    }
+  }
+  log_G_ += delta_log_G;
+  ++nu_version_;
+  evo_.nu_l = nu_;
+  evo_nu_l_version_ = nu_version_;
+  Ttwiddle_beta_a_ = calc_cur_Ttwiddle_beta_a();
+  log_other_priors_ = calc_cur_log_other_priors();
+}
+
+// Relaxed clock (protocol M20, doc/extended/relaxed_clock.md)
+// ==========================================================
+
+auto Run::set_relaxed_clock(std::optional<Relaxed_clock_model> model) -> void {
+  if (model.has_value()) {
+    validate_relaxed_clock(*model);
+    if (rho_.empty()) { rho_ = Node_vector<double>(std::ssize(tree_), 1.0); }
+  } else {
+    rho_.clear();
+  }
+  relaxed_clock_ = std::move(model);
+  invalidate_derived_quantities();
+}
+
+auto Run::set_branch_rates(Node_vector<double> rho) -> void {
+  if (not relaxed_clock_) {
+    throw std::invalid_argument("Branch rate multipliers need a relaxed clock (see --v0-relaxed-clock)");
+  }
+  if (std::ssize(rho) != std::ssize(tree_)) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The tree has %d nodes, but %d branch rate multipliers were given", std::ssize(tree_), std::ssize(rho)));
+  }
+  validate_branch_rates(rho, tree_.root);
+  rho_ = std::move(rho);
+  invalidate_derived_quantities();
+}
+
+auto Run::check_relaxed_clock_supported() const -> void {
+  if (not relaxed_clock_) { return; }
+  auto refuse = [](const std::string& why) {
+    throw std::invalid_argument("--v0-relaxed-clock is not supported here: " + why
+                                + ".  See doc/extended/relaxed_clock.md");
+  };
+  if (topology_moves_enabled_) {
+    refuse("it needs a fixed topology (--v0-fix-topology): a topology proposal hands a swept stretch of time from"
+           " one branch to another, which under a relaxed clock changes the density of every site");
+  }
+  if (long_range_regraft_.every > 0) { refuse("--v0-long-range-regraft-every is not supported"); }
+  if (local_block_.every > 0) { refuse("--v0-local-block-every is not supported"); }
+  if (global_scale_move_enabled_) { refuse("--v0-global-scale-move and --v0-ratio-root-move are not supported"); }
+  if (global_warp_move_enabled_) { refuse("--v0-global-warp-move is not supported"); }
+  if (node_hmc_trajectories_ > 0) {
+    refuse("--v0-node-hmc-trajectories is not supported: the q-space target of the node-age HMC carries no branch"
+           " rate multipliers");
+  }
+  if (mpox_hack_enabled_) { refuse("--v0-mpox-hack is not supported"); }
+  if (not (history_gibbs_weight_ > 0.0)) {
+    refuse("it needs --v0-history-gibbs: the history of the branch above the root is otherwise redrawn by the SPR"
+           " machinery, which is refused here");
+  }
+}
+
+// One Metropolis-Hastings proposal per branch on log rho_b, then one on log s.  Conditional on the tree, the
+// mutation histories and every other parameter, the density of the multiplier of branch b is
+// rho^{M_b} exp(-rho E_b) LogNormal(rho; mean one, s), with E_b the strict-clock exposure of that branch, and the
+// multipliers of different branches are independent: one sweep of single-branch proposals therefore leaves the
+// joint conditional invariant.  The walks are symmetric in the log coordinate, so the only Hastings term is the
+// Jacobian log(rho'/rho) (and log(s'/s)).  A rejected proposal changes nothing: the sweep touches no part of the
+// genealogy, so there is no rollback to make.
+auto Run::relaxed_clock_moves() -> void {
+  CHECK(relaxed_clock_.has_value());
+  check_relaxed_clock_supported();
+  validate_derived_quantities();
+
+  // Fixed step sizes, drawn independently of the state, as in the FreeRate kernel: nothing here adapts
+  static constexpr auto k_sigmas = std::array{0.5, 0.2, 0.08, 0.03};
+  auto draw_sigma = [this] {
+    return k_sigmas[absl::Uniform<int>(absl::IntervalClosedOpen, bitgen_, 0, std::ssize(k_sigmas))];
+  };
+
+  // E_b and M_b are constants of the sweep
+  auto lambda_i = calc_lambda_i(tree_, evo_, *cur_ref_cum_Q_l());
+  auto exposures = calc_branch_exposures(tree_, lambda_i, evo_);
+
+  auto delta_log_G = 0.0;
+  auto delta_log_prior = 0.0;
+  auto any_accepted = false;
+  for (const auto& node : index_order_traversal(tree_)) {
+    if (node == tree_.root) { continue; }
+    ++relaxed_clock_move_counts_.rho_proposed;
+    auto sigma = draw_sigma();
+    auto old_rho = rho_[node];
+    auto new_rho = old_rho * std::exp(absl::Gaussian(bitgen_, 0.0, sigma));
+    auto log_uniform = std::log(absl::Uniform(bitgen_, 0.0, 1.0));
+    if (not (std::isfinite(new_rho) && new_rho > 0.0)) { continue; }
+    auto M = static_cast<double>(std::ssize(tree_.at(node).mutations));
+    auto d_log_G = M * std::log(new_rho / old_rho) - (new_rho - old_rho) * exposures[node];
+    auto d_prior = calc_log_branch_rate_prior_term(new_rho, relaxed_clock_->s)
+        - calc_log_branch_rate_prior_term(old_rho, relaxed_clock_->s);
+    auto log_alpha = d_log_G + d_prior + std::log(new_rho / old_rho);
+    if (log_alpha >= 0.0 || log_uniform < log_alpha) {
+      rho_[node] = new_rho;
+      delta_log_G += d_log_G;
+      delta_log_prior += d_prior;
+      any_accepted = true;
+      ++relaxed_clock_move_counts_.rho_accepted;
+    }
+  }
+
+  if (relaxed_clock_dispersion_move_enabled_) {
+    ++relaxed_clock_move_counts_.s_proposed;
+    auto sigma = draw_sigma();
+    auto old_s = relaxed_clock_->s;
+    auto new_s = old_s * std::exp(absl::Gaussian(bitgen_, 0.0, sigma));
+    auto log_uniform = std::log(absl::Uniform(bitgen_, 0.0, 1.0));
+    if (std::isfinite(new_s) && new_s > 0.0) {
+      auto mean = relaxed_clock_->s_prior_mean;
+      auto d_prior = (calc_log_branch_rate_prior(rho_, tree_.root, new_s) + calc_log_dispersion_prior(new_s, mean))
+          - (calc_log_branch_rate_prior(rho_, tree_.root, old_s) + calc_log_dispersion_prior(old_s, mean));
+      auto log_alpha = d_prior + std::log(new_s / old_s);
+      if (log_alpha >= 0.0 || log_uniform < log_alpha) {
+        relaxed_clock_->s = new_s;
+        delta_log_prior += d_prior;
+        ++relaxed_clock_move_counts_.s_accepted;
+      }
+    }
+  }
+
+  log_G_ += delta_log_G;
+  log_other_priors_ += delta_log_prior;
+  if (any_accepted) {
+    // The exposure statistics are rho-weighted; they are recomputed in full rather than updated branch by branch
+    Ttwiddle_beta_a_ = calc_cur_Ttwiddle_beta_a();
+  }
 }
 
 auto Run::pop_size_move() -> void {

@@ -1,7 +1,23 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include <absl/container/flat_hash_map.h>
+#include <absl/random/distributions.h>
+
+#include "evo_hky.h"
 #include "phylo_tree_calc.h"
+#include "reference_rates.h"
 #include "seq_vector_matchers.h"
 
 namespace delphy {
@@ -778,6 +794,208 @@ TEST_F(Phylo_tree_calc_complex_test, calc_max_tip_time_with_uncertainty) {
   tree.at(c).t_max = tree.at(c).t + 10.0;
   EXPECT_THAT(calc_max_tip_time(tree), testing::Ne(tree.at(c).t));
   EXPECT_THAT(calc_max_tip_time(tree), testing::Eq(tree.at(c).t_max));
+}
+
+// `calc_branch_log_G_time_delta` is an algebraic identity: it must reproduce the difference of two full
+// evaluations of `calc_branch_log_G`, which is what the branch reform move used to compute.
+class Branch_log_G_time_delta_test : public testing::Test {
+ protected:
+  // Two site partitions with different rates, and per-site rate heterogeneity on top, so that the
+  // cancellation is exercised with genuinely site-dependent exit rates rather than a single matrix.
+  auto make_evo(Site_index num_sites) -> Global_evo_model {
+    auto partition_for_site = Site_vector<Partition_index>(num_sites, 0);
+    for (auto l = Site_index{0}; l != num_sites; ++l) { partition_for_site[l] = l % 2; }
+    auto evo = make_global_evo_model(std::move(partition_for_site));
+    evo.partition_evo_model[0] = Hky_model{.mu = 1.7e-3, .kappa = 2.5, .pi_a = {0.31, 0.19, 0.17, 0.33}}
+                                     .derive_site_evo_model();
+    evo.partition_evo_model[1] = Hky_model{.mu = 4.1e-3, .kappa = 1.1, .pi_a = {0.22, 0.28, 0.27, 0.23}}
+                                     .derive_site_evo_model();
+    evo.nu_l.assign(num_sites, 1.0);
+    for (auto l = Site_index{0}; l != num_sites; ++l) { evo.nu_l[l] = 0.5 + 0.25 * (l % 5); }
+    return evo;
+  }
+
+  // What the move computed before: two full evaluations of the branch's genetic prior
+  auto full_difference(
+      const Global_evo_model& evo,
+      std::span<const Mutation> old_mutations,
+      std::span<const Mutation> new_mutations,
+      double rho_X)
+      -> double {
+    // `lambda_X` and the branch ends cancel, so any consistent value exercises the same cancellation
+    constexpr auto t_P = 10.0;
+    constexpr auto t_X = 30.0;
+    constexpr auto lambda_X = 0.37;
+    return calc_branch_log_G(t_P, t_X, lambda_X, evo, new_mutations, rho_X)
+        - calc_branch_log_G(t_P, t_X, lambda_X, evo, old_mutations, rho_X);
+  }
+};
+
+TEST_F(Branch_log_G_time_delta_test, matches_two_full_evaluations) {
+  constexpr auto num_sites = Site_index{32};
+  auto evo = make_evo(num_sites);
+  auto bitgen = std::mt19937{20261228};
+
+  // Covers empty branches, single mutations, repeated hits at one site, back mutations, and both
+  // clock multipliers, over many random time redraws
+  for (auto rho_X : {1.0, 0.63, 1.84}) {
+    for (auto num_mutations : {0, 1, 2, 5, 17, 64}) {
+      auto old_mutations = std::vector<Mutation>{};
+      auto state_of_site = absl::flat_hash_map<Site_index, Real_seq_letter>{};
+      for (auto i = 0; i != num_mutations; ++i) {
+        // Draw from few sites so that repeated hits and back mutations happen often
+        auto l = Site_index{absl::Uniform<int>(absl::IntervalClosedOpen, bitgen, 0, 7)};
+        auto [it, inserted] = state_of_site.emplace(l, Real_seq_letter::A);
+        auto from = it->second;
+        auto to = real_seq_letter_from_index((index_of(from) + 1 + absl::Uniform<int>(
+            absl::IntervalClosedOpen, bitgen, 0, 3)) % 4);
+        it->second = to;
+        old_mutations.push_back(Mutation{from, l, to, 10.0 + 20.0 * (i + 1.0) / (num_mutations + 1.0)});
+      }
+
+      for (auto rep = 0; rep != 50; ++rep) {
+        auto new_mutations = old_mutations;
+        for (auto& m : new_mutations) {
+          m.t = absl::Uniform(absl::IntervalOpenClosed, bitgen, 10.0, 30.0);
+        }
+        // Each site's mutations must stay in order, as the proposal guarantees
+        auto times_of_site = absl::flat_hash_map<Site_index, std::vector<double>>{};
+        for (const auto& m : new_mutations) { times_of_site[m.site].push_back(m.t); }
+        for (auto& [l, ts] : times_of_site) { std::ranges::sort(ts); }
+        auto next_of_site = absl::flat_hash_map<Site_index, int>{};
+        for (auto& m : new_mutations) { m.t = times_of_site[m.site][next_of_site[m.site]++]; }
+
+        auto expected = full_difference(evo, old_mutations, new_mutations, rho_X);
+        auto actual = calc_branch_log_G_time_delta(evo, old_mutations, new_mutations, rho_X);
+        // Only floating-point summation order may differ
+        EXPECT_NEAR(actual, expected, 1e-9 * std::max(1.0, std::abs(expected)))
+            << "rho_X " << rho_X << ", " << num_mutations << " mutations, rep " << rep;
+      }
+    }
+  }
+}
+
+TEST_F(Branch_log_G_time_delta_test, is_zero_when_no_time_moves_and_antisymmetric) {
+  constexpr auto num_sites = Site_index{32};
+  auto evo = make_evo(num_sites);
+
+  auto a = std::vector<Mutation>{
+    Mutation{rA, 0, rT, 12.0}, Mutation{rA, 1, rC, 15.0}, Mutation{rT, 0, rG, 21.0},
+    Mutation{rA, 2, rG, 24.0}, Mutation{rG, 0, rC, 28.0}};
+  auto b = a;
+  b[0].t = 11.0; b[2].t = 19.0; b[3].t = 26.0; b[4].t = 29.0;
+
+  EXPECT_EQ(calc_branch_log_G_time_delta(evo, a, a), 0.0);
+  EXPECT_NEAR(calc_branch_log_G_time_delta(evo, a, b) + calc_branch_log_G_time_delta(evo, b, a),
+              0.0, 1e-12);
+}
+
+TEST(Reference_rates_test, every_prefix_and_random_ranges) {
+  auto rng = std::mt19937{20261229};
+  auto ref = Real_sequence(66315);
+  for (auto& x : ref) { x = real_seq_letter_from_index(rng() % 4); }
+  auto sizes = Tail_counts{1841399, 2539443, 2572713, 1865006};
+  for (auto a : k_all_real_seq_letters) { ref.insert(ref.end(), sizes[index_of(a)], a); }
+  ref[66315] = rG;
+  ref[66315 + sizes[0]] = rT;
+  ref.back() = rA;
+  auto index = std::make_shared<const Reference_counts>(ref, sizes);
+  auto counts = Reference_counts::Counts{};
+  auto model = Site_evo_model{};
+  model.mu = 1e-12;
+  auto q = std::array{2., 3., 4., 6.};
+  for (auto a : k_all_real_seq_letters) { model.q_ab[a][a] = -q[index_of(a)]; }
+  auto table = Reference_rates{index, model};
+  auto rates = Rate_view{table};
+  auto gold = 0.L;
+  auto linear = 0.;
+  for (auto i = 0; i <= std::ssize(ref); ++i) {
+    if (index->prefix(i) != counts) { FAIL() << "prefix " << i; }
+    if (i == std::ssize(ref)) { break; }
+    ++counts[index_of(ref[i])];
+    gold += static_cast<long double>(model.mu) * q[index_of(ref[i])];
+    linear += model.mu * q[index_of(ref[i])];
+  }
+  auto worst = std::abs(rates.total() - gold) / gold;
+  for (auto i = 0; i < 10000; ++i) {
+    auto lo = static_cast<int>(rng() % std::ssize(ref));
+    auto hi = std::min(index->length(), lo + static_cast<int>(rng() % 2048));
+    auto expected = 0.L;
+    auto n = Reference_counts::Counts{};
+    for (auto j = lo; j < hi; ++j) {
+      ++n[index_of(ref[j])];
+      expected += static_cast<long double>(model.mu) * q[index_of(ref[j])];
+    }
+    ASSERT_EQ(index->counts(lo, hi), n);
+    if (hi == lo) { EXPECT_EQ(rates.range(lo, hi), 0.); }
+    else { worst = std::max(worst, std::abs(rates.range(lo, hi) - expected) / expected); }
+  }
+  EXPECT_EQ(rates.range(index->length(), index->length()), 0.);
+  EXPECT_LT(worst, 1e-11L);
+  auto old_error = std::abs(linear - gold) / gold;
+  std::cout << "prefixes=" << std::ssize(ref)+1 << " intervals=10000 max_rel=" << worst
+            << " old_total_rel=" << old_error << '\n';
+  auto small = Reference_counts{{rG, rC, rT}, {0, 2, 0, 1}};
+  EXPECT_EQ(small.counts(0, 3), (Reference_counts::Counts{0, 1, 1, 1}));
+  EXPECT_THROW(small.counts(2, 1), std::out_of_range);
+  EXPECT_THROW(small.prefix(4), std::out_of_range);
+  EXPECT_THROW((Reference_counts{{rA}, {2, 0, 0, 0}}), std::invalid_argument);
+}
+
+TEST(Reference_rates_test, fixed_branch_proposal_against_per_site_integral) {
+  auto scope = Local_arena_scope{};
+  auto tree = Phylo_tree{3};
+  tree.root = 2;
+  tree.at_root().parent = k_no_node;
+  tree.at_root().children = {0, 1};
+  tree.at_root().t = 0.;
+  for (auto i : {0, 1}) {
+    tree.at(i).parent = 2;
+    tree.at(i).t = 1000000.;
+  }
+  tree.ref_sequence = {rA, rC, rG, rT};
+  for (auto a : k_all_real_seq_letters) { tree.ref_sequence.insert(tree.ref_sequence.end(), 100000, a); }
+  auto index = std::make_shared<const Reference_counts>(tree.ref_sequence, Tail_counts{100000, 100000, 100000, 100000});
+  auto evo = make_single_partition_global_evo_model(tree.num_sites());
+  auto& m = evo.partition_evo_model.front();
+  m.mu = 2.1e-12;
+  m.pi_a = {.1, .2, .3, .4};
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) { m.q_ab[a][b] = m.pi_a[b] - (a == b); }
+  }
+  tree.at_root().mutations = {{rA, 0, rG, -1.}};
+  tree.at(0).missations = {{Missation{0, rG}}, tree.ref_sequence};
+  tree.at(1).mutations = {{rA, 4, rG, 200000.}, {rG, 4, rA, 800000.}};
+  auto table = Reference_rates{index, m};
+  auto lambda = calc_lambda_i(tree, evo, table);
+  auto total = 0.L;
+  for (auto a : tree.ref_sequence) { total -= static_cast<long double>(m.mu) * m.q_ab[a][a]; }
+  auto root = total + static_cast<long double>(m.mu) * (m.q_ab[rA][rA] - m.q_ab[rG][rG]);
+  auto left = root + static_cast<long double>(m.mu) * m.q_ab[rG][rG];
+  for (auto i : {0, 1, 2}) {
+    auto expected = i == 0 ? left : root;
+    EXPECT_LT(std::abs(lambda[i] - expected), 1e-11L * expected);
+  }
+  // A symmetric displacement of the first jump, leaving all other posterior terms fixed.
+  auto score = [&](double t) {
+    tree.at(1).mutations.front().t = t;
+    return calc_branch_log_G(0., tree.at(1).t, lambda[1], evo, tree.at(1).mutations);
+  };
+  auto exact = [&](long double t) {
+    auto rate = static_cast<long double>(m.mu);
+    return -root * tree.at(1).t + (800000.L - t) * rate * (m.q_ab[rG][rG] - m.q_ab[rA][rA])
+        + std::log(rate * m.q_ab[rA][rG]) + std::log(rate * m.q_ab[rG][rA]);
+  };
+  auto before = score(200000.);
+  auto after = score(600000.);
+  auto ratio = after - before;
+  auto expected = exact(600000.) - exact(200000.);
+  EXPECT_LT(std::abs(before - exact(200000.)), 1e-10L);
+  EXPECT_LT(std::abs(ratio - expected), 1e-10L);
+  for (auto log_u : {expected - 1e-11L, expected + 1e-11L}) {
+    EXPECT_EQ(log_u < ratio, log_u < expected);
+  }
+  std::cout << "fixed_ratio=" << ratio << " absolute_error=" << std::abs(ratio - expected) << '\n';
 }
 
 }  // namespace delphy

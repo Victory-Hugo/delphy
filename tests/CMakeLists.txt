@@ -4,6 +4,8 @@ add_executable(tests
   # Source files in alphabetical order
   ancestral_tree_prober_tests.cpp
   api_tests.cpp
+  boundary_schedule_tests.cpp
+  branch_rates_tests.cpp
   calibration_tests.cpp
   clade_summary_tests.cpp
   coalescent_grid_tests.cpp
@@ -17,6 +19,7 @@ add_executable(tests
   exact_skygrid_mcmc_tests.cpp
   exact_skygrid_tests.cpp
   external_tree_tests.cpp
+  freerate_tests.cpp
   fast_global_step_tests.cpp
   float32_deep_time_tests.cpp
   free_topology_calibration_tests.cpp
@@ -33,6 +36,7 @@ add_executable(tests
   io_tests.cpp
   joint_model_mcmc_tests.cpp
   kernel_balance_tests.cpp
+  local_block_update_tests.cpp
   long_range_regraft_tests.cpp
   missation_map_tests.cpp
   newick_tests.cpp
@@ -40,12 +44,14 @@ add_executable(tests
   phylo_tree_calc_tests.cpp
   phylo_tree_tests.cpp
   pop_model_tests.cpp
+  relaxed_clock_tests.cpp
   pop_moves_prior_recovery_tests.cpp
   posterior_stats_tests.cpp
   ratio_moves_tests.cpp
   local_ratio_move_tests.cpp
   node_hmc_tests.cpp
   ref_site_stats_tests.cpp
+  run_config_tests.cpp
   run_diagnostics_tests.cpp
   safe_gamma_math_tests.cpp
   scalable_coalescent_tests.cpp
@@ -95,3 +101,20 @@ endif()
 
 # Uncomment to leave assembler intermediates around
 #set_target_properties(tests PROPERTIES COMPILE_FLAGS "-save-temps")
+
+# Small-tree verification of the long-range regraft and of the local block update against an independent reference
+# (see lr_verify/lr_verify.cpp and lr_verify/block_verify.cpp).
+# Not part of the unit-test executable because its statistical modes run for minutes to hours.
+if(NOT EMSCRIPTEN)
+  add_executable(lr_verify lr_verify/lr_verify.cpp)
+  target_link_libraries(lr_verify common delphy_core)
+  add_executable(lr_tree_check lr_verify/lr_tree_check.cpp)
+  target_link_libraries(lr_tree_check common delphy_core)
+  add_executable(lr_shortlist_audit lr_verify/lr_shortlist_audit.cpp)
+  target_link_libraries(lr_shortlist_audit common delphy_core)
+  add_executable(block_verify lr_verify/block_verify.cpp)
+  target_link_libraries(block_verify common delphy_core)
+  # One-step correspondence with the research version of the local block update (lr_verify/research_block)
+  add_executable(block_research_step lr_verify/block_research_step.cpp)
+  target_link_libraries(block_research_step common delphy_core)
+endif()

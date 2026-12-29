@@ -53,16 +53,30 @@ delphy/
 │   ├── mutations.h     # Mutation and Missation types
 │   ├── sequence.h      # DNA sequence types
 │   └── api.fbs         # FlatBuffers schema for serialization
-├── tests/          # Google Test suite (27 test files)
+├── tests/          # Google Test suite
+│   ├── cli/            # End-to-end command-line suites
+│   ├── lr_verify/      # Independent verification programs (long-range regraft, local block update)
+│   └── reference/      # Independent reference calculations behind constants in the tests
+├── benchmarks/     # Standard performance benchmarks (not part of the build)
 ├── tools/          # Entry point programs
 │   ├── delphy.cpp      # CLI tool
 │   ├── delphy_ui.cpp   # OpenGL/SDL visualization UI
 │   ├── delphy_mcc.cpp  # MCC tree computation utility
 │   └── delphy_wasm.cpp # WebAssembly build
 ├── third-party/    # Git submodules (abseil-cpp, flatbuffers, ctpl, cppcoro, cxxopts)
-├── doc/            # Documentation (dphy_file_format.md)
+├── doc/            # Documentation (dphy_file_format.md, extended/)
+├── plans/          # Design documents
 └── tutorials/      # Jupyter notebooks
 ```
+
+### Where Files Go
+
+- Production code depends only on what it needs at run time, never on the test or experiment directories.
+- Automated tests and their minimal samples go in `tests/`, standard performance benchmarks in `benchmarks/`.
+- Exploratory experiments and large results are kept outside the repository.  Do not add numbered experiment
+  directories at the repository root.
+- When moving files, update the build, test and documentation references in the same change, and verify the
+  affected functionality before committing.
 
 ---
 
@@ -94,6 +108,8 @@ conan install . --output-folder=build/release --build=missing --settings=build_t
 cmake --preset conan-release
 cmake --build --preset conan-release
 ```
+
+Add `-DDELPHY_BUILD_TESTS=OFF` to the configure step to build the programs only.
 
 ### Running Tests
 

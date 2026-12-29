@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <typeinfo>
@@ -12,21 +13,27 @@
 
 #include "ctpl_stl.h"
 
+#include "branch_rates.h"
 #include "calibration.h"
 #include "coalescent_grid.h"
 #include "exact_coalescent.h"
+#include "freerate.h"
 #include "node_hmc.h"
 #include "evo_hky.h"
 #include "evo_subst_model.h"
 #include "phylo_tree.h"
 #include "scalable_coalescent.h"
 #include "site_partition.h"
+#include "sparse_history.h"
+#include "reference_rates.h"
 #include "tree_partitioning.h"
 #include "subrun.h"
 #include "very_scalable_coalescent.h"
 #include "sequence_overlay.h"
 
 namespace delphy {
+
+namespace lr { struct Tail_stats; struct Model; }
 
 // Population models the exact Kingman correction covers.  The correction's mathematics needs only an
 // exact `pop_at_time` and `intensity_integral`, which every model has; what it also needs is a
@@ -61,6 +68,42 @@ struct Global_scale_move_stats {
   int64_t exit_node_order = 0;      // an inner node would pass a node below it
   int64_t exit_mutation_order = 0;  // a mutation would leave its branch
   int64_t exit_non_finite = 0;      // the target of the scaled state is not finite
+};
+
+// Cumulative counters. Workers update only their own Subrun until reassembly.
+struct History_cost {
+  int64_t pushes{}, parts{}, snapshots{}, overwrites{}, releases{}, calls{}, copies{}, builds{};
+  int64_t scans{}, elements{}, reused{}, build_ns{}, scan_ns{}, global_scans{}, global_elements{}, global_scan_ns{};
+  std::array<int64_t, 3> first{}, first_ns{};
+};
+
+struct Long_cost {
+  int64_t layout_elements{};
+  int64_t rate_elements{};
+  int64_t model_ns{};
+  int64_t temporary{};
+  int64_t shared_fill{};
+  int64_t fill_elements{};
+  int64_t fill_ns{};
+  int64_t repeat_fill{};
+  int64_t table_hits{};
+  int64_t cold{};
+  int64_t ref_miss{};
+  int64_t layout_miss{};
+  int64_t rate_miss{};
+  int64_t model_miss{};
+  int64_t ref_scan{};
+  int64_t weighted_scan{};
+  int64_t ref_copy{};
+  int64_t lr_scan{};
+  int64_t lr_reuse{};
+  int64_t indexed{};
+  int64_t fallback{};
+  int64_t head_scan{};
+  int64_t tail_scan{};
+  int64_t index_ns{};
+  int64_t stats_ns{};
+  int64_t lr_scan_ns{};
 };
 
 struct Run_timing {
@@ -157,29 +200,118 @@ class Run {
 
   // Opt-in long-range integrated regraft (see `long_range_regraft.h`): after every `every`-th batch of local moves,
   // `count` proposals that move a subtree anywhere in the tree with the histories of the affected branches integrated
-  // out, each accepted or rejected by Metropolis-Hastings against the full posterior.  Its random numbers come from
-  // a stream of their own, derived from `seed`, so that turning it on does not change the other moves' streams.
-  // `grouped_constant_sites` are the counts of the constant sites of state A, C, G and T that were appended, in that
-  // order, after the input sites (see `--v0-human-snp-only-constant-sites`); they only speed up the proposal.
-  // It needs one tree part, the exact coalescent correction, one site partition without site rate heterogeneity, a
-  // staircase Skygrid population model and a free topology; `set_long_range_regraft_settings` and every use check
+  // out, each accepted or rejected by Metropolis-Hastings against the full posterior.  They run serially on the
+  // whole tree, after the batch has been reassembled and its exact coalescent correction decided, so any number of
+  // threshold-partition parts may precede them; an accepted proposal makes the next batch start from a fresh
+  // partition.  Its random numbers come from a stream of their own, derived from `seed`, so that turning it on does
+  // not change the other moves' streams.  `grouped_constant_sites` are the counts of the constant sites of state A,
+  // C, G and T that were appended after the input sites, one block per site partition in partition order, or a
+  // single block (see `--v0-human-snp-only-constant-sites` and the constant_sites of the site-partition file); they
+  // only speed up the proposal.  It needs the exact coalescent correction, a free topology, deterministic tip dates,
+  // threshold partitioning when there is more than one thread, and no mpox hack; site partitions, site rate
+  // heterogeneity and every population model are supported.  `set_long_range_regraft_settings` and every use check
   // this.  `every == 0` (the default) turns it off and leaves the chain unchanged.
+  // Warm-up tuning of the number of proposals per batch boundary of an opt-in boundary move (off while
+  // `warmup_steps == 0`).  Until the first boundary at or after `warmup_steps`, its complete decisions and acceptances
+  // are counted; at that boundary, after its moves, the count becomes
+  // clamp(round(k_auto_tune_scale * accepted / decided), 1, k_auto_tune_max_count) (unchanged without decisions) and is
+  // frozen.  No random number is drawn and the boundary depends on the step only.  Samples before it are warm-up.
+  struct Auto_tune {
+    int64_t warmup_steps = 0;
+    int64_t decided = 0, accepted = 0;
+    bool frozen = false;
+    auto active() const -> bool { return warmup_steps > 0 && not frozen; }
+  };
+  static constexpr double k_auto_tune_scale = 20.0;  // an acceptance rate of 10% gives the manual default of 2
+  static constexpr int k_auto_tune_max_count = 16;
   struct Long_range_regraft_settings {
     int every = 0;
     int count = 1;
     uint64_t seed = 0;
-    std::array<int64_t, 4> grouped_constant_sites{};
+    std::vector<std::array<int64_t, 4>> grouped_constant_sites{};
+    // Target branch drawn with probability `full_support` from every ranked branch (weight exp(-(score - best) /
+    // full_temperature)) instead of the shortlist; 0 keeps the shortlist rule alone (see `lr::Config`)
+    double full_support = 0.0;
+    double full_temperature = 36.0;
+    // Moves of the root's children and onto the branch above the root, which change the root (see `lr::Config`)
+    bool cross_root = false;
+    // Moves that change which ancestors are missing at a site (see `lr::Config::move_missing_boundaries`)
+    bool move_missing_boundaries = false;
+    // Calibration targets found again in every candidate, with the change of the calibration densities in the ratio
+    // (see `lr::Config::remap_calibrations`)
+    bool remap_calibrations = false;
+    Auto_tune auto_tune{};
   };
   struct Long_range_regraft_counts {
+    int64_t scheduled = 0;  // batch boundaries at which proposals were made
     int64_t proposed = 0;
     int64_t accepted = 0;
     int64_t stopped = 0;  // proposals without a valid candidate or reverse move, never committed
+    std::array<int64_t, 10> stops{};  // by reason, `lr::Stop`
+    int64_t decided = 0;      // complete Metropolis-Hastings decisions
+    int64_t cross_part = 0;   // accepted proposals that joined X to a branch in another part of the last partition
+    int64_t root_removed = 0, above_root = 0;  // accepted proposals that moved a child of the root, or joined above it
+    int64_t moved_boundaries = 0;  // accepted proposals that changed which ancestors are missing somewhere
+    int64_t remapped = 0;  // accepted proposals that changed a calibration target or its time
+    int64_t series_groups = 0, series_fallbacks = 0, single_columns = 0;  // per-column rate sums (diagnostics)
+    int64_t nanos = 0;
+    // Where the time went: model setup, the stages of `lr::Proposal::stage`, the accept decision and commit
+    // (integrity check, then recomputing derived quantities)
+    int64_t model_nanos = 0;
+    std::array<int64_t, 5> stage_nanos{};
+    int64_t check_nanos = 0, recompute_nanos = 0;
   };
   auto long_range_regraft_settings() const -> const Long_range_regraft_settings& { return long_range_regraft_; }
   auto set_long_range_regraft_settings(const Long_range_regraft_settings& val) -> void;
   auto long_range_regraft_counts() const -> const Long_range_regraft_counts& { return long_range_regraft_counts_; }
   // Throws `std::invalid_argument` naming the first model setting the long-range regraft does not support
   auto check_long_range_regraft_supported() const -> void;
+  // The model of the current state that the long-range regraft proposes from.  It points into this run and is
+  // valid until the next change of the run's state.
+  auto fill_long_range_regraft_model(lr::Model& m) -> void;
+
+  // Opt-in local block update (see `local_block_update.h`): after every `every`-th batch of local moves (before or
+  // after any long-range regraft due at the same boundary, see `boundary_move_order`), `count` proposals that jointly change the resolution of the three
+  // subtrees around an internal node J and J's time, with the histories of the branches of the block integrated
+  // out, each accepted or rejected by Metropolis-Hastings against the full posterior.  Random numbers come from
+  // three streams of its own (selection and proposal, acceptance, paths) derived from `seed`.
+  // `grouped_constant_sites` as in `Long_range_regraft_settings`.  It needs the exact coalescent correction, a free
+  // topology, threshold partitioning when there is more than one thread, no mpox hack and no site rate
+  // heterogeneity; site partitions, heterochronous tips and every population model are supported.  `every == 0`
+  // (the default) turns it off and leaves the chain unchanged.
+  struct Local_block_settings {
+    int every = 0;
+    int count = 1;
+    uint64_t seed = 0;
+    std::vector<std::array<int64_t, 4>> grouped_constant_sites{};
+    Auto_tune auto_tune{};
+  };
+  struct Local_block_counts {
+    int64_t scheduled = 0;  // batch boundaries at which proposals were made
+    int64_t proposed = 0;
+    int64_t accepted = 0;
+    int64_t resolution_changed = 0;  // accepted proposals that changed the topology
+    std::array<int64_t, 5> stops{};  // by reason, `lblock::Stop` (stops[0]: complete decisions)
+    int64_t nanos = 0;
+  };
+  auto local_block_settings() const -> const Local_block_settings& { return local_block_; }
+  auto set_local_block_settings(const Local_block_settings& val) -> void;
+  auto local_block_counts() const -> const Local_block_counts& { return local_block_counts_; }
+  // Throws `std::invalid_argument` naming the first model setting the local block update does not support
+  auto check_local_block_supported() const -> void;
+  // Order of the long-range regrafts and the local block updates when both are due at the same batch boundary.  Each
+  // leaves the posterior invariant on its own, so either order does; `lr_first` (the default) is the order of the
+  // built-in moves since they were added, `block_first` the order of the research driver.
+  enum class Boundary_move_order { lr_first = 0, block_first = 1 };
+  auto boundary_move_order() const -> Boundary_move_order { return boundary_move_order_; }
+  auto set_boundary_move_order(Boundary_move_order val) -> void { boundary_move_order_ = val; }
+  // State of the random number streams of the long-range regraft (one) and of the local block update (choice,
+  // acceptance, paths), in the text form of `std::mt19937_64`; restoring them after the settings continues the streams
+  // exactly
+  auto long_range_regraft_stream_state() const -> std::string;
+  auto set_long_range_regraft_stream_state(const std::string& state) -> void;
+  auto local_block_stream_states() const -> std::vector<std::string>;
+  auto set_local_block_stream_states(const std::vector<std::string>& states) -> void;
   // Number of (population size, growth rate) move pairs made in every global step of an exponential
   // population model; the historical value is 50.
   auto pop_moves_per_global_move() const -> int { return pop_moves_per_global_move_; }
@@ -433,6 +565,13 @@ class Run {
   // deep-time run avoids ever materializing a grid at the default one-day resolution.
   auto retarget_coal_prior_grid() -> Coalescent_grid_excess;
 
+  // With a pinned grid, rebuild it on the current genealogy (same width, same cell boundaries) when its oldest cell
+  // lies far beyond the root, and return whether it did.  The grid grows on demand and never shrinks, so a rejected
+  // proposal of a global move can leave millions of cells older than the root behind.  They hold one lineage and add
+  // nothing to the cell prior, but every change of the population curve recomputes all of them.  The prior is the same
+  // up to rounding and no random number is drawn.  Called at the start of every global step.
+  auto trim_coal_prior_grid() -> bool;
+
   auto do_mcmc_steps(int steps) -> void;
 
   auto tree_modified() -> void { partition_stencils_valid_ = false; invalidate_derived_quantities(); }
@@ -440,7 +579,7 @@ class Run {
   auto coalescent_prior_t_step() const -> double { return coalescent_prior_.t_step(); }
   auto set_coalescent_prior_t_step(double t_step) -> void;
   auto mu() const -> double { return subst_model_.mu; }
-  auto set_mu(double mu) -> void { subst_model_.mu = mpox_mu_ = mu, invalidate_derived_quantities(); }
+  auto set_mu(double mu) -> void { subst_model_.mu = mpox_mu_ = mu, invalidate_model(); }
   auto mu_prior_alpha() const -> double { return mu_prior_alpha_; }
   auto set_mu_prior_alpha(double mu_prior_alpha) -> void { mu_prior_alpha_ = mu_prior_alpha, invalidate_derived_quantities(); }
   auto mu_prior_beta() const -> double { return mu_prior_beta_; }
@@ -448,7 +587,7 @@ class Run {
   auto alpha() const -> double { return alpha_; }
   auto set_alpha(double alpha) -> void { alpha_ = alpha, invalidate_derived_quantities(); }
   auto nu() const -> const std::vector<double>& { return nu_; }
-  auto set_nu(const std::vector<double>& nu) -> void { nu_ = nu, ++nu_version_, invalidate_derived_quantities(); }
+  auto set_nu(const std::vector<double>& nu) -> void { nu_ = nu, ++nu_version_, invalidate_model(); }
   // The substitution model: one reversible CTMC shared by every site partition.  The default is
   // HKY85 with estimated frequencies, which is the model Delphy has always run.
   auto subst_model() const -> const Subst_model& { return subst_model_; }
@@ -463,7 +602,7 @@ class Run {
   auto set_hky_kappa(double hky_kappa) -> void;
   auto hky_pi() const -> Seq_vector<double> { return subst_model_.pi_a; }
   auto set_hky_pi(const Seq_vector<double>& hky_pi) -> void {
-    subst_model_.pi_a = hky_pi, invalidate_derived_quantities(); }
+    subst_model_.pi_a = hky_pi, invalidate_model(); }
 
   // Log-normal prior on every free relative exchangeability s_k / s_GT.  The mean of the log is
   // `subst_exchangeability_prior_log_mean_transition()` for a class whose every member is a
@@ -625,6 +764,43 @@ class Run {
   auto gibbs_sample_all_nus() -> void;
   auto calc_cur_log_p_alpha(double alpha) const -> double;
   auto alpha_moves() -> void;
+  // FreeRate site rates (core/freerate.h, doc/extended/freerate.md): an alternative to the continuous Gamma rates of
+  // `alpha_move_enabled`, never combined with them.  nullopt, the default, means no FreeRate.  `set_freerate` sets
+  // nu_l = r_{c_l}: when every current nu_l equals one of the rates exactly (a restored run), c_l is that category,
+  // otherwise every site starts in the category whose rate is closest to one.  `freerate_moves` makes the collapsed
+  // Metropolis-Hastings proposals on (w, x) with every category summed out and then draws every category from its
+  // conditional distribution, P(c_l = k) proportional to w_k r_k^{M_l} exp(-r_k mu_l Ttwiddle_l).
+  auto freerate() const -> const std::optional<Freerate_model>& { return freerate_; }
+  auto set_freerate(std::optional<Freerate_model> model) -> void;
+  auto freerate_categories() const -> const std::vector<uint8_t>& { return freerate_category_; }
+  auto freerate_move_counts() const -> const Freerate_move_counts& { return freerate_move_counts_; }
+  auto freerate_moves() -> void;
+  auto gibbs_sample_freerate_categories() -> void;
+
+  // Uncorrelated lognormal relaxed clock (core/branch_rates.h, doc/extended/relaxed_clock.md): the branch that
+  // ends at node b runs at `rho_b` times the clock, the site and the partition rate.  nullopt, the default, means
+  // a strict clock, in which case no multiplier is allocated and every density is bit for bit what it was.
+  // `set_relaxed_clock` starts every multiplier at one; `set_branch_rates` replaces them (the entry at the root
+  // must stay one, every other one must be positive, and the length must be the size of the tree).
+  // `relaxed_clock_moves` makes one Metropolis-Hastings proposal per branch on log rho and one on log s.
+  // In this release the clock is only supported with a fixed topology; `check_relaxed_clock_supported` throws
+  // with the option to change otherwise.
+  struct Relaxed_clock_move_counts {
+    int64_t rho_proposed = 0;
+    int64_t rho_accepted = 0;
+    int64_t s_proposed = 0;
+    int64_t s_accepted = 0;
+  };
+  auto relaxed_clock() const -> const std::optional<Relaxed_clock_model>& { return relaxed_clock_; }
+  auto set_relaxed_clock(std::optional<Relaxed_clock_model> model) -> void;
+  auto branch_rates() const -> const Node_vector<double>& { return rho_; }
+  auto set_branch_rates(Node_vector<double> rho) -> void;
+  auto relaxed_clock_dispersion_move_enabled() const -> bool { return relaxed_clock_dispersion_move_enabled_; }
+  auto set_relaxed_clock_dispersion_move_enabled(bool enabled) -> void {
+    relaxed_clock_dispersion_move_enabled_ = enabled; }
+  auto relaxed_clock_move_counts() const -> const Relaxed_clock_move_counts& { return relaxed_clock_move_counts_; }
+  auto relaxed_clock_moves() -> void;
+  auto check_relaxed_clock_supported() const -> void;
   // One scaling proposal on the free exchangeability class `free_class`, one delta exchange on the
   // frequencies, and one proposal per free class, exposed for the tests.
   auto subst_exchangeability_move(int free_class) -> void;
@@ -640,7 +816,7 @@ class Run {
 
   auto calc_cur_log_G() const -> double;
   auto calc_log_G_with(const Partition_vector<Seq_vector<int>>& state_frequencies_per_partition,
-                       const std::vector<double>& ref_cum_Q_l) const -> double;
+                       Rate_view ref_cum_Q_l) const -> double;
   static auto sum_over_partitions(const Partition_vector<Seq_vector<int>>& per_partition) -> Seq_vector<int>;
   auto calc_cur_Ttwiddle_beta_a() const -> Partition_vector<Seq_vector<double>>;
   auto calc_cur_log_coalescent_prior() const -> double;
@@ -698,6 +874,10 @@ class Run {
   auto mpox_mu_star() const -> double { return mpox_mu_star_; }
   auto set_mpox_mu_star(double mpox_mu_star) -> void { mpox_mu_star_ = mpox_mu_star, invalidate_derived_quantities(); }
   
+  auto invalidate_model() -> void {
+    if (count_rates_) { invalidate_derived_quantities_same_reference(); }
+    else { invalidate_derived_quantities(); }
+  }
   auto invalidate_derived_quantities() -> void { derived_quantities_valid_ = false; ++ref_version_; }
   auto validate_derived_quantities() const -> void {
     if (not derived_quantities_valid_) {
@@ -742,6 +922,20 @@ class Run {
   // See doc/extended/history_gibbs.md.
   //
   // Weight of the two local updates (C1 and C2, half each) in the local move mix.
+  auto set_history_storage(History_storage storage) -> void { history_storage_ = storage; }
+  auto history_storage() const -> History_storage { return history_storage_; }
+  auto set_history_profile(History_profile profile) -> void { history_profile_ = profile; }
+  auto history_profile() const -> History_profile { return history_profile_; }
+  // The optional block comes from the input audit, independently of any topology operator.
+  auto set_count_rates(bool enabled, std::optional<Tail_counts> tail) -> void;
+  auto count_rates() const -> bool { return count_rates_; }
+  auto set_split_model(bool enabled) -> void { split_model_ = enabled; }
+  auto split_model() const -> bool { return split_model_; }
+  auto long_cost() const -> const Long_cost& { return long_cost_; }
+  auto history_cost() const -> const History_cost& { return history_cost_; }
+  auto set_history_mode(History_mode mode) -> void { history_mode_ = mode; }
+  auto history_mode() const -> History_mode { return history_mode_; }
+  auto sparse_stats() const -> const std::array<Sparse_stats, 2>& { return sparse_stats_; }
   auto history_gibbs_weight() const -> double { return history_gibbs_weight_; }
   auto set_history_gibbs_weight(double weight) -> void;
   // Sites visited by one local update.
@@ -809,6 +1003,9 @@ class Run {
   // Other moves and features are enabled selectively depending on config
   auto alpha_move_enabled() const -> bool { return alpha_move_enabled_; }
   auto set_alpha_move_enabled(bool enabled) -> void {
+    if (enabled && freerate_) {
+      throw std::invalid_argument("Continuous Gamma site rates cannot be combined with FreeRate site rates");
+    }
     alpha_move_enabled_ = enabled; }
   auto mu_move_enabled() const -> bool { return mu_move_enabled_; }
   auto set_mu_move_enabled(bool enabled) -> void {
@@ -906,8 +1103,26 @@ class Run {
   // Grouped constant sites whose reference state differs from their group's state, for `long_range_regraft_ref_version_`
   std::shared_ptr<const std::vector<int>> long_range_regraft_ref_mismatches_;
   int64_t long_range_regraft_ref_version_ = -1;
+  // Statistics of the rate multipliers of the grouped constant sites, for `long_range_regraft_tail_nu_version_`
+  std::shared_ptr<const lr::Tail_stats> long_range_regraft_tail_stats_;
+  int64_t long_range_regraft_tail_nu_version_ = -1;
+  int64_t long_range_regraft_last_step_ = -1;  // batch boundary of the last proposals
   auto long_range_regraft_due() const -> bool;
   auto run_long_range_regrafts() -> void;
+  Local_block_settings local_block_{};
+  Local_block_counts local_block_counts_{};
+  std::mt19937_64 local_block_choice_bitgen_{}, local_block_accept_bitgen_{}, local_block_paths_bitgen_{};
+  std::shared_ptr<const std::vector<int>> local_block_ref_mismatches_;
+  int64_t local_block_ref_version_ = -1;
+  // Statistics of the rate multipliers of the local block's grouped constant sites, for `local_block_tail_nu_version_`
+  std::shared_ptr<const lr::Tail_stats> local_block_tail_stats_;
+  int64_t local_block_tail_nu_version_ = -1;
+  int64_t local_block_last_step_ = -1;
+  Boundary_move_order boundary_move_order_ = Boundary_move_order::lr_first;
+  auto local_block_due() const -> bool;
+  auto run_local_blocks() -> void;
+  auto freeze_auto_tune_if_due(Auto_tune& a, int& count) -> void;
+  auto run_boundary_moves() -> void;
   int pop_moves_per_global_move_ = 50;
   bool fast_global_step_ = false;
   double root_displace_scale_factor_ = 1.0;
@@ -950,6 +1165,14 @@ class Run {
   bool skip_redundant_repartition_ = false;
   bool incremental_calibration_targets_ = true;
   bool alpha_move_enabled_ = false;
+  std::optional<Relaxed_clock_model> relaxed_clock_{};
+  Node_vector<double> rho_{};                        // one per node with a relaxed clock, empty otherwise
+  bool relaxed_clock_dispersion_move_enabled_ = true;
+  Relaxed_clock_move_counts relaxed_clock_move_counts_{};
+  std::optional<Freerate_model> freerate_{};
+  std::vector<uint8_t> freerate_category_{};         // one per site with FreeRate, empty otherwise
+  std::vector<int64_t> freerate_category_counts_{};  // sites per category
+  Freerate_move_counts freerate_move_counts_{};
   bool site_partition_rate_move_enabled_ = true;
   double site_partition_rate_prior_concentration_ = 1.0;
   int64_t site_partition_rate_moves_proposed_ = 0;
@@ -1024,6 +1247,24 @@ class Run {
   int scale_sweeps_per_global_move_ = 1;
   double global_scale_move_window_ = 0.1;
   int global_scale_moves_per_global_move_ = 1;
+  History_storage history_storage_ = History_storage::copy;
+  History_profile history_profile_ = History_profile::off;
+  mutable History_cost history_cost_{};
+  bool count_rates_ = false;
+  std::optional<Tail_counts> reference_tail_;
+  mutable std::shared_ptr<const Reference_counts> reference_counts_;
+  mutable int64_t counts_version_ = -1;
+  mutable bool tail_callable_ = false;
+  auto use_reference_counts() const -> bool;
+  auto refresh_counts(std::vector<Site_index> changed) const -> void;
+  bool split_model_ = false;
+  mutable Long_cost long_cost_{};
+  mutable int64_t last_fill_ref_ = -1, last_fill_layout_ = -1, last_fill_rate_ = -1;
+  mutable Partition_vector<Site_evo_model> last_fill_models_;
+  auto fill_dense_rates(std::vector<double>& out, bool temporary) const -> void;
+  auto temporary_rates() const -> std::vector<double>;
+  History_mode history_mode_ = History_mode::off;
+  std::array<Sparse_stats, 2> sparse_stats_{};
   double history_gibbs_weight_ = 0.0;
   int history_gibbs_sites_per_move_ = 1;
   int site_history_refreshes_per_global_move_ = 0;
@@ -1114,13 +1355,13 @@ class Run {
   mutable std::shared_ptr<Global_evo_model> shared_evo_;
   mutable int64_t shared_evo_site_layout_version_ = -1;
   mutable int64_t shared_evo_nu_l_version_ = -1;
-  mutable std::shared_ptr<std::vector<double>> ref_cum_Q_l_;
+  mutable std::shared_ptr<Reference_rates> ref_cum_Q_l_;
   mutable int64_t ref_cum_Q_l_ref_version_ = -1;
   mutable int64_t ref_cum_Q_l_site_layout_version_ = -1;
   mutable int64_t ref_cum_Q_l_nu_l_version_ = -1;
   mutable Partition_vector<Site_evo_model> ref_cum_Q_l_partition_models_;
   auto cur_shared_evo() const -> std::shared_ptr<const Global_evo_model>;
-  auto cur_ref_cum_Q_l() const -> std::shared_ptr<const std::vector<double>>;
+  auto cur_ref_cum_Q_l() const -> std::shared_ptr<const Reference_rates>;
   auto ref_cum_Q_l_is_current() const -> bool;
   auto invalidate_derived_quantities_same_reference() -> void { derived_quantities_valid_ = false; }
 
@@ -1138,6 +1379,7 @@ class Run {
   auto normalize_root() -> void;
   auto push_tree_to_subruns() -> void;
   auto push_global_params_to_subruns() -> void;
+  auto push_branch_rates_to_subruns() -> void;
   auto reset_very_scalable_coalescent_parts() -> void;
   auto assign_calibrations_to_subruns() -> void;
   auto assign_free_topology_calibrations_to_subruns() -> void;
@@ -1162,6 +1404,8 @@ class Run {
   
   auto mu_move() -> void;
   auto mpox_hack_moves() -> void;
+  auto draw_freerate_categories(const Freerate_site_groups& grouped, const std::vector<int>& M_l,
+                                const std::vector<double>& exposure_l) -> void;
   auto apply_subst_model(Subst_model model, const Site_evo_model& site_evo) -> void;
   auto site_partition_rate_moves() -> void;
   auto pop_size_move() -> void;

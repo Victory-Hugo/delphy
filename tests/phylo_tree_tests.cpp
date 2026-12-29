@@ -1,6 +1,12 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <absl/container/flat_hash_map.h>
 #include <absl/random/mocking_bit_gen.h>
 #include <absl/random/mock_distributions.h>
 
@@ -816,6 +822,157 @@ TEST(Phylo_tree_test, assert_phylo_tree_matches_tip_descs_checks_every_site_that
     auto tips = make_tips();
     tips[0].missations.intervals.insert({2, 3});
     assert_phylo_tree_matches_tip_descs(tree, orig_ref, tips, true);
+  }
+}
+
+// A root with two tips, where the branch above tip `a` carries `mutations`.  The branch runs from
+// t = 0 to t = 1, so a drawn time is also the fraction of the branch that has elapsed.
+namespace {
+
+inline constexpr auto k_reform_t_P = 0.0;
+inline constexpr auto k_reform_t_X = 1.0;
+
+auto make_one_branch_tree(int num_sites, Mutation_list<> mutations) -> Phylo_tree {
+  auto tree = Phylo_tree{3};
+  const auto r = Node_index{0};
+  const auto a = Node_index{1};
+  const auto b = Node_index{2};
+
+  tree.root = r;
+  tree.ref_sequence = Real_sequence(num_sites, rA);
+
+  tree.at(r).parent = k_no_node;
+  tree.at(r).children = {a, b};
+  tree.at(r).t_min = -std::numeric_limits<float>::max();
+  tree.at(r).t_max = +std::numeric_limits<float>::max();
+  tree.at(r).t = k_reform_t_P;
+
+  tree.at(a).parent = r;
+  tree.at(a).children = {};
+  tree.at(a).t = tree.at(a).t_min = tree.at(a).t_max = k_reform_t_X;
+  tree.at(a).mutations = std::move(mutations);
+
+  tree.at(b).parent = r;
+  tree.at(b).children = {};
+  tree.at(b).t = tree.at(b).t_min = tree.at(b).t_max = k_reform_t_X;
+
+  return tree;
+}
+
+// Everything `draw_branch_mutation_times` must preserve: the substitutions, their pairing with the
+// input, the support of the drawn times, and the order in which each site's own mutations occur.
+auto expect_valid_redraw(const Mutation_list<>& old_mutations, std::span<const Mutation> new_mutations)
+    -> void {
+  ASSERT_EQ(std::ssize(new_mutations), std::ssize(old_mutations));
+  auto last_t_of_site = absl::flat_hash_map<Site_index, double>{};
+  for (auto i = 0; i != std::ssize(old_mutations); ++i) {
+    const auto& old_m = old_mutations[i];
+    const auto& new_m = new_mutations[i];
+    EXPECT_EQ(new_m.site, old_m.site) << "mutation " << i;
+    EXPECT_EQ(new_m.from, old_m.from) << "mutation " << i;
+    EXPECT_EQ(new_m.to, old_m.to) << "mutation " << i;
+    EXPECT_GT(new_m.t, k_reform_t_P) << "mutation " << i;
+    EXPECT_LE(new_m.t, k_reform_t_X) << "mutation " << i;
+    auto [it, inserted] = last_t_of_site.emplace(new_m.site, new_m.t);
+    if (not inserted) {
+      // The states of a site pass through the same sequence as before, so its mutations must stay
+      // in the same order
+      EXPECT_GE(new_m.t, it->second) << "mutation " << i << " at site " << new_m.site;
+      it->second = new_m.t;
+    }
+  }
+}
+
+}  // namespace
+
+TEST(Phylo_tree_test, draw_branch_mutation_times_empty_branch) {
+  auto tree = make_one_branch_tree(4, {});
+  auto bitgen = std::mt19937{12345};
+  auto scope = Local_arena_scope{};
+
+  EXPECT_THAT(draw_branch_mutation_times(tree, 1, bitgen), testing::IsEmpty());
+}
+
+TEST(Phylo_tree_test, draw_branch_mutation_times_above_root_is_unchanged) {
+  auto tree = make_one_branch_tree(4, {});
+  tree.at_root().mutations = {Mutation{rA, 0, rT, -0.5}, Mutation{rA, 2, rC, -0.25}};
+  auto bitgen = std::mt19937{12345};
+  auto scope = Local_arena_scope{};
+
+  // Mutations above the root are not really mutations, so their times must survive untouched
+  EXPECT_THAT(draw_branch_mutation_times(tree, tree.root, bitgen),
+              testing::ElementsAre(Mutation{rA, 0, rT, -0.5}, Mutation{rA, 2, rC, -0.25}));
+}
+
+TEST(Phylo_tree_test, draw_branch_mutation_times_preserves_substitutions_and_order) {
+  // Covers: a single mutation, sites that mutate once, a site hit twice, a site hit three times, a
+  // back mutation that returns to the original state, and sites interleaved along the branch.
+  const auto cases = std::vector<Mutation_list<>>{
+    {Mutation{rA, 0, rT, 0.5}},
+    {Mutation{rA, 0, rT, 0.2}, Mutation{rA, 1, rC, 0.4}, Mutation{rA, 2, rG, 0.6}},
+    {Mutation{rA, 0, rT, 0.2}, Mutation{rT, 0, rC, 0.7}},
+    {Mutation{rA, 0, rT, 0.2}, Mutation{rT, 0, rC, 0.5}, Mutation{rC, 0, rG, 0.9}},
+    {Mutation{rA, 0, rT, 0.2}, Mutation{rT, 0, rA, 0.7}},
+    {Mutation{rA, 0, rT, 0.1}, Mutation{rA, 1, rC, 0.2}, Mutation{rT, 0, rG, 0.3},
+     Mutation{rA, 2, rG, 0.4}, Mutation{rC, 1, rA, 0.5}, Mutation{rG, 0, rC, 0.6}},
+  };
+
+  auto bitgen = std::mt19937{20261228};
+  for (auto c = 0; c != std::ssize(cases); ++c) {
+    SCOPED_TRACE("case " + std::to_string(c));
+    const auto& old_mutations = cases[c];
+    auto tree = make_one_branch_tree(4, old_mutations);
+    for (auto rep = 0; rep != 200; ++rep) {
+      auto scope = Local_arena_scope{};
+      expect_valid_redraw(old_mutations, draw_branch_mutation_times(tree, 1, bitgen));
+    }
+  }
+}
+
+TEST(Phylo_tree_test, randomize_branch_mutation_times_returns_sorted_history) {
+  auto old_mutations = Mutation_list<>{
+    Mutation{rA, 0, rT, 0.1}, Mutation{rA, 1, rC, 0.2}, Mutation{rT, 0, rG, 0.3},
+    Mutation{rA, 2, rG, 0.4}, Mutation{rG, 0, rC, 0.6}};
+  auto tree = make_one_branch_tree(4, old_mutations);
+  auto bitgen = std::mt19937{20261228};
+
+  for (auto rep = 0; rep != 200; ++rep) {
+    auto scope = Local_arena_scope{};
+    auto new_mutations = randomize_branch_mutation_times(tree, 1, bitgen);
+    ASSERT_EQ(std::ssize(new_mutations), std::ssize(old_mutations));
+    EXPECT_TRUE(are_mutations_sorted(new_mutations));
+  }
+}
+
+// A site hit k times gets k uniform times, sorted and handed out in the order its mutations occur, so
+// the j-th of them is the j-th order statistic of k uniforms and averages j/(k+1) of the branch.
+TEST(Phylo_tree_test, draw_branch_mutation_times_draws_order_statistics_per_site) {
+  // Site 0 is hit three times, site 1 twice and site 2 once, interleaved along the branch
+  auto old_mutations = Mutation_list<>{
+    Mutation{rA, 0, rT, 0.1}, Mutation{rA, 1, rC, 0.2}, Mutation{rT, 0, rC, 0.3},
+    Mutation{rA, 2, rG, 0.4}, Mutation{rC, 1, rA, 0.5}, Mutation{rC, 0, rG, 0.6}};
+  auto tree = make_one_branch_tree(4, old_mutations);
+  auto bitgen = std::mt19937{20261228};
+
+  constexpr auto num_reps = 200000;
+  auto sum_t = std::vector<double>(old_mutations.size(), 0.0);
+  for (auto rep = 0; rep != num_reps; ++rep) {
+    auto scope = Local_arena_scope{};
+    auto new_mutations = draw_branch_mutation_times(tree, 1, bitgen);
+    for (auto i = 0; i != std::ssize(new_mutations); ++i) { sum_t[i] += new_mutations[i].t; }
+  }
+
+  // Expected means, by (position within its site, number of mutations at that site)
+  const auto expected = std::vector<double>{
+    1.0/4.0,   // site 0, first of three
+    1.0/3.0,   // site 1, first of two
+    2.0/4.0,   // site 0, second of three
+    1.0/2.0,   // site 2, its only one
+    2.0/3.0,   // site 1, second of two
+    3.0/4.0};  // site 0, third of three
+  for (auto i = 0; i != std::ssize(expected); ++i) {
+    // The standard error of each mean is below 0.001 at this many repetitions
+    EXPECT_NEAR(sum_t[i] / num_reps, expected[i], 0.005) << "mutation " << i;
   }
 }
 

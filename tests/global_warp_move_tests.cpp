@@ -372,4 +372,49 @@ TEST(Global_warp_move, scheduled_moves_keep_a_consistent_state_and_are_not_saved
   EXPECT_FALSE(restored->global_warp_move_enabled());
 }
 
+TEST(Coalescent_grid_trim, cells_left_by_a_deep_rejected_proposal_are_dropped_without_changing_the_state) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(12, 31);
+  auto run = normalized(pool, tree, 6);
+  const auto cells = std::ssize(run->coalescent_prior().k_bars());
+  const auto post = run->log_posterior();
+  const auto before = run->tree();
+
+  // A grid that only covers the genealogy is left alone, bit for bit
+  EXPECT_FALSE(run->trim_coal_prior_grid());
+  EXPECT_EQ(std::ssize(run->coalescent_prior().k_bars()), cells);
+  EXPECT_EQ(run->log_posterior(), post);
+
+  // A proposal 300 times deeper is evaluated on a grid grown to cover it, then rejected
+  auto result = run->global_scale_move_with(std::log(300.0), 1.0);
+  ASSERT_FALSE(result.accepted);
+  ASSERT_GT(std::ssize(run->coalescent_prior().k_bars()), 100 * cells);
+  EXPECT_NEAR(run->log_posterior(), post, 1e-9 * std::abs(post));
+
+  EXPECT_TRUE(run->trim_coal_prior_grid());
+  EXPECT_LE(std::ssize(run->coalescent_prior().k_bars()), cells + 1);
+  EXPECT_NEAR(run->log_posterior(), post, 1e-9 * std::abs(post));
+  EXPECT_NEAR(run->log_coalescent_prior(), run->calc_cur_log_coalescent_target(), 1e-9 * std::abs(post));
+  for (auto v = 0; v != std::ssize(before); ++v) {
+    ASSERT_EQ(run->tree().at(v).t, before.at(v).t);
+    ASSERT_EQ(run->tree().at(v).mutations, before.at(v).mutations);
+  }
+  EXPECT_FALSE(run->trim_coal_prior_grid());
+
+  // The chain goes on from the rebuilt grid
+  run->do_mcmc_steps(2000);
+  EXPECT_TRUE(std::isfinite(run->log_posterior()));
+  EXPECT_NEAR(run->log_coalescent_prior(), run->calc_cur_log_coalescent_target(),
+              1e-9 * std::abs(run->log_posterior()));
+}
+
+TEST(Coalescent_grid_trim, a_grid_that_is_not_pinned_is_never_trimmed) {
+  auto pool = ctpl::thread_pool{1};
+  auto tree = make_tree_with_mutations(12, 31);
+  auto run = make_run(pool, tree, 6, false, false);
+  run->set_exact_coalescent_correction(false);
+  run->set_coal_prior_fixed_t_step(0.0);
+  EXPECT_FALSE(run->trim_coal_prior_grid());
+}
+
 }  // namespace delphy

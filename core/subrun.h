@@ -16,6 +16,8 @@
 #include "estd.h"
 #include "evo_model.h"
 #include "history_gibbs.h"
+#include "sparse_history.h"
+#include "reference_rates.h"
 #include "phylo_tree.h"
 #include "very_scalable_coalescent.h"
 #include "sequence_overlay.h"
@@ -185,11 +187,14 @@ class Subrun {
   auto set_evo(const Global_evo_model& evo) -> void { set_evo(std::make_shared<const Global_evo_model>(evo)); }
   auto set_evo(std::shared_ptr<const Global_evo_model> evo) -> void {
     evo_ = std::move(evo), given_ref_cum_Q_l_.reset(), ref_cum_Q_l_.reset(), given_state_frequencies_.reset(),
-    history_sampler_.reset(), invalidate_derived_quantities(); }
+    history_sampler_.reset(), invalidate_derived_quantities();
+    unit_rates_.reset();
+    history_calls_ = history_build_nanos_ = history_first_nanos_ = 0;
+  }
 
   // Supplies the two statistics of the reference sequence that take a pass over every site, computed by the caller
   // from the same reference sequence and the current `evo()`.  `set_evo` retracts them.
-  auto set_ref_site_tables(std::shared_ptr<const std::vector<double>> ref_cum_Q_l,
+  auto set_ref_site_tables(std::shared_ptr<const Reference_rates> ref_cum_Q_l,
                            Partition_vector<Seq_vector<int>> state_frequencies_per_partition) -> void {
     given_ref_cum_Q_l_ = std::move(ref_cum_Q_l), given_state_frequencies_ = std::move(state_frequencies_per_partition),
     invalidate_derived_quantities(); }
@@ -216,9 +221,35 @@ class Subrun {
   auto topology_moves_enabled() const -> bool { return topology_moves_enabled_; }
   auto set_topology_moves_enabled(bool val) -> void { topology_moves_enabled_ = val; }
 
+  // Relaxed-clock rate multipliers of this part, indexed by the node at the lower end of the branch (the entry at
+  // the part's own root belongs to a branch that is not in this part and is kept at one).  Empty, the default,
+  // means a strict clock and leaves every calculation below bit for bit what it was.  `Run::repartition` writes
+  // them; the local moves read them and never change them (the multipliers move only in a global step).
+  auto branch_rates() const -> const Node_vector<double>& { return rho_; }
+  auto set_branch_rates(Node_vector<double> rho) -> void {
+    rho_ = std::move(rho);
+    invalidate_derived_quantities();
+  }
+  auto relaxed_clock_enabled() const -> bool { return not rho_.empty(); }
+
   // Weight of each single-site history Gibbs update in the local move mix, relative to the existing
   // weights of 7.5 for the node-time moves, 15 for the branch reform and 1 each for the subtree slide
   // and the SPR.  Zero, the default, leaves the mix and the random number stream exactly as they were.
+  auto set_history_storage(History_storage storage) -> void { history_storage_ = storage; }
+  auto history_storage() const -> History_storage { return history_storage_; }
+  auto set_history_profile(History_profile profile) -> void { history_profile_ = profile; }
+  auto has_history_sampler() const -> bool { return history_sampler_.has_value(); }
+  auto history_model_copied() const -> bool {
+    return history_sampler_ && history_sampler_->evo().nu_l.data() != evo_->nu_l.data();
+  }
+  auto history_scan() const -> History_scan { return history_sampler_ ? history_sampler_->scan : History_scan{}; }
+  auto history_calls() const -> int64_t { return history_calls_; }
+  auto history_first() const -> Move_kind { return history_first_; }
+  auto history_build_nanos() const -> int64_t { return history_build_nanos_; }
+  auto history_first_nanos() const -> int64_t { return history_first_nanos_; }
+  auto set_history_mode(History_mode mode) -> void { history_mode_ = mode; }
+  auto history_mode() const -> History_mode { return history_mode_; }
+  auto sparse_stats() const -> const std::array<Sparse_stats, 2>& { return sparse_stats_; }
   auto history_gibbs_weight() const -> double { return history_gibbs_weight_; }
   auto set_history_gibbs_weight(double val) -> void { history_gibbs_weight_ = val; }
   // How many sites one such update visits.  The sites are drawn uniformly and independently of the
@@ -288,7 +319,7 @@ class Subrun {
   // Efficiency diagnostics of the history Gibbs updates: an acceptance rate says nothing about a
   // Gibbs step, so what is counted instead is how much history actually moved.
   auto history_gibbs_stats() const -> const History_gibbs_stats& { return history_gibbs_stats_; }
-  auto reset_history_gibbs_stats() -> void { history_gibbs_stats_ = {}; }
+  auto reset_history_gibbs_stats() -> void { sparse_stats_ = {}; history_gibbs_stats_ = {}; }
 
   // Derived quantities
   auto log_G() const -> double {
@@ -297,7 +328,7 @@ class Subrun {
     return validate_derived_quantities(), state_frequencies_of_ref_sequence_per_partition_; }
   auto lambda_i() const -> const Node_vector<double>& {
     return validate_derived_quantities(), lambda_i_; }
-  auto ref_cum_Q_l() const -> const std::vector<double>& {
+  auto ref_cum_Q_l() const -> Rate_view {
     return validate_derived_quantities(), *ref_cum_Q_l_;
   }
   auto num_sites_missing_at_every_node() const -> const Node_vector<int>& {
@@ -308,7 +339,7 @@ class Subrun {
   
   auto calc_cur_state_frequencies_of_ref_sequence_per_partition() const -> Partition_vector<Seq_vector<int>>;
   auto calc_cur_ref_cum_Q_l() const -> std::vector<double>;
-  auto calc_cur_lambda_i(const std::vector<double>& ref_cum_Q_l) const -> Node_vector<double>;
+  auto calc_cur_lambda_i(Rate_view ref_cum_Q_l) const -> Node_vector<double>;
   auto calc_cur_log_G(
       const Node_vector<double>& lambda_i,
       const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition) const
@@ -349,16 +380,27 @@ class Subrun {
 
   // Parameters
   std::shared_ptr<const Global_evo_model> evo_;
-  std::shared_ptr<const std::vector<double>> given_ref_cum_Q_l_;
+  std::shared_ptr<const Reference_rates> given_ref_cum_Q_l_;
   std::optional<Partition_vector<Seq_vector<int>>> given_state_frequencies_;
   Very_scalable_coalescent_prior_part* coalescent_prior_part_;
 
   // Move config
   bool only_displacing_inner_nodes_ = false;
   bool topology_moves_enabled_ = true;
+  Node_vector<double> rho_{};
   bool skip_fixed_tip_moves_ = false;
   Local_move_mix local_move_mix_{};
   double root_displace_scale_factor_ = 1.0;
+  friend class Run;
+  std::optional<bool> unit_rates_;
+  History_storage history_storage_ = History_storage::copy;
+  History_profile history_profile_ = History_profile::off;
+  Move_kind history_first_{};
+  int64_t history_calls_{};
+  int64_t history_build_nanos_{};
+  int64_t history_first_nanos_{};
+  History_mode history_mode_ = History_mode::off;
+  std::array<Sparse_stats, 2> sparse_stats_{};
   double history_gibbs_weight_ = 0.0;
   int history_gibbs_sites_per_move_ = 1;
   double marginal_node_time_weight_ = 0.0;
@@ -391,7 +433,7 @@ class Subrun {
   mutable double log_G_{std::numeric_limits<double>::quiet_NaN()};
   mutable Partition_vector<Seq_vector<int>> state_frequencies_of_ref_sequence_per_partition_{};
   mutable Node_vector<double> lambda_i_{};
-  mutable std::shared_ptr<const std::vector<double>> ref_cum_Q_l_{};
+  mutable std::shared_ptr<const Reference_rates> ref_cum_Q_l_{};
   mutable Node_vector<int> num_sites_missing_at_every_node_{};
   mutable double log_augmented_coalescent_prior_{std::numeric_limits<double>::quiet_NaN()};
   mutable double log_calibration_prior_{0.0};
@@ -458,7 +500,7 @@ class Subrun {
   auto node_time_marginal_move() -> void;
   auto ratio_move() -> void;
   // The per-partition bridge samplers for the current `evo_`, built on first use.
-  auto history_sampler() -> Site_history_sampler&;
+  auto history_sampler(Move_kind kind) -> Site_history_sampler&;
   auto wilson_balding_move() -> void;
 
   struct Spr_terms {

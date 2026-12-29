@@ -6,6 +6,7 @@
 #include <map>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -433,6 +434,38 @@ TEST(History_gibbs_run_test, the_updates_keep_the_chain_on_the_same_marginal_pos
 // A checkpoint carries the genealogy and the parameters; the operator configuration is run
 // configuration, re-supplied on resume exactly as the other experimental operators are.  What must
 // hold is that the resumed run picks the posterior up where it left it and keeps it consistent.
+auto check_sparse_restart(History_storage storage, bool indexed = false) -> void {
+  auto pool = ctpl::thread_pool{2};
+  auto tree = make_tree(10, 30, 777, 4e-4, 3);
+  auto run = make_run(pool, tree, 53, 4e-4, true, 2, false);
+  for (auto part : {2, 1}) {
+    if (part == 1) {
+      auto params = run_to_api_params(*run);
+      auto resumed = make_run(pool, run->tree(), 55, 4e-4, true, part, false);
+      apply_api_params_to_run(params.data(), *resumed);
+      EXPECT_EQ(resumed->history_mode(), History_mode::off);
+      EXPECT_FALSE(resumed->count_rates());
+      EXPECT_NEAR(resumed->log_G(), run->log_G(), 1e-9);
+      run = resumed;
+    }
+    run->set_topology_moves_enabled(false);
+    run->set_count_rates(indexed, part == 2 ? std::optional{Tail_counts{}} : std::nullopt);
+    run->set_split_model(indexed);
+    run->set_history_storage(storage);
+    run->set_history_mode(History_mode::mix_both);
+    enable_gibbs(*run, 15., 10, 0, 0.);
+    run->do_mcmc_steps(4000);
+    for (const auto& stats : run->sparse_stats()) { EXPECT_GT(stats.blocks, 0); }
+    EXPECT_NEAR(run->log_G(), run->calc_cur_log_G(), 1e-9);
+    EXPECT_EQ(tip_states(run->tree(), 30), tip_states(tree, 30));
+    assert_phylo_tree_integrity(run->tree(), true);
+  }
+}
+
+TEST(History_gibbs_run_test, indexed_restart) { check_sparse_restart(History_storage::cached, true); }
+TEST(History_gibbs_run_test, sparse_restart) { check_sparse_restart(History_storage::copy); }
+TEST(History_gibbs_run_test, cached_sparse_restart) { check_sparse_restart(History_storage::cached); }
+
 TEST(History_gibbs_run_test, a_checkpoint_round_trip_keeps_the_posterior_and_the_updates) {
   auto pool = ctpl::thread_pool{2};
   constexpr auto num_sites = Site_index{300};

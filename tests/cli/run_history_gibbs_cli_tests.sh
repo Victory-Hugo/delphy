@@ -81,6 +81,18 @@ check "the refresh alone still refreshes" $?
     --v0-site-history-refreshes 2 --v0-out-log-file "$WORK/gtr_gamma.log" \
     >"$WORK/gtr_gamma.out" 2>"$WORK/gtr_gamma.err"
 check "GTR with continuous Gamma site rates: CLI exits 0" $?
+grep -q "without --v0-history-gibbs" "$WORK/gtr_gamma.err"; st=$?
+[ $st -ne 0 ]; check "no multiple-hit warning when the history updates are on" $?
+grep -q "without --v0-history-gibbs" "$WORK/plain.err"; st=$?
+[ $st -ne 0 ]; check "no multiple-hit warning without site-rate heterogeneity" $?
+for model in "--v0-site-rate-heterogeneity" "--v0-site-rate-model freerate --v0-freerate-categories 2"; do
+  # shellcheck disable=SC2086
+  "$DELPHY" "${common[@]}" $model --v0-out-log-file "$WORK/rates_nogibbs.log" \
+      >"$WORK/rates_nogibbs.out" 2>"$WORK/rates_nogibbs.err"
+  check "site rates ($model) without the history updates: CLI exits 0" $?
+  grep -q "without --v0-history-gibbs" "$WORK/rates_nogibbs.err"
+  check "site rates ($model) without the history updates: multiple-hit warning" $?
+done
 "$DELPHY" "${common[@]}" --v0-history-gibbs --v0-threads 4 --v0-out-log-file "$WORK/threads.log" \
     >"$WORK/threads.out" 2>"$WORK/threads.err"
 check "four threads: CLI exits 0" $?

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -13,6 +14,8 @@
 
 #include "history_gibbs.h"
 #include "phylo_tree_calc.h"
+#include "sparse_bridge.h"
+#include "sparse_history.h"
 
 namespace delphy {
 
@@ -170,6 +173,101 @@ class History_gibbs_test : public testing::Test {
 };
 
 }  // namespace
+
+TEST(Sparse_bridge, short_returns) {
+  auto rng = std::mt19937{92910};
+  auto q = Seq_matrix<double>{};
+  q[rA][rC] = q[rC][rA] = 1.;
+  q[rA][rA] = q[rC][rC] = -1.;
+  for (auto z : {0.L, 1e-12L, 1e-9L, 1e-6L, 1e-4L, 0.01L, 0.1L, 1.L}) {
+    auto bridge = Return_bridge{q, 1., z, rA};
+    auto p = 2 * std::pow(std::sinh(z / 2), 2) / std::cosh(z);
+    EXPECT_NEAR(bridge.probability(), p, 1e-12L * p);
+    if (z == 0) { continue; }
+    for (auto i = 0; i < 100; ++i) {
+      auto events = std::vector<Ctmc_bridge_event>{};
+      bridge.sample(1., rng, events);
+      ASSERT_GE(std::ssize(events), 2);
+      EXPECT_EQ(events.back().to, rA);
+      EXPECT_TRUE(std::ranges::is_sorted(events));
+    }
+  }
+  EXPECT_THROW((Return_bridge{q, 1., 1.1, rA}), std::domain_error);
+  EXPECT_EQ((Return_bridge{q, 1., 1., rG}).probability(), 0.);
+}
+
+TEST(Sparse_bridge, subset_law) {
+  auto rng = std::mt19937{92911};
+  for (auto u : {0.L, 0.001L, 0.3L, 1.L}) {
+    auto counts = std::array<int, 32>{};
+    for (auto i = 0; i < 100000; ++i) {
+      auto mask = 0;
+      auto visit = [&](int l) {
+        ASSERT_GE(l, 0);
+        ASSERT_LT(l, 5);
+        EXPECT_EQ(mask & (1 << l), 0);
+        mask |= 1 << l;
+      };
+      sparse_candidates(0, 5, u, rng, visit);
+      ++counts[mask];
+    }
+    for (auto m = 0; m < 32; ++m) {
+      auto p = 1.L;
+      for (auto j = 0; j < 5; ++j) { p *= (m & (1 << j)) ? u : 1 - u; }
+      EXPECT_NEAR(counts[m], 100000 * p, 6 * std::sqrt(100000 * p * (1 - p)) + (p > 0 ? 1 : 0));
+    }
+  }
+}
+
+TEST_F(History_gibbs_test, sparse_complement_and_empty_candidate_set) {
+  auto rng = std::mt19937{92912};
+  auto missing = calc_num_sites_missing_at_every_node(tree);
+  auto stats = Sparse_stats{};
+  auto totals = History_gibbs_stats{};
+  auto score = full_log_G(tree, evo);
+  auto lambda = calc_lambda_i(tree, evo, calc_cum_Q_l_for_sequence(tree.ref_sequence, evo));
+  auto heterogeneous = Site_history_sampler{evo};
+  EXPECT_FALSE(sparse_history_move(tree, x, true, heterogeneous, lambda, missing, rng, 10, 1., stats, totals, score));
+  EXPECT_EQ(stats.model, 1);
+  evo.nu_l = {1., 1.};
+  evo.partition_evo_model[0].mu = 1e-12;
+  tree.at(x).mutations = {{rC, 1, rT, -1.5}, {rT, 1, rC, -1.}};
+  auto sampler = Site_history_sampler{evo};
+  lambda = calc_lambda_i(tree, evo, calc_cum_Q_l_for_sequence(tree.ref_sequence, evo));
+  score = full_log_G(tree, evo);
+  ASSERT_TRUE(sparse_history_move(tree, x, false, sampler, lambda, missing, rng, 1, 1., stats, totals, score));
+  EXPECT_TRUE(tree.at(x).mutations.empty());
+  EXPECT_EQ(stats.candidates, 0);
+  EXPECT_EQ(totals.events_removed, 2);
+  EXPECT_NEAR(score, full_log_G(tree, evo), 1e-10);
+
+  // The outer states at site zero are A, A, G. The star block must skip it.
+  std::swap(tree.at(a).mutations, tree.at(b).mutations);
+  evo.partition_evo_model[0].mu = 0.15;
+  auto normal = Site_history_sampler{evo};
+  auto left_return = false, right_detour = false, center_change = false;
+  for (auto rep = 0; rep < 10000; ++rep) {
+    auto t = tree;
+    lambda = calc_lambda_i(t, evo, calc_cum_Q_l_for_sequence(t.ref_sequence, evo));
+    score = full_log_G(t, evo);
+    stats = {};
+    ASSERT_TRUE(sparse_history_move(t, x, true, normal, lambda, missing, rng, 10, 1., stats, totals, score));
+    EXPECT_EQ(stats.unequal, 1);
+    auto at_zero = t.at(b).mutations;
+    std::erase_if(at_zero, [](const Mutation& m) { return m.site != 0; });
+    EXPECT_EQ(at_zero, tree.at(b).mutations);
+    EXPECT_EQ(count_site_mutations(t, 0), 1);
+    ASSERT_TRUE(sparse_history_move(t, x, true, normal, lambda, missing, rng, 10, 0., stats, totals, score));
+    if (calc_site_state_at(t, t.node_loc(x), 0) != rA) {
+      center_change = true;
+    } else {
+      for (auto m : t.at(a).mutations) { left_return |= m.site == 0 && m.to == rG; }
+      for (auto m : t.at(b).mutations) { right_detour |= m.site == 0 && m.to == rT; }
+    }
+    EXPECT_NEAR(score, full_log_G(t, evo), 1e-10);
+  }
+  EXPECT_TRUE(left_return && right_detour && center_change);
+}
 
 TEST_F(History_gibbs_test, branch_update_keeps_the_endpoints_and_the_rest_of_the_tree) {
   auto sampler = Site_history_sampler{evo};

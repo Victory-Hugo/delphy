@@ -4,6 +4,7 @@ add_library(delphy_core
   api.cpp  # See top of api.fbs for how to regenerate api_generated.h
   beasty_input.cpp
   beasty_output.cpp
+  branch_rates.cpp
   calibration.cpp
   calibration_init.cpp
   clade_summary.cpp
@@ -18,9 +19,12 @@ add_library(delphy_core
   evo_model.cpp
   evo_subst_model.cpp
   external_tree.cpp
+  freerate.cpp
   generic_tree_prober.cpp
   human_dates.cpp
   history_gibbs.cpp
+  sparse_bridge.cpp
+  sparse_history.cpp
   human_input.cpp
   incremental_mcc_tree.cpp
   io.cpp
@@ -29,10 +33,12 @@ add_library(delphy_core
   node_hmc.cpp
   phylo_tree.cpp
   phylo_tree_calc.cpp
+  reference_rates.cpp
   pop_model.cpp
   skygrid_refit.cpp
   posterior_stats.cpp
   run.cpp
+  run_config.cpp
   site_partition.cpp
   scalable_coalescent.cpp
   scratch_space.cpp

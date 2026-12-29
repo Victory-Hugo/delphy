@@ -4,6 +4,15 @@
 
 AGENTS.md contains critical coding conventions, build instructions, and codebase architecture that you must understand before writing any code.
 
+## Where Files Go
+
+- Production code depends only on what it needs at run time, never on the test or experiment directories.
+- Automated tests and their minimal samples go in `tests/`, standard performance benchmarks in `benchmarks/`.
+- Exploratory experiments and large results are kept outside the repository.  Do not add numbered experiment
+  directories at the repository root.
+- When moving files, update the build, test and documentation references in the same change, and verify the
+  affected functionality before committing.
+
 ---
 
 ## Conceptual Guide to Delphy's Core

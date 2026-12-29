@@ -36,7 +36,27 @@ never used.  With the option, the first repartition is skipped in exactly that c
 it draws a partition stencil from the random number stream, so skipping it changes the stream (not the target).
 Threshold partitioning already skipped it.
 
-## 4. Diagnostics
+## 4. Bitwise reproducibility across calls
+
+A chain is reproduced bit for bit, with the same seed, only when it is advanced through the same sequence of
+`Run::do_mcmc_steps` calls, or through calls that each end at a batch boundary and either use
+`--v0-threshold-partition` or `--v0-skip-redundant-repartition`.  Two mechanisms make other call patterns differ:
+
+- Without threshold partitioning and without `--v0-skip-redundant-repartition`, each call starts by drawing a
+  partition stencil from the run's stream, so one extra call (even at a batch boundary) shifts every later draw.
+- A call that ends inside a batch splits it into two sub-batches; with `--v0-exact-coalescent-correction` each is
+  its own accept/reject step, and the next call repartitions again.
+
+Both give another valid chain of the same target, not a different target.  The moves made at batch boundaries
+(`--v0-long-range-regraft-every`, `--v0-local-block-every`, in the order `--v0-boundary-move-order`) run only when
+a call ends at a batch boundary or crosses one, and draw only from their own streams; they do not add any further
+dependence on the call pattern.  On the command line, `--v0-batch-aligned-output` together with
+`--v0-skip-redundant-repartition` (or `--v0-threshold-partition`) makes the chain independent of the output
+intervals.  A run restored with `run_to_api_params` / `apply_api_params_to_run` on the same tree continues bit for
+bit when it is then advanced through the same calls; through a `.dphy` file the tree is stored in single precision,
+so the continuation has the same target but not the same bits.
+
+## 5. Diagnostics
 
 - `--v0-report-timing`: at the end of the run, the wall time of the MCMC loop split into local batches, reassembly,
   repartitioning, pushing global parameters, global moves and recomputing derived quantities; the share of each
@@ -46,9 +66,12 @@ Threshold partitioning already skipped it.
   (`--v0-coal-prior-fixed-t-step`) its posterior standard deviation bounds the bias of the cell prior and
   predicts the whole-batch acceptance of the correction; see `exact_coalescent.md`.
 
-## 5. Validation
+## 6. Validation
 
 `tests/cli/run_schedule_cli_tests.sh`: the note on a collapsed step granularity and its absence for whole-batch
 intervals; batch-aligned states in the `.log` and `.trees` files and reproducibility; one exact accept/reject step
 per batch; one repartition per batch instead of two with `--v0-skip-redundant-repartition`.
+`tests/boundary_schedule_tests.cpp`: splitting the steps into calls that end at batch boundaries leaves the chain
+unchanged with every combination of the boundary moves, one or two threads and either order; restored runs continue
+bit for bit.
 `tests/run_diagnostics_tests.cpp`: the diagnostics change no sampled value, and the delta column is exact.

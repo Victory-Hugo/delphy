@@ -130,4 +130,4 @@ correction on threshold partitions, the grid report, R = 1 byte-identical to the
 Posterior bias against the exact correction (100 and 1,000 simulated samples): the geometric grid is within 0.13
 posterior standard deviations on every data set whose chains converged, and passes the reweighting gate of
 `reweight_exact.md` on all five data sets tested; the uniform grid of 3n cells fails it on all five
-(`plans/2026-12-04-02-phase3-4.md`).  No chain above 1,000 samples was run.
+(phase 3 and 4 report, kept outside this repository).  No chain above 1,000 samples was run.

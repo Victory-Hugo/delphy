@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <cmath>
+
 #include "spr_study.h"
 #include "phylo_tree_calc.h"
 
@@ -177,6 +179,37 @@ TEST_F(Spr_study_test, full_spr_study_c) {
       Candidate_region{.branch = b, .mut_idx = 1, .t_min =  1.0, .t_max =  2.0, .min_muts = 1},
       Candidate_region{.branch = a, .mut_idx = 0, .t_min =  0.0, .t_max =  0.5, .min_muts = 1},
       Candidate_region{.branch = a, .mut_idx = 1, .t_min =  0.5, .t_max =  1.0, .min_muts = 1}));
+}
+
+// The density of a point above the root, against its closed form (the Gamma integral cancels between the region's
+// weight and the normalization); with a rate so high that the integral underflows to zero the density stays finite
+TEST_F(Spr_study_test, density_above_the_root_matches_its_closed_form) {
+  for (auto lambda_X : {2.0, 400.0}) {
+    SCOPED_TRACE(lambda_X);
+    auto site_deltas = calc_site_deltas_between(tree, x, a);
+    auto missing_at_X = reconstruct_missing_sites_at(tree, a);
+    auto t_X = 1.5;
+    auto builder = Spr_study_builder{tree, a, t_X, missing_at_X};
+    builder.seed_fill_from(b, 0, std::move(site_deltas), true);
+    auto f = 0.8;
+    auto study = Spr_study{std::move(builder), lambda_X, f, t_X, 3.0};
+
+    auto root_region = -1;
+    for (auto i = 0; i != std::ssize(study.candidate_regions); ++i) {
+      if (study.candidate_regions[i].is_above_root()) { root_region = i; }
+    }
+    ASSERT_NE(root_region, -1);
+    const auto& region = study.candidate_regions[root_region];
+    ASSERT_EQ(region.branch, r);
+    auto t = -2.0;
+    auto s = (t_X - t) + (tree.at(r).t - t);
+    auto m = static_cast<double>(region.min_muts);
+    auto expected = -study.log_Wmax - std::log(study.sum_W_over_Wmax) + std::log(lambda_X * f) +
+        f * m * std::log(study.mu * s / 3) - lambda_X * f * s;
+    auto actual = study.log_alpha_in_region(root_region, t);
+    EXPECT_TRUE(std::isfinite(actual));
+    EXPECT_NEAR(actual, expected, 1e-9 * std::abs(expected));
+  }
 }
 
 TEST_F(Spr_study_test, full_study_new_seq) {

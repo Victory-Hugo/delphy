@@ -116,6 +116,7 @@ Then compile as follows:
 ```
 cmake --build --preset conan-debug  # Or conan-release
 ```
+The unit tests are built by default.  Pass `-DDELPHY_BUILD_TESTS=OFF` to the configure step to leave them out.
 
 This results in a program, `delphy`, that runs entirely on the command line.
 It also builds a companion program, `delphy_ui`, with an SDL2-based visualization

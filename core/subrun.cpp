@@ -20,7 +20,8 @@ Subrun::Subrun(absl::BitGenRef bitgen, Phylo_tree tree, bool includes_run_root,
     : bitgen_{bitgen},
       tree_{std::move(tree)},
       includes_run_root_{includes_run_root},
-      evo_{std::move(evo)} {
+      evo_{std::move(evo)},
+      coalescent_prior_part_{nullptr} {
 }
 
 auto Subrun::recalc_derived_quantities() const -> void {
@@ -30,7 +31,7 @@ auto Subrun::recalc_derived_quantities() const -> void {
       : calc_cur_state_frequencies_of_ref_sequence_per_partition();
   ref_cum_Q_l_ = given_ref_cum_Q_l_ != nullptr
       ? given_ref_cum_Q_l_
-      : std::make_shared<const std::vector<double>>(calc_cur_ref_cum_Q_l());
+      : std::make_shared<const Reference_rates>(calc_cur_ref_cum_Q_l());
   lambda_i_ = calc_cur_lambda_i(*ref_cum_Q_l_);
   log_G_ = calc_cur_log_G(lambda_i_, state_frequencies_of_ref_sequence_per_partition_);
   num_sites_missing_at_every_node_ = calc_cur_num_sites_missing_at_every_node();
@@ -76,9 +77,9 @@ auto Subrun::check_derived_quantities() const -> void {
             << "Partition " << beta; } }
     { auto expected = calc_cur_ref_cum_Q_l();
       for (auto l = Site_index{0}; l <= tree_.num_sites(); ++l) {
-        CHECK_LT(std::abs((*ref_cum_Q_l_)[l] - expected[l]), 1e-8)
+        CHECK_LT(std::abs(Rate_view{*ref_cum_Q_l_}.range(0, l) - expected[l]), 1e-8)
             << "Site " << l << ", "
-            << (*ref_cum_Q_l_)[l] << " != "
+            << Rate_view{*ref_cum_Q_l_}.range(0, l) << " != "
             << expected[l]; } }
     { auto expected = calc_cur_lambda_i(*ref_cum_Q_l_);
       for (const auto& node : index_order_traversal(tree_)) {
@@ -102,7 +103,7 @@ auto Subrun::calc_cur_log_G(
   if (includes_run_root_) {
     result += calc_log_root_prior(tree_, *evo_, state_frequencies_of_ref_sequence_per_partition);
   }
-  result += calc_log_G_below_root(tree_, *evo_, lambda_i, state_frequencies_of_ref_sequence_per_partition);
+  result += calc_log_G_below_root(tree_, *evo_, lambda_i, state_frequencies_of_ref_sequence_per_partition, rho_);
   return result;
 }
 
@@ -110,7 +111,7 @@ auto Subrun::calc_cur_state_frequencies_of_ref_sequence_per_partition() const ->
   return calc_state_frequencies_per_partition_of(tree_.ref_sequence, *evo_);
 }
 
-auto Subrun::calc_cur_lambda_i(const std::vector<double>& ref_cum_Q_l) const -> Node_vector<double> {
+auto Subrun::calc_cur_lambda_i(Rate_view ref_cum_Q_l) const -> Node_vector<double> {
   return calc_lambda_i(tree_, *evo_, ref_cum_Q_l);
 }
 
@@ -354,8 +355,11 @@ auto Subrun::mcmc_sub_iteration() -> void {
     auto muts_before = mutation_flux_enabled_ ? count_part_mutations() : int64_t{0};
     if (timing_enabled_) {
       auto start = std::chrono::steady_clock::now();
+      auto cold = history_profile_ == History_profile::full && not history_sampler_;
       move();
-      timing_.move_nanos[static_cast<int>(kind)] += nanos_since(start);
+      auto elapsed = nanos_since(start);
+      timing_.move_nanos[static_cast<int>(kind)] += elapsed;
+      if (cold && history_sampler_) { history_first_nanos_ = elapsed; }
     } else {
       move();
     }
@@ -384,7 +388,9 @@ auto Subrun::mcmc_sub_iteration() -> void {
     auto inner_end = mix.inner_node_displace;         // inner_node_displace: weight 7.5
     auto tip_end = inner_end + tip_weight;            // tip_displace: weight 7.5
     auto reform_end = tip_end + mix.branch_reform;    // branch_reform: weight 15.0
-    auto slide_end = reform_end + mix.subtree_slide;  // subtree_slide: weight 1.0
+    // The subtree slide relocates a node through the SPR machinery, which is refused under a relaxed clock
+    // (doc/extended/relaxed_clock.md), so it leaves the mix; the strict-clock mix and stream are untouched.
+    auto slide_end = reform_end + (relaxed_clock_enabled() ? 0.0 : mix.subtree_slide);  // subtree_slide: weight 1.0
     auto spr_end = slide_end + (topology_moves_enabled() ? mix.spr1 : 0.0);  // spr1: weight 1.0
     // The single-site history Gibbs updates share one weight, half each.  At the default weight of
     // zero the total below, and so the draw from the random stream, is what it has always been.
@@ -495,14 +501,14 @@ auto Subrun::inner_node_displace_move() -> void {
   auto lambda_at_node = lambda_i_[node];
   auto d_logG_dt = 0.0;
   if (node != tree_.root) {
-    // parent branch lengthens
-    d_logG_dt += -lambda_at_node;
+    // parent branch lengthens, at the rate of that branch
+    d_logG_dt += -rho_of(rho_, node) * lambda_at_node;
   }
   for (const auto& child : tree_.at(node).children) {
     // child branches shorten (branch start of child is like branch end of node, adjusted for child missations)
     auto lambda_just_below_node = lambda_at_node + calc_delta_lambda_across_missations(
         *evo_, tree_.ref_sequence, *ref_cum_Q_l_, tree_.at(child).missations);
-    d_logG_dt -= -lambda_just_below_node;
+    d_logG_dt -= -rho_of(rho_, child) * lambda_just_below_node;
   }
 
    // Pick tree_.at(node).t as ~ exp(d_logG_dt * node.t), bounded by t_min and t_max.
@@ -580,8 +586,8 @@ auto Subrun::tip_displace_move() -> void {
   auto lambda_at_node = lambda_i_[node];
   auto d_logG_dt = 0.0;
   
-  // parent branch lengthens
-  d_logG_dt += -lambda_at_node;
+  // parent branch lengthens, at the rate of that branch
+  d_logG_dt += -rho_of(rho_, node) * lambda_at_node;
 
   // Pick tree_.at(node).t as ~ exp(d_logG_dt * node.t), bounded by t_min and t_max.
   auto old_node_t = tree_.at(node).t;
@@ -625,37 +631,56 @@ auto Subrun::branch_reform_move() -> void {
 
   auto P = tree_.at(X).parent;
   auto S = tree_.at(P).sibling_of(X);
-  auto t_X = tree_.at(X).t;
   auto t_P = tree_.at(P).t;
 
   if (P == tree_.root && includes_run_root_) {
     // The joint history proposal already draws times. Following it by a
     // one-sided time update would make the corrected batch non-reversible.
+    // Under a relaxed clock this path goes through the SPR machinery, which is refused there
+    // (doc/extended/relaxed_clock.md); the history of the branch above the root is then redrawn by the
+    // single-site history Gibbs updates, which the relaxed clock requires.
+    if (relaxed_clock_enabled()) { return; }
     if (spr_trace_) { spr_trace_->start(tree_, X, Trace_move::root_history); }
     spr_move_core(X, {S, t_P}, 1.0);
     return;
   }
 
-  // Proposal
+  // Proposal.  The new times come back paired with the old ones, element by element, which is what
+  // lets the branch be rescored by differencing the two histories instead of evaluating each in full.
   auto& old_mutations = tree_.at(X).mutations;
-  auto new_mutations = randomize_branch_mutation_times(tree_, X, bitgen_);
+  auto new_mutations = draw_branch_mutation_times(tree_, X, bitgen_);
 
-  // Accept/reject
-  auto delta_log_G = 
-      calc_branch_log_G(t_P, t_X, lambda_i_.at(X), *evo_, new_mutations)
-      - calc_branch_log_G(t_P, t_X, lambda_i_.at(X), *evo_, old_mutations);
+  // Accept/reject.  Only the mutation times moved, so the branch's genetic prior changes by the
+  // exposure of each mutation alone: see `calc_branch_log_G_time_delta`.
+  auto rho_X = rho_of(rho_, X);
+  auto delta_log_G = calc_branch_log_G_time_delta(*evo_, old_mutations, new_mutations, rho_X);
   auto log_mh = delta_log_G;
   auto accept = log_mh >= 0.0 || absl::Uniform(bitgen_, 0.0, 1.0) < std::exp(log_mh);
-  
+
   if (accept) {
     move_accepted_ = true;
+    // The tree wants a history sorted by time; the proposal was scored in the paired order
+    sort_mutations(new_mutations);
     tree_.at(X).mutations.assign(new_mutations.begin(), new_mutations.end());
     log_G_ += delta_log_G;
   }
 }
 
-auto Subrun::history_sampler() -> Site_history_sampler& {
-  if (not history_sampler_.has_value()) { history_sampler_.emplace(*evo_); }
+auto Subrun::history_sampler(Move_kind kind) -> Site_history_sampler& {
+  if (history_profile_ != History_profile::off) { ++history_calls_; }
+  if (not history_sampler_) {
+    auto timed = history_profile_ == History_profile::full;
+    auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (history_storage_ == History_storage::copy) {
+      history_sampler_.emplace(*evo_);
+    } else {
+      history_sampler_.emplace(evo_);
+    }
+    history_sampler_->unit_rates_ = unit_rates_;
+    history_sampler_->time_scan = timed;
+    history_first_ = kind;
+    if (timed) { history_build_nanos_ = nanos_since(start); }
+  }
   return *history_sampler_;
 }
 
@@ -673,7 +698,22 @@ auto Subrun::branch_history_gibbs_move() -> void {
   if (X == tree_.root) { return; }  // the branch above the root carries no history
   auto P = tree_.at(X).parent;
 
-  auto& sampler = history_sampler();
+  auto& sampler = history_sampler(Move_kind::branch_history_gibbs);
+  if (history_mode_ != History_mode::off) {
+    auto performed = history_gibbs_stats_.branch_updates_performed;
+    auto covered = sparse_stats_[0].coverage;
+    auto& stats = sparse_stats_[0];
+    auto mix = history_mode_ == History_mode::mix_both || history_mode_ == History_mode::mix_c1;
+    if (not rho_.empty()) {
+      ++stats.model;
+      ++stats.calls;
+    } else if (sparse_history_move(tree_, X, false, sampler, lambda_i_, num_sites_missing_at_every_node_,
+                                   bitgen_, history_gibbs_sites_per_move_, mix ? 0.25 : 0., stats,
+                                   history_gibbs_stats_, log_G_)) {
+      move_accepted_ = history_gibbs_stats_.branch_updates_performed != performed || stats.coverage != covered;
+      return;
+    }
+  }
   // The sequence at the parent does not change during this move, so it is read out once and shared by
   // every site the move visits; walking to the root once per site would cost the same for one site and
   // k times as much for k of them.
@@ -682,7 +722,8 @@ auto Subrun::branch_history_gibbs_move() -> void {
     auto l = absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L);
     ++history_gibbs_stats_.branch_updates_proposed;
     auto state_at_parent = Real_seq_letter{parent_sequence[l]};
-    auto result = gibbs_resample_branch_site_history(tree_, X, l, state_at_parent, sampler, bitgen_);
+    auto result = gibbs_resample_branch_site_history(tree_, X, l, state_at_parent, sampler, bitgen_,
+                                                     rho_of(rho_, X));
     if (not result.performed) { continue; }  // the site is missing here: the identity is the Gibbs step
     ++history_gibbs_stats_.branch_updates_performed;
     history_gibbs_stats_.events_removed += result.num_old_events;
@@ -706,7 +747,22 @@ auto Subrun::node_state_gibbs_move() -> void {
   auto V = pick_random_inner_node();
   if (V == tree_.root && not includes_run_root_) { return; }
 
-  auto& sampler = history_sampler();
+  auto& sampler = history_sampler(Move_kind::node_state_gibbs);
+  if (history_mode_ != History_mode::off) {
+    auto performed = history_gibbs_stats_.node_updates_performed;
+    auto covered = sparse_stats_[1].coverage;
+    auto& stats = sparse_stats_[1];
+    auto mix = history_mode_ == History_mode::mix_both;
+    if (not rho_.empty()) {
+      ++stats.model;
+      ++stats.calls;
+    } else if (sparse_history_move(tree_, V, true, sampler, lambda_i_, num_sites_missing_at_every_node_,
+                                   bitgen_, history_gibbs_sites_per_move_, mix ? 0.25 : 0., stats,
+                                   history_gibbs_stats_, log_G_)) {
+      move_accepted_ = history_gibbs_stats_.node_updates_performed != performed || stats.coverage != covered;
+      return;
+    }
+  }
   // As in the branch update: the sequence above `V` is fixed for the whole move.
   auto parent_sequence = (V == tree_.root)
       ? Sequence_overlay{tree_.ref_sequence}
@@ -715,7 +771,7 @@ auto Subrun::node_state_gibbs_move() -> void {
     auto l = absl::Uniform<Site_index>(absl::IntervalClosedOpen, bitgen_, 0, L);
     ++history_gibbs_stats_.node_updates_proposed;
     auto state_at_parent = Real_seq_letter{parent_sequence[l]};
-    auto result = gibbs_resample_node_site_state(tree_, V, l, state_at_parent, sampler, bitgen_);
+    auto result = gibbs_resample_node_site_state(tree_, V, l, state_at_parent, sampler, bitgen_, rho_);
     if (not result.performed) { continue; }
     ++history_gibbs_stats_.node_updates_performed;
     if (result.state_changed) { ++history_gibbs_stats_.node_states_changed; }
@@ -788,12 +844,12 @@ auto Subrun::node_time_marginal_move() -> void {
   }
   if (new_t <= t_min || new_t >= t_max) { return; }
 
-  auto& sampler = history_sampler();
+  auto& sampler = history_sampler(Move_kind::node_time_marginal);
   // The sequences just outside the three branches do not depend on where `V` sits, so they are read
   // out once and shared by both evaluations and by the redraw.
   auto outside = read_incident_sequences(tree_, V);
-  auto log_F_old = calc_local_marginal_log_likelihood(tree_, V, old_t, outside, sampler);
-  auto log_F_new = calc_local_marginal_log_likelihood(tree_, V, new_t, outside, sampler);
+  auto log_F_old = calc_local_marginal_log_likelihood(tree_, V, old_t, outside, sampler, rho_);
+  auto log_F_new = calc_local_marginal_log_likelihood(tree_, V, new_t, outside, sampler, rho_);
   if (not std::isfinite(log_F_old) || not std::isfinite(log_F_new)) { return; }
 
   auto delta_log_prior =
@@ -806,7 +862,7 @@ auto Subrun::node_time_marginal_move() -> void {
   // contribution to log G is recomputed explicitly before and after.
   auto branch_log_G = [this](Node_index X) {
     return calc_branch_log_G(tree_.at_parent_of(X).t, tree_.at(X).t, lambda_i_[X], *evo_,
-                             tree_.at(X).mutations);
+                             tree_.at(X).mutations, rho_of(rho_, X));
   };
   auto before = 0.0;
   if (V != tree_.root) { before += branch_log_G(V); }
@@ -817,11 +873,11 @@ auto Subrun::node_time_marginal_move() -> void {
 
   coalescent_prior_part_->coalescence_displaced(old_t, new_t);
   tree_.at(V).t = new_t;
-  auto refresh = gibbs_refresh_node_histories(tree_, V, outside, sampler, bitgen_);
+  auto refresh = gibbs_refresh_node_histories(tree_, V, outside, sampler, bitgen_, rho_);
 
   // `lambda_i` at `V` follows the new sequence there; at the children it is unchanged in exact
   // arithmetic, and is recomputed from `V` so that it stays exactly consistent.
-  auto lambda_above_V = (V == tree_.root) ? ref_cum_Q_l_->back() : lambda_i_[tree_.at(V).parent];
+  auto lambda_above_V = (V == tree_.root) ? Rate_view{*ref_cum_Q_l_}.total() : lambda_i_[tree_.at(V).parent];
   lambda_i_[V] = lambda_above_V + calc_delta_lambda_across_branch(
       *evo_, tree_.ref_sequence, *ref_cum_Q_l_, tree_.at(V).mutations, tree_.at(V).missations);
   for (const auto& child : tree_.at(V).children) {
@@ -999,8 +1055,9 @@ auto Subrun::ratio_move_with(Node_index v, double u, double log_uniform) -> Rati
       muts.push_back(m2);
     }
     log_jac += static_cast<double>(std::ssize(node.mutations)) * (std::log(L2) - std::log(L));
-    delta_log_G += calc_branch_log_G(t_p2, t_c2, lambda_i_[c], *evo_, muts)
-        - calc_branch_log_G(t_p, t_c, lambda_i_[c], *evo_, node.mutations);
+    auto rho_c = rho_of(rho_, c);
+    delta_log_G += calc_branch_log_G(t_p2, t_c2, lambda_i_[c], *evo_, muts, rho_c)
+        - calc_branch_log_G(t_p, t_c, lambda_i_[c], *evo_, node.mutations, rho_c);
   }
 
   // Coalescent prior: the moved coalescences are displaced one after the other

@@ -1,8 +1,11 @@
 #ifndef DELPHY_TREE_EDITING_H
 #define DELPHY_TREE_EDITING_H
 
+#include <span>
+
 #include "evo_model.h"
 #include "phylo_tree.h"
+#include "reference_rates.h"
 #include "phylo_tree_calc.h"
 #include "site_deltas.h"
 
@@ -19,8 +22,9 @@ struct Tree_editing_session {
       Node_index X,
       const Global_evo_model& evo,
       Node_vector<double>& lambda_i,
-      const std::vector<double>& ref_cum_Q_l,
-      Node_vector<int>& num_sites_missing_at_every_node);
+      Rate_view ref_cum_Q_l,
+      Node_vector<int>& num_sites_missing_at_every_node,
+      std::span<double> rho = {});
 
   bool ongoing;
   
@@ -28,8 +32,19 @@ struct Tree_editing_session {
   Node_index X;
   const Global_evo_model* evo;
   Node_vector<double>* lambda_i;
-  const std::vector<double>* ref_cum_Q_l;
+  Rate_view ref_cum_Q_l;
   Node_vector<int>* num_sites_missing_at_every_node;
+
+  // Under a relaxed clock each branch carries its own rate multiplier (protocol M20).  Sliding P along the G-S
+  // line hands a stretch of time from one of those branches to the other, so the genetic density of every site
+  // over that stretch is recomputed at the other branch's rate: unlike under a strict clock, the editing session
+  // is no longer density-neutral.  `delta_log_G_rate` accumulates that change, and the caller must add it to
+  // log G and to the Metropolis-Hastings ratio of the move.  It stays zero under a strict clock.
+  // A hop hands a whole branch from one node to the other, so the two nodes exchange their multipliers and the
+  // branch keeps the rate it had: the state is permuted, the density is unchanged, and the prior, being
+  // exchangeable over branches, is unchanged too.  `rho` is therefore written to, not only read.
+  std::span<double> rho;
+  double delta_log_G_rate = 0.0;
 
   Site_deltas deltas_nexus_to_X;
 

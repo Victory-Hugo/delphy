@@ -63,7 +63,7 @@ A joint root-history update A followed by a single-branch time redistribution B 
 preserve the cell target when both are valid. The adjoint uses BA. The outer exact
 correction requires a reversible local batch to cancel the cell density.
 
-The script tools/py/mixing/root_flow.py uses two unit branches, equal endpoint bases A,
+The script tests/reference/root_flow.py uses two unit branches, equal endpoint bases A,
 and a return pair A-C-A on one branch in each state, changing sides between the states.
 Choose a reversible rate matrix with exit(A) - exit(C) = 1. For example take equal base
 frequencies and symmetric off-diagonal rates of 1 except A-G and G-A at 2. With separation
@@ -81,7 +81,7 @@ after A. At a fixed partition boundary only the within-branch time step runs.
 
 Run the GoogleTest filter `Kernel_balance.*:Deterministic_hash*`. The optional environment
 variable DELPHY_TEST_SITE_TRACE names a new TSV for the conditional count test. Run
-`python -B tools/py/mixing/conditional_counts.py NEW --trace TRACE` to compare it with
+`python -B tests/reference/conditional_counts.py NEW --trace TRACE` to compare it with
 independent pruning. A block upper triangular exponential computes Taylor coefficients
 of exp((diag(Q)+z offdiag(Q))t) about z=1. Missing subtrees contribute one and no count.
 For the observation mass Z, the count mean is (log Z)' and variance is (log Z)'' plus

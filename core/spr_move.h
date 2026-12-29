@@ -1,8 +1,10 @@
 #ifndef DELPHY_SPR_MOVE_H_
 #define DELPHY_SPR_MOVE_H_
 
+#include "branch_rates.h"
 #include "evo_model.h"
 #include "phylo_tree.h"
+#include "reference_rates.h"
 #include "phylo_tree_calc.h"
 #include "site_deltas.h"
 
@@ -65,11 +67,17 @@ struct Spr_graft {
   // branch_info[i].partial_lambda_at_X is the contribution to the overall mutation rate lambda at X
   // from the hot sites in path `A = phi_{i+1} -> ... -> X`.  Similarly, branch_info[i].partial_lambda_at_A
   // is the analogous contribution from those same host sites to the lambda at A = phi_{i+1}.
+  // Under a relaxed clock the path crosses branches at different rates, so `T_to_X` alone no longer describes it:
+  // `segments` lists the branches it crosses, from X backwards, each with its duration and rate multiplier, and the
+  // densities and proposals use its effective time (protocol M20, section 5).  It is left empty under a strict
+  // clock, where every calculation then runs exactly as it did before.
   struct Branch_info {
     Node_index A;
     Node_index B;
     bool is_open;  // open := start state is unconstrained
     double T_to_X;
+    Rate_segments segments;
+    double path_end_t = 0.0;  // the real time at the end of the path, which `segments` measures backwards from
     double partial_lambda_at_A;
     double partial_lambda_at_X;
     Scratch_interval_set warm_sites;
@@ -90,18 +98,22 @@ struct Spr_move {
       bool can_change_root,
       const Global_evo_model& evo,
       Node_vector<double>& lambda_i,
-      const std::vector<double>& ref_cum_Q_l,
-      Node_vector<int>& num_sites_missing_at_every_node)
+      Rate_view ref_cum_Q_l,
+      Node_vector<int>& num_sites_missing_at_every_node,
+      std::span<double> rho = {})
       : tree{&tree},
         mu_proposal{mu_proposal},
         can_change_root{can_change_root},
         evo{&evo},
         lambda_i{&lambda_i},
-        ref_cum_Q_l{&ref_cum_Q_l},
-        num_sites_missing_at_every_node{&num_sites_missing_at_every_node} {}
+        ref_cum_Q_l{ref_cum_Q_l},
+        num_sites_missing_at_every_node{&num_sites_missing_at_every_node},
+        rho{rho} {}
 
   auto analyze_graft(Node_index X) const -> Spr_graft;
-  auto move(Node_index X, Node_index SS, double new_t_P) -> void;
+  // Returns the change in log G caused by branches changing which stretch of time they own: always zero under a
+  // strict clock, and under a relaxed one a term the caller must add to log G and to the acceptance ratio
+  auto move(Node_index X, Node_index SS, double new_t_P) -> double;
   auto propose_new_graft(Node_index X, absl::BitGenRef bitgen) const -> Spr_graft;
   auto log_reverse_mutation_density(const Spr_graft& old_graft, const Spr_graft& candidate) const -> double;
   auto peel_graft(const Spr_graft& graft) -> void;
@@ -116,8 +128,9 @@ struct Spr_move {
   bool can_change_root;
   const Global_evo_model* evo;
   Node_vector<double>* lambda_i;
-  const std::vector<double>* ref_cum_Q_l;
+  Rate_view ref_cum_Q_l;
   Node_vector<int>* num_sites_missing_at_every_node;
+  std::span<double> rho;  // empty for a strict clock
 
   // Results
   Spr_graft graft_before;
@@ -126,6 +139,9 @@ struct Spr_move {
   double log_hastings_ratio;
 
  private:
+  auto path_time(const Spr_graft::Branch_info& info) const -> double;
+  auto map_history_to_real_time(const Spr_graft::Branch_info& info, Scratch_vector<Mutation>& history) const -> void;
+  auto log_rho_of_path_muts(const Spr_graft::Branch_info& info) const -> double;
   auto log_mutation_density(const Spr_graft& graft, double rate) const -> double;
   auto start_graft_analysis(Node_index X) const -> Spr_graft;
   auto propose_new_graft_mutations(Spr_graft& graft, absl::BitGenRef bitgen) const -> void;

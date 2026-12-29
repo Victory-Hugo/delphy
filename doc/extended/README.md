@@ -27,10 +27,14 @@ repository and are available from the author on request.
 | [threshold_partition.md](threshold_partition.md) | Several tree partition parts with the exact correction | `--v0-threshold-partition` |
 | [site_partitions.md](site_partitions.md) | Site partitions with relative rates | `--v0-site-partition-*` |
 | [substitution_models.md](substitution_models.md) | Reversible nucleotide models (JC69 to GTR), site-rate heterogeneity | `--v0-subst-*` |
+| [relaxed_clock.md](relaxed_clock.md) | Uncorrelated lognormal relaxed clock on a fixed topology (experimental) | `--v0-relaxed-clock*` |
 | [history_gibbs.md](history_gibbs.md) | Single-site mutational-history Gibbs updates | `--v0-history-gibbs*`, `--v0-site-history-refreshes` |
 | [global_scale_move.md](global_scale_move.md) | Joint time-scale move (experimental) | `--v0-global-scale-*` |
+| [long_range_regraft.md](long_range_regraft.md) | Long-range subtree regraft with integrated histories (experimental) | `--v0-long-range-regraft-*` |
+| [local_block_update.md](local_block_update.md) | Joint resolution and time update of a small block (experimental) | `--v0-local-block-*` |
 | [schedule.md](schedule.md) | Step schedule of the command line, timing and coalescent-error diagnostics | `--v0-batch-aligned-output`, `--v0-skip-redundant-repartition`, `--v0-report-timing`, `--v0-log-coal-exact-delta` |
 
 Release notes and a review summary: [RELEASE_NOTES_v0.1.0-alpha.1.md](RELEASE_NOTES_v0.1.0-alpha.1.md).
 
 Small worked inputs are under [examples/](examples/).  The command-line suites in `tests/cli/` use them.
+Mixing and timing comparisons of whole chains are described in [benchmarks/mixing](../../benchmarks/mixing/README.md).

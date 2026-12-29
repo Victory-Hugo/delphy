@@ -419,6 +419,22 @@ whole-site refreshes of the global step.  It counts the mutations of a part befo
 local move, which costs time, so it is for diagnostic runs; it changes no sampled value.  With
 `--v0-report-timing`, the time of the whole-site refreshes is its own stage of the global step.
 
+### When to turn the updates on: fast sites and multiple hits
+
+The existing history proposal adds a second change at a site only through a path redraw that must
+also be accepted for every other site of the path, so at sites with an expected one or more changes
+along the tree the chain gains multiple hits slowly.  A chain started from the parsimony history then
+stays in a region where the histories are too sparse and the branch lengths and node ages too short,
+and several chains started the same way agree with each other, so R-hat and ESS do not reveal it.
+Site-rate heterogeneity concentrates the changes on the fast sites and makes this much worse.  On an
+8-tip, 3000-site simulation with a fixed topology, clock rate and population size, where the fastest
+of four FreeRate classes runs at about 4.5 times the mean rate, four chains of 8e7 steps without these
+updates put the root age at 72.4-73.3 years against 84.3 from an independent sampler that sums over
+histories; with `--v0-history-gibbs --v0-site-history-refreshes 20` the same chains gave 83.6-84.5,
+and without site-rate heterogeneity the root age moved from 72.3 to 73.4 (reference 73.4).  `delphy`
+therefore prints a warning when continuous Gamma or FreeRate site rates are on without
+`--v0-history-gibbs`.  The defaults are unchanged, so existing runs reproduce exactly.
+
 ## 9. Independent tests
 
 `tests/ctmc_bridge_tests.cpp` checks the bridge against three references that share no code with it:

@@ -228,6 +228,17 @@ auto run_to_api_params(const Run& run) -> flatbuffers::DetachedBuffer {
     api_nu = fbb.CreateVector(run.nu());
   }
 
+  auto api_freerate_weights = flatbuffers::Offset<flatbuffers::Vector<double>>{};
+  auto api_freerate_rates = flatbuffers::Offset<flatbuffers::Vector<double>>{};
+  if (run.freerate()) {
+    api_freerate_weights = fbb.CreateVector(run.freerate()->w);
+    api_freerate_rates = fbb.CreateVector(run.freerate()->r);
+  }
+  auto api_branch_rates = flatbuffers::Offset<flatbuffers::Vector<double>>{};
+  if (run.relaxed_clock()) {
+    api_branch_rates = fbb.CreateVector(run.branch_rates());
+  }
+
   // Create the calibration config string before starting the Params object (can't nest object
   // creation in flatbuffers)
   auto api_site_partition_config = flatbuffers::Offset<flatbuffers::String>{};
@@ -280,6 +291,33 @@ auto run_to_api_params(const Run& run) -> flatbuffers::DetachedBuffer {
     }
     if (not flat.empty()) { api_stencil_cut_points = fbb.CreateVector(flat); }
     stencil_refresh_step = resume.stencil_refresh_step;
+  }
+
+  // Opt-in moves at batch boundaries (written only when on, so files of existing workflows are unchanged)
+  auto boundary_move = [&](int every, int count, uint64_t seed, const std::vector<std::array<int64_t, 4>>& grouped,
+                           const std::vector<std::string>& prng_states, const Run::Auto_tune& tune,
+                           double full_support = 0.0,
+                           double full_temperature = 36.0, bool cross_root = false,
+                           bool move_missing_boundaries = false, bool remap_calibrations = false) {
+    auto flat = std::vector<int64_t>{};
+    for (const auto& block : grouped) { flat.insert(flat.end(), block.begin(), block.end()); }
+    auto api_flat = fbb.CreateVector(flat);
+    auto api_states = fbb.CreateVectorOfStrings(prng_states);
+    return api::CreateBoundaryMove(fbb, every, count, seed, api_flat, api_states, full_support, full_temperature,
+                                   cross_root, move_missing_boundaries, remap_calibrations, tune.warmup_steps,
+                                   tune.frozen, tune.decided, tune.accepted);
+  };
+  auto api_long_range_regraft = flatbuffers::Offset<api::BoundaryMove>{};
+  if (const auto& lr = run.long_range_regraft_settings(); lr.every > 0) {
+    api_long_range_regraft = boundary_move(lr.every, lr.count, lr.seed, lr.grouped_constant_sites,
+                                           {run.long_range_regraft_stream_state()}, lr.auto_tune, lr.full_support,
+                                           lr.full_temperature, lr.cross_root, lr.move_missing_boundaries,
+                                           lr.remap_calibrations);
+  }
+  auto api_local_block = flatbuffers::Offset<api::BoundaryMove>{};
+  if (const auto& lb = run.local_block_settings(); lb.every > 0) {
+    api_local_block = boundary_move(lb.every, lb.count, lb.seed, lb.grouped_constant_sites,
+                                    run.local_block_stream_states(), lb.auto_tune);
   }
 
   auto pop_model_type = api::PopModel_NONE;
@@ -397,6 +435,11 @@ auto run_to_api_params(const Run& run) -> flatbuffers::DetachedBuffer {
     if (not api_stencil_cut_points.IsNull()) { params_builder.add_partition_stencil_cut_points(api_stencil_cut_points); }
     params_builder.add_partition_stencil_refresh_step(stencil_refresh_step);
   }
+  if (not api_long_range_regraft.IsNull()) { params_builder.add_long_range_regraft(api_long_range_regraft); }
+  if (not api_local_block.IsNull()) { params_builder.add_local_block(api_local_block); }
+  if (run.boundary_move_order() != Run::Boundary_move_order::lr_first) {
+    params_builder.add_boundary_move_order(static_cast<int32_t>(run.boundary_move_order()));
+  }
 
   params_builder.add_log_posterior(
       run.log_G() + run.log_coalescent_prior() + run.log_other_priors() + run.log_calibration_prior());
@@ -404,6 +447,18 @@ auto run_to_api_params(const Run& run) -> flatbuffers::DetachedBuffer {
   params_builder.add_log_coalescent_prior(run.log_coalescent_prior());
   params_builder.add_log_G(run.log_G());
   params_builder.add_total_branch_length(calc_T(run.tree()));
+
+  if (run.relaxed_clock()) {
+    params_builder.add_relaxed_clock_s(run.relaxed_clock()->s);
+    params_builder.add_relaxed_clock_s_prior_mean(run.relaxed_clock()->s_prior_mean);
+    params_builder.add_branch_rates(api_branch_rates);
+  }
+  if (run.freerate()) {
+    params_builder.add_freerate_weights(api_freerate_weights);
+    params_builder.add_freerate_rates(api_freerate_rates);
+    params_builder.add_freerate_weight_prior_concentration(run.freerate()->weight_prior_concentration);
+    params_builder.add_freerate_share_prior_concentration(run.freerate()->share_prior_concentration);
+  }
 
   if (run.mpox_hack_enabled()) {
     params_builder.add_mpox_hack_enabled(run.mpox_hack_enabled());
@@ -432,6 +487,8 @@ auto apply_api_params_to_run(const uint8_t* params_fb, Run& run) -> void {
   // The intensity-preserving time move is not saved: a restored run has it off
   run.set_global_warp_move_enabled(false);
   run.set_exact_coalescent_correction(false);
+  run.set_freerate(std::nullopt);
+  run.set_relaxed_clock(std::nullopt);
 
   run.set_step(api_params->step());
   run.set_local_moves_per_global_move(api_params->num_local_moves_per_global_move());
@@ -557,6 +614,39 @@ auto apply_api_params_to_run(const uint8_t* params_fb, Run& run) -> void {
   run.set_skygrid_tau_move_enabled(api_params->skygrid_tau_move_enabled());
   run.set_skygrid_low_gamma_barrier_enabled(api_params->skygrid_low_gamma_barrier_enabled());
 
+  // The relaxed clock.  Absent, as in every file written before these fields existed, means a strict clock.
+  if (api_params->branch_rates() != nullptr) {
+    auto model = Relaxed_clock_model{.s = api_params->relaxed_clock_s(),
+                                     .s_prior_mean = api_params->relaxed_clock_s_prior_mean()};
+    validate_relaxed_clock(model);
+    run.set_relaxed_clock(model);
+    auto rho = Node_vector<double>{};
+    rho.assign(api_params->branch_rates()->cbegin(), api_params->branch_rates()->cend());
+    run.set_branch_rates(std::move(rho));
+  }
+
+  // FreeRate site rates.  Absent, as in every file written before these fields existed, means none.  The category
+  // of every site is the index of its rate nu_l, restored above, among the category rates.
+  if (api_params->freerate_weights() != nullptr) {
+    auto model = Freerate_model{};
+    model.w.assign(api_params->freerate_weights()->cbegin(), api_params->freerate_weights()->cend());
+    if (api_params->freerate_rates() != nullptr) {
+      model.r.assign(api_params->freerate_rates()->cbegin(), api_params->freerate_rates()->cend());
+    } else {
+      model.r.clear();
+    }
+    model.weight_prior_concentration = api_params->freerate_weight_prior_concentration();
+    model.share_prior_concentration = api_params->freerate_share_prior_concentration();
+    validate_freerate(model);
+    for (auto nu_l : run.nu()) {
+      if (std::ranges::find(model.r, nu_l) == model.r.end()) {
+        throw std::invalid_argument(absl::StrFormat(
+            "The file has FreeRate site rates, but the site rate %.17g is none of the category rates", nu_l));
+      }
+    }
+    run.set_freerate(std::move(model));
+  }
+
   // Site partitions.  An absent or empty configuration means one partition covering every site, which is
   // what every file written before this field existed means.  The configuration is re-resolved against the
   // restored tree, which recomputes the weights from the tree; the rates are set afterwards and renormalized.
@@ -621,6 +711,60 @@ auto apply_api_params_to_run(const uint8_t* params_fb, Run& run) -> void {
   if (api_params->mpox_hack_enabled()) {
     run.set_mpox_mu(api_params->mpox_mu());
     run.set_mpox_mu_star(api_params->mpox_mu_star());
+  }
+
+  // Opt-in moves at batch boundaries: the settings (checked against the restored configuration, which must support
+  // them, e.g. threshold partitioning set by the caller with more than one part), then their streams' states
+  auto read_boundary_move = [](const api::BoundaryMove& m, auto& settings) {
+    settings.every = m.every();
+    settings.count = m.count();
+    settings.seed = m.seed();
+    settings.grouped_constant_sites.clear();
+    settings.auto_tune.warmup_steps = m.auto_tune_warmup_steps();
+    settings.auto_tune.frozen = m.auto_tune_frozen();
+    settings.auto_tune.decided = m.auto_tune_decided();
+    settings.auto_tune.accepted = m.auto_tune_accepted();
+    if (m.grouped_constant_sites() != nullptr) {
+      const auto& flat = *m.grouped_constant_sites();
+      if (flat.size() % 4 != 0) {
+        throw std::invalid_argument(absl::StrFormat(
+            "The file carries %d grouped constant site counts, not a multiple of 4", flat.size()));
+      }
+      for (auto i = flatbuffers::uoffset_t{0}; i != flat.size(); i += 4) {
+        settings.grouped_constant_sites.push_back({flat[i], flat[i + 1], flat[i + 2], flat[i + 3]});
+      }
+    }
+    auto states = std::vector<std::string>{};
+    if (m.prng_states() != nullptr) { for (const auto* state : *m.prng_states()) { states.push_back(state->str()); } }
+    return states;
+  };
+  if (const auto* m = api_params->long_range_regraft(); m != nullptr) {
+    auto settings = Run::Long_range_regraft_settings{};
+    auto states = read_boundary_move(*m, settings);
+    settings.full_support = m->full_support();
+    settings.full_temperature = m->full_temperature();
+    settings.cross_root = m->cross_root();
+    settings.move_missing_boundaries = m->move_missing_boundaries();
+    settings.remap_calibrations = m->remap_calibrations();
+    run.set_long_range_regraft_settings(settings);
+    if (std::ssize(states) != 1) {
+      throw std::invalid_argument(absl::StrFormat(
+          "The file carries %d random number stream states for the long-range regraft, not 1", std::ssize(states)));
+    }
+    run.set_long_range_regraft_stream_state(states[0]);
+  }
+  if (const auto* m = api_params->local_block(); m != nullptr) {
+    auto settings = Run::Local_block_settings{};
+    auto states = read_boundary_move(*m, settings);
+    run.set_local_block_settings(settings);
+    run.set_local_block_stream_states(states);
+  }
+  {
+    auto order = api_params->boundary_move_order();
+    if (order != 0 && order != 1) {
+      throw std::invalid_argument(absl::StrFormat("Unknown boundary move order %d", order));
+    }
+    run.set_boundary_move_order(static_cast<Run::Boundary_move_order>(order));
   }
 
   // Random number generators and partition stencils, last: the setters above discard the stencil pool

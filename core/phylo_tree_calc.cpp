@@ -173,16 +173,17 @@ auto calc_T_l_a(const Phylo_tree& tree) -> std::vector<Seq_vector<double>> {
   return T_l_a;
 }
 
-auto calc_Ttwiddle_l(const Phylo_tree& tree, const Global_evo_model& evo) -> std::vector<double> {
+auto calc_Ttwiddle_l(const Phylo_tree& tree, const Global_evo_model& evo, std::span<const double> rho)
+    -> std::vector<double> {
   // TTwiddle^(l) = sum_a q^(l)_a T^(l)_a, but it's more efficient to accumulate it directly
   
-  // First calculate total branch length below every node
+  // First calculate total branch length below every node, each branch weighted by its rate multiplier
   auto T_below_node = Node_vector<double>(std::ssize(tree), 0.0);
   for (const auto& node : post_order_traversal(tree)) {
     auto T = 0.0;
     if (tree.at(node).is_inner_node()) {
       for (const auto& child : tree.at(node).children) {
-        T += (tree.at(child).t - tree.at(node).t) + T_below_node[child];
+        T += rho_of(rho, child) * (tree.at(child).t - tree.at(node).t) + T_below_node[child];
       }
     }
     T_below_node[node] = T;
@@ -200,13 +201,14 @@ auto calc_Ttwiddle_l(const Phylo_tree& tree, const Global_evo_model& evo) -> std
   // from `from` to `to`
   for (const auto& node : index_order_traversal(tree)) {
     for (const auto& m : tree.at(node).mutations) {
-      auto T_below_mut = T_below_node[node] + (node == tree.root ? 0.0 : tree.at(node).t - m.t);
+      auto T_below_mut = T_below_node[node]
+          + (node == tree.root ? 0.0 : rho_of(rho, node) * (tree.at(node).t - m.t));
       Ttwiddle_l[m.site] -= evo.q_l_a(m.site, m.from) * T_below_mut;
       Ttwiddle_l[m.site] += evo.q_l_a(m.site, m.to) * T_below_mut;
     }
 
     auto T_below_miss = T_below_node[node] +
-        (node == tree.root ? 0.0 : tree.at(node).t - tree.at_parent_of(node).t);
+        (node == tree.root ? 0.0 : rho_of(rho, node) * (tree.at(node).t - tree.at_parent_of(node).t));
     for (const auto& [start, end] : tree.at(node).missations.intervals) {
       for (auto l = start; l != end; ++l) {
         Ttwiddle_l[l] -= evo.q_l_a(l, tree.ref_sequence[l]) * T_below_miss;
@@ -300,15 +302,17 @@ auto calc_ref_ntwiddle_beta_a(
 
 auto calc_Ttwiddle_beta_a(
     const Phylo_tree& tree,
-    const Global_evo_model& evo)
+    const Global_evo_model& evo,
+    std::span<const double> rho)
     -> Partition_vector<Seq_vector<double>> {
-  return calc_Ttwiddle_beta_a(tree, evo, calc_ref_ntwiddle_beta_a(tree.ref_sequence, evo));
+  return calc_Ttwiddle_beta_a(tree, evo, calc_ref_ntwiddle_beta_a(tree.ref_sequence, evo), rho);
 }
 
 auto calc_Ttwiddle_beta_a(
     const Phylo_tree& tree,
     const Global_evo_model& evo,
-    Partition_vector<Seq_vector<double>> ntwiddle_beta_a)
+    Partition_vector<Seq_vector<double>> ntwiddle_beta_a,
+    std::span<const double> rho)
     -> Partition_vector<Seq_vector<double>> {
   
   // TTwiddle^\beta_a = \sum_{l in beta} nu^(l) T^(l)_a
@@ -340,7 +344,8 @@ auto calc_Ttwiddle_beta_a(
 
       if (node != tree.root) {
         // Accumulate portion of TTwiddle^beta_a from the branch that ends in `node`
-        auto branch_length = (tree.at(node).t - tree.at(parent).t);
+        auto rho_node = rho_of(rho, node);
+        auto branch_length = rho_node * (tree.at(node).t - tree.at(parent).t);
         for (auto beta = Partition_index{0}; beta != evo.num_partitions(); ++beta) {
           for (auto a : k_all_real_seq_letters) {
             Ttwiddle_beta_a[beta][a] += ntwiddle_beta_a[beta][a] * branch_length;
@@ -350,8 +355,9 @@ auto calc_Ttwiddle_beta_a(
           // Remove contribution to Ttwiddle^beta_a from segment [t_P,m.t) when state is `m.to`
           // and replace it with the analogous contribution when state is `m.from`
           auto beta = evo.partition_for_site[m.site];
-          Ttwiddle_beta_a[beta][m.to] -= evo.nu_l[m.site] * (m.t - tree.at(parent).t);
-          Ttwiddle_beta_a[beta][m.from] += evo.nu_l[m.site] * (m.t - tree.at(parent).t);
+          auto segment = rho_node * (m.t - tree.at(parent).t);
+          Ttwiddle_beta_a[beta][m.to] -= evo.nu_l[m.site] * segment;
+          Ttwiddle_beta_a[beta][m.from] += evo.nu_l[m.site] * segment;
         }
       }
     }
@@ -428,9 +434,9 @@ auto calc_lambda_at_node(
     const Phylo_tree& tree,
     Node_index node,
     const Global_evo_model& evo,
-    const std::vector<double>& ref_cum_Q_l)
+    Rate_view ref_cum_Q_l)
     -> double {
-  auto result = ref_cum_Q_l.back();  // == lambda_for_ref_sequence
+  auto result = ref_cum_Q_l.total();  // == lambda_for_ref_sequence
   for (auto cur = node; cur != k_no_node; cur = tree.at(cur).parent) {
     result += calc_delta_lambda_across_branch(
         evo, tree.ref_sequence, ref_cum_Q_l, tree.at(cur).mutations, tree.at(cur).missations);
@@ -441,11 +447,11 @@ auto calc_lambda_at_node(
 auto calc_lambda_i(
     const Phylo_tree& tree,
     const Global_evo_model& evo,
-    const std::vector<double>& ref_cum_Q_l)
+    Rate_view ref_cum_Q_l)
     -> Node_vector<double> {
   
   auto result = Node_vector<double>(std::ssize(tree));
-  auto lambda_ref = ref_cum_Q_l.back();  // == lambda_for_ref_sequence
+  auto lambda_ref = ref_cum_Q_l.total();  // == lambda_for_ref_sequence
 
   for (const auto& node : pre_order_traversal(tree)) {
     auto lambda_parent = node == tree.root ? lambda_ref : result[tree.at(node).parent];
@@ -462,7 +468,7 @@ auto recalc_lambda_i_upstream(
     Node_index ancestor,
     const Global_evo_model& evo,
     Node_vector<double>& lambda_i,
-    const std::vector<double>& ref_cum_Q_l)
+    Rate_view ref_cum_Q_l)
     -> void {
   CHECK_NE(node, k_no_node);
   auto lambda_end = lambda_i[node];
@@ -526,18 +532,20 @@ auto calc_log_root_prior(
 
 auto calc_log_G_below_root(
     const Phylo_tree& tree,
-    const Global_evo_model& evo)
+    const Global_evo_model& evo,
+    std::span<const double> rho)
     -> double {
   
   return calc_log_G_below_root(tree, evo, calc_lambda_i(tree, evo, calc_cum_Q_l_for_sequence(tree.ref_sequence, evo)),
-                               calc_state_frequencies_per_partition_of(tree.ref_sequence, evo));
+                               calc_state_frequencies_per_partition_of(tree.ref_sequence, evo), rho);
 }
 
 auto calc_log_G_below_root(
     const Phylo_tree& tree,
     const Global_evo_model& evo,
     const Node_vector<double>& lambda_i,
-    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition)
+    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition,
+    std::span<const double> rho)
     -> double {
 
   if (estd::is_debug_enabled) {
@@ -557,7 +565,8 @@ auto calc_log_G_below_root(
   auto result = 0.0;
   for (const auto& node : index_order_traversal(tree)) {
     if (node != tree.root) {
-      result += calc_branch_log_G(tree, node, lambda_i[node], evo, state_frequencies_of_ref_sequence_per_partition);
+      result += calc_branch_log_G(tree, node, lambda_i[node], evo, state_frequencies_of_ref_sequence_per_partition,
+                                  rho_of(rho, node));
     }
   }
   return result;
@@ -568,13 +577,14 @@ auto calc_branch_log_G(
     Branch_index X,
     double lambda_X,
     const Global_evo_model& evo,
-    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition)
+    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition,
+    double rho_X)
     -> double {
 
   if (X == tree.root) {
     return calc_log_root_prior(tree, evo, state_frequencies_of_ref_sequence_per_partition);
   } else {
-    return calc_branch_log_G(tree.at_parent_of(X).t, tree.at(X).t, lambda_X, evo, tree.at(X).mutations);
+    return calc_branch_log_G(tree.at_parent_of(X).t, tree.at(X).t, lambda_X, evo, tree.at(X).mutations, rho_X);
   }
 }
 
@@ -584,13 +594,16 @@ auto calc_path_log_G(
     Node_index B,
     const Global_evo_model& evo,
     const Node_vector<double>& lambda_i,
-    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition)
+    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition,
+    std::span<const double> rho)
     -> double {
   DCHECK(descends_from(tree, B, A));
 
+  // The path crosses several branches, each with its own multiplier
   auto result = 0.0;
   for (auto cur = B; cur != A; cur = tree.at(cur).parent) {
-    result += calc_branch_log_G(tree, cur, lambda_i[cur], evo, state_frequencies_of_ref_sequence_per_partition);
+    result += calc_branch_log_G(tree, cur, lambda_i[cur], evo, state_frequencies_of_ref_sequence_per_partition,
+                                rho_of(rho, cur));
   }
   return result;
 }

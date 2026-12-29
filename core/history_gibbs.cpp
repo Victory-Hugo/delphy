@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -137,7 +138,8 @@ auto rewrite_branch_site_history(
     absl::BitGenRef bitgen,
     Branch_write_scratch& scratch,
     int& num_old_events,
-    int& num_new_events)
+    int& num_new_events,
+    double rho)
     -> double {
 
   auto t_P = tree.at_parent_of(X).t;
@@ -146,13 +148,13 @@ auto rewrite_branch_site_history(
 
   split_off_site_mutations(tree.at(X).mutations, l, scratch.old_site_muts);
   DCHECK(scratch.old_site_muts.empty() || scratch.old_site_muts.front().from == old_start_state);
-  auto old_log_G = calc_site_branch_log_G(t_P, t_X, old_start_state, evo, l, scratch.old_site_muts);
+  auto old_log_G = calc_site_branch_log_G(t_P, t_X, old_start_state, evo, l, scratch.old_site_muts, rho);
 
   scratch.events.clear();
-  sampler.sample_bridge(l, new_start_state, new_end_state, t_X - t_P, bitgen, scratch.events);
+  sampler.sample_bridge(l, new_start_state, new_end_state, t_X - t_P, bitgen, scratch.events, rho);
   merge_in_site_history(tree.at(X).mutations, l, t_P, new_start_state, scratch.events,
                         scratch.new_site_muts);
-  auto new_log_G = calc_site_branch_log_G(t_P, t_X, new_start_state, evo, l, scratch.new_site_muts);
+  auto new_log_G = calc_site_branch_log_G(t_P, t_X, new_start_state, evo, l, scratch.new_site_muts, rho);
 
   num_old_events = static_cast<int>(std::ssize(scratch.old_site_muts));
   num_new_events = static_cast<int>(std::ssize(scratch.new_site_muts));
@@ -161,7 +163,13 @@ auto rewrite_branch_site_history(
 
 }  // namespace
 
-Site_history_sampler::Site_history_sampler(const Global_evo_model& evo) : evo_{evo}, per_partition_{} {
+Site_history_sampler::Site_history_sampler(const Global_evo_model& evo)
+    : Site_history_sampler{std::make_shared<const Global_evo_model>(evo)} {}
+
+Site_history_sampler::Site_history_sampler(std::shared_ptr<const Global_evo_model> model)
+    : evo_{std::move(model)} {
+  if (not evo_) { throw std::invalid_argument("A history sampler needs a model snapshot"); }
+  const auto& evo = *evo_;
   per_partition_.reserve(evo.num_partitions());
   for (auto beta = Partition_index{0}; beta != evo.num_partitions(); ++beta) {
     per_partition_.emplace_back(evo.partition_evo_model[beta].q_ab);
@@ -169,12 +177,12 @@ Site_history_sampler::Site_history_sampler(const Global_evo_model& evo) : evo_{e
 }
 
 auto Site_history_sampler::rate_scale_of_site(Site_index l) const -> double {
-  return evo_.mu_l(l) * evo_.nu_l[l];
+  return evo_->mu_l(l) * evo_->nu_l[l];
 }
 
-auto Site_history_sampler::calc_transition_probs(Site_index l, double T) const -> Seq_matrix<double> {
-  const auto& sampler = per_partition_[evo_.partition_for_site[l]];
-  return sampler.calc_transition_probs(rate_scale_of_site(l) * T);
+auto Site_history_sampler::calc_transition_probs(Site_index l, double T, double rho) const -> Seq_matrix<double> {
+  const auto& sampler = per_partition_[evo_->partition_for_site[l]];
+  return sampler.calc_transition_probs(rho * rate_scale_of_site(l) * T);
 }
 
 auto Site_history_sampler::sample_bridge(
@@ -183,10 +191,11 @@ auto Site_history_sampler::sample_bridge(
     Real_seq_letter b,
     double T,
     absl::BitGenRef bitgen,
-    std::vector<Ctmc_bridge_event>& out)
+    std::vector<Ctmc_bridge_event>& out,
+    double rho)
     -> void {
-  auto& sampler = per_partition_[evo_.partition_for_site[l]];
-  sampler.sample(a, b, T, rate_scale_of_site(l), bitgen, out);
+  auto& sampler = per_partition_[evo_->partition_for_site[l]];
+  sampler.sample(a, b, T, rho * rate_scale_of_site(l), bitgen, out);
 }
 
 auto calc_site_branch_log_G(
@@ -195,10 +204,11 @@ auto calc_site_branch_log_G(
     Real_seq_letter start_state,
     const Global_evo_model& evo,
     Site_index l,
-    std::span<const Mutation> site_muts)
+    std::span<const Mutation> site_muts,
+    double rho)
     -> double {
 
-  auto rate = evo.mu_l(l) * evo.nu_l[l];
+  auto rate = rho * evo.mu_l(l) * evo.nu_l[l];
   auto result = 0.0;
   auto state = start_state;
   auto t_prev = t_P;
@@ -220,7 +230,8 @@ auto gibbs_resample_branch_site_history(
     Site_index l,
     Real_seq_letter state_at_parent,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    double rho)
     -> History_gibbs_result {
 
   static thread_local auto scratch = Branch_write_scratch{};
@@ -232,7 +243,7 @@ auto gibbs_resample_branch_site_history(
   auto state_at_X = calc_site_state_below_branch(tree, X, l, state_at_parent);
   result.delta_log_G = rewrite_branch_site_history(
       tree, X, l, state_at_parent, state_at_parent, state_at_X, sampler, bitgen, scratch,
-      result.num_old_events, result.num_new_events);
+      result.num_old_events, result.num_new_events, rho);
   result.performed = true;
   return result;
 }
@@ -243,7 +254,8 @@ auto gibbs_resample_node_site_state(
     Site_index l,
     Real_seq_letter state_at_parent,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho)
     -> History_gibbs_result {
 
   static thread_local auto scratch = Branch_write_scratch{};
@@ -273,7 +285,7 @@ auto gibbs_resample_node_site_state(
     const auto& pi_a = evo.partition_evo_model[evo.partition_for_site[l]].pi_a;
     for (auto s : k_all_real_seq_letters) { weight[s] = pi_a[s]; }
   } else {
-    auto p = sampler.calc_transition_probs(l, t_V - tree.at_parent_of(V).t);
+    auto p = sampler.calc_transition_probs(l, t_V - tree.at_parent_of(V).t, rho_of(rho, V));
     for (auto s : k_all_real_seq_letters) { weight[s] = p[state_at_parent][s]; }
   }
 
@@ -284,7 +296,7 @@ auto gibbs_resample_node_site_state(
     child_present[i] = not tree.at(C).missations.contains(l);
     if (not child_present[i]) { continue; }
     child_state[i] = calc_site_state_below_branch(tree, C, l, old_state_V);
-    auto p = sampler.calc_transition_probs(l, tree.at(C).t - t_V);
+    auto p = sampler.calc_transition_probs(l, tree.at(C).t - t_V, rho_of(rho, C));
     for (auto s : k_all_real_seq_letters) { weight[s] *= p[s][child_state[i]]; }
   }
 
@@ -308,7 +320,7 @@ auto gibbs_resample_node_site_state(
     auto num_new = 0;
     delta_log_G += rewrite_branch_site_history(
         tree, V, l, state_at_parent, state_at_parent, new_state_V, sampler, bitgen, scratch,
-        num_old, num_new);
+        num_old, num_new, rho_of(rho, V));
     result.num_old_events += num_old;
     result.num_new_events += num_new;
   }
@@ -326,7 +338,7 @@ auto gibbs_resample_node_site_state(
     auto num_new = 0;
     delta_log_G += rewrite_branch_site_history(
         tree, C, l, old_state_V, new_state_V, child_state[i], sampler, bitgen, scratch,
-        num_old, num_new);
+        num_old, num_new, rho_of(rho, C));
     result.num_old_events += num_old;
     result.num_new_events += num_new;
   }
@@ -343,7 +355,8 @@ auto gibbs_refresh_site_history(
     Phylo_tree& tree,
     Site_index l,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho)
     -> Site_refresh_result {
 
   static thread_local auto scratch = Branch_write_scratch{};
@@ -369,7 +382,8 @@ auto gibbs_refresh_site_history(
         missing[node] = 1;
       } else {
         old_state[node] = calc_site_state_below_branch(tree, node, l, old_state[parent]);
-        transition[node] = sampler.calc_transition_probs(l, tree.at(node).t - tree.at(parent).t);
+        transition[node] = sampler.calc_transition_probs(l, tree.at(node).t - tree.at(parent).t,
+                                                         rho_of(rho, node));
       }
     }
   }
@@ -436,7 +450,7 @@ auto gibbs_refresh_site_history(
       auto num_old = 0;
       auto num_new = 0;
       rewrite_branch_site_history(tree, C, l, old_state[node], new_state[node], new_state[C],
-                                  sampler, bitgen, scratch, num_old, num_new);
+                                  sampler, bitgen, scratch, num_old, num_new, rho_of(rho, C));
       result.num_old_events += num_old;
       result.num_new_events += num_new;
     }
@@ -450,7 +464,8 @@ auto plan_site_history_refresh(
     const Phylo_tree& tree,
     Site_index l,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho)
     -> Site_refresh_plan {
 
   static thread_local auto events = std::vector<Ctmc_bridge_event>{};
@@ -478,7 +493,8 @@ auto plan_site_history_refresh(
         missing[node] = 1;
       } else {
         old_state[node] = calc_site_state_below_branch(tree, node, l, old_state[parent]);
-        transition[node] = sampler.calc_transition_probs(l, tree.at(node).t - tree.at(parent).t);
+        transition[node] = sampler.calc_transition_probs(l, tree.at(node).t - tree.at(parent).t,
+                                                         rho_of(rho, node));
         for (const auto& m : tree.at(node).mutations) { if (m.site == l) { ++result.num_old_events; } }
       }
     }
@@ -546,10 +562,10 @@ auto plan_site_history_refresh(
       auto t_P = tree.at(node).t;
       auto t_C = tree.at(C).t;
       events.clear();
-      sampler.sample_bridge(l, new_state[node], new_state[C], t_C - t_P, bitgen, events);
+      sampler.sample_bridge(l, new_state[node], new_state[C], t_C - t_P, bitgen, events, rho_of(rho, C));
       site_muts.clear();
       for (const auto& m : tree.at(C).mutations) { if (m.site == l) { site_muts.push_back(m); } }
-      plan.delta_log_G -= calc_site_branch_log_G(t_P, t_C, old_state[node], evo, l, site_muts);
+      plan.delta_log_G -= calc_site_branch_log_G(t_P, t_C, old_state[node], evo, l, site_muts, rho_of(rho, C));
       site_muts.clear();
       auto state = new_state[node];
       for (const auto& e : events) {
@@ -557,7 +573,7 @@ auto plan_site_history_refresh(
         plan.mutations.emplace_back(C, site_muts.back());
         state = e.to;
       }
-      plan.delta_log_G += calc_site_branch_log_G(t_P, t_C, new_state[node], evo, l, site_muts);
+      plan.delta_log_G += calc_site_branch_log_G(t_P, t_C, new_state[node], evo, l, site_muts, rho_of(rho, C));
       result.num_new_events += static_cast<int>(std::ssize(events));
     }
   }
@@ -625,16 +641,17 @@ auto make_incident_transitions(
     double t_V,
     Site_index l,
     Site_history_sampler& sampler,
-    bool is_root)
+    bool is_root,
+    std::span<const double> rho)
     -> Incident_transitions {
 
   auto out = Incident_transitions{};
   if (not is_root) {
-    out.parent = sampler.calc_transition_probs(l, t_V - tree.at_parent_of(V).t);
+    out.parent = sampler.calc_transition_probs(l, t_V - tree.at_parent_of(V).t, rho_of(rho, V));
   }
   for (auto i = 0; i != 2; ++i) {
     auto C = tree.at(V).children[i];
-    out.child[i] = sampler.calc_transition_probs(l, tree.at(C).t - t_V);
+    out.child[i] = sampler.calc_transition_probs(l, tree.at(C).t - t_V, rho_of(rho, C));
   }
   return out;
 }
@@ -657,7 +674,8 @@ auto calc_local_marginal_log_likelihood(
     Node_index V,
     double t_V,
     const Incident_sequences& outside,
-    Site_history_sampler& sampler)
+    Site_history_sampler& sampler,
+    std::span<const double> rho)
     -> double {
 
   CHECK(tree.at(V).is_inner_node());
@@ -674,7 +692,7 @@ auto calc_local_marginal_log_likelihood(
     auto key = std::pair{evo.partition_for_site[l], evo.nu_l[l]};
     auto it = cache.find(key);
     if (it == cache.end()) {
-      it = cache.emplace(key, make_incident_transitions(tree, V, t_V, l, sampler, is_root)).first;
+      it = cache.emplace(key, make_incident_transitions(tree, V, t_V, l, sampler, is_root, rho)).first;
     }
     const auto& p = it->second;
 
@@ -705,7 +723,8 @@ auto gibbs_refresh_node_histories(
     Node_index V,
     const Incident_sequences& outside,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho)
     -> Node_refresh_result {
 
   static thread_local auto scratch = Branch_write_scratch{};
@@ -734,7 +753,7 @@ auto gibbs_refresh_node_histories(
     auto key = std::pair{evo.partition_for_site[l], evo.nu_l[l]};
     auto it = cache.find(key);
     if (it == cache.end()) {
-      it = cache.emplace(key, make_incident_transitions(tree, V, t_V, l, sampler, is_root)).first;
+      it = cache.emplace(key, make_incident_transitions(tree, V, t_V, l, sampler, is_root, rho)).first;
     }
     const auto& p = it->second;
 
@@ -771,7 +790,7 @@ auto gibbs_refresh_node_histories(
       // The branch was cleared, so there is no old history to score here; the whole of the three
       // branches' contribution is recomputed by the caller.
       rewrite_branch_site_history(tree, V, l, new_state, s_parent, new_state, sampler, bitgen,
-                                  scratch, num_old, num_new);
+                                  scratch, num_old, num_new, rho_of(rho, V));
       result.num_new_events += num_new;
     }
     for (auto i = 0; i != 2; ++i) {
@@ -783,7 +802,7 @@ auto gibbs_refresh_node_histories(
       auto num_old = 0;
       auto num_new = 0;
       rewrite_branch_site_history(tree, C, l, new_state, new_state, child_state[i], sampler, bitgen,
-                                 scratch, num_old, num_new);
+                                 scratch, num_old, num_new, rho_of(rho, C));
       result.num_new_events += num_new;
     }
   }

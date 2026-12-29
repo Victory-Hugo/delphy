@@ -37,6 +37,9 @@ struct ExpPopModelBuilder;
 struct SkygridPopModel;
 struct SkygridPopModelBuilder;
 
+struct BoundaryMove;
+struct BoundaryMoveBuilder;
+
 struct Params;
 struct ParamsBuilder;
 
@@ -656,6 +659,216 @@ inline ::flatbuffers::Offset<SkygridPopModel> CreateSkygridPopModelDirect(
       gamma_k__);
 }
 
+struct BoundaryMove FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef BoundaryMoveBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_EVERY = 4,
+    VT_COUNT = 6,
+    VT_SEED = 8,
+    VT_GROUPED_CONSTANT_SITES = 10,
+    VT_PRNG_STATES = 12,
+    VT_FULL_SUPPORT = 14,
+    VT_FULL_TEMPERATURE = 16,
+    VT_CROSS_ROOT = 18,
+    VT_MOVE_MISSING_BOUNDARIES = 20,
+    VT_REMAP_CALIBRATIONS = 22,
+    VT_AUTO_TUNE_WARMUP_STEPS = 24,
+    VT_AUTO_TUNE_FROZEN = 26,
+    VT_AUTO_TUNE_DECIDED = 28,
+    VT_AUTO_TUNE_ACCEPTED = 30
+  };
+  int32_t every() const {
+    return GetField<int32_t>(VT_EVERY, 0);
+  }
+  int32_t count() const {
+    return GetField<int32_t>(VT_COUNT, 0);
+  }
+  uint64_t seed() const {
+    return GetField<uint64_t>(VT_SEED, 0);
+  }
+  const ::flatbuffers::Vector<int64_t> *grouped_constant_sites() const {
+    return GetPointer<const ::flatbuffers::Vector<int64_t> *>(VT_GROUPED_CONSTANT_SITES);
+  }
+  const ::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>> *prng_states() const {
+    return GetPointer<const ::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>> *>(VT_PRNG_STATES);
+  }
+  double full_support() const {
+    return GetField<double>(VT_FULL_SUPPORT, 0.0);
+  }
+  double full_temperature() const {
+    return GetField<double>(VT_FULL_TEMPERATURE, 36.0);
+  }
+  bool cross_root() const {
+    return GetField<uint8_t>(VT_CROSS_ROOT, 0) != 0;
+  }
+  bool move_missing_boundaries() const {
+    return GetField<uint8_t>(VT_MOVE_MISSING_BOUNDARIES, 0) != 0;
+  }
+  bool remap_calibrations() const {
+    return GetField<uint8_t>(VT_REMAP_CALIBRATIONS, 0) != 0;
+  }
+  int64_t auto_tune_warmup_steps() const {
+    return GetField<int64_t>(VT_AUTO_TUNE_WARMUP_STEPS, 0);
+  }
+  bool auto_tune_frozen() const {
+    return GetField<uint8_t>(VT_AUTO_TUNE_FROZEN, 0) != 0;
+  }
+  int64_t auto_tune_decided() const {
+    return GetField<int64_t>(VT_AUTO_TUNE_DECIDED, 0);
+  }
+  int64_t auto_tune_accepted() const {
+    return GetField<int64_t>(VT_AUTO_TUNE_ACCEPTED, 0);
+  }
+  bool Verify(::flatbuffers::Verifier &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<int32_t>(verifier, VT_EVERY, 4) &&
+           VerifyField<int32_t>(verifier, VT_COUNT, 4) &&
+           VerifyField<uint64_t>(verifier, VT_SEED, 8) &&
+           VerifyOffset(verifier, VT_GROUPED_CONSTANT_SITES) &&
+           verifier.VerifyVector(grouped_constant_sites()) &&
+           VerifyOffset(verifier, VT_PRNG_STATES) &&
+           verifier.VerifyVector(prng_states()) &&
+           verifier.VerifyVectorOfStrings(prng_states()) &&
+           VerifyField<double>(verifier, VT_FULL_SUPPORT, 8) &&
+           VerifyField<double>(verifier, VT_FULL_TEMPERATURE, 8) &&
+           VerifyField<uint8_t>(verifier, VT_CROSS_ROOT, 1) &&
+           VerifyField<uint8_t>(verifier, VT_MOVE_MISSING_BOUNDARIES, 1) &&
+           VerifyField<uint8_t>(verifier, VT_REMAP_CALIBRATIONS, 1) &&
+           VerifyField<int64_t>(verifier, VT_AUTO_TUNE_WARMUP_STEPS, 8) &&
+           VerifyField<uint8_t>(verifier, VT_AUTO_TUNE_FROZEN, 1) &&
+           VerifyField<int64_t>(verifier, VT_AUTO_TUNE_DECIDED, 8) &&
+           VerifyField<int64_t>(verifier, VT_AUTO_TUNE_ACCEPTED, 8) &&
+           verifier.EndTable();
+  }
+};
+
+struct BoundaryMoveBuilder {
+  typedef BoundaryMove Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_every(int32_t every) {
+    fbb_.AddElement<int32_t>(BoundaryMove::VT_EVERY, every, 0);
+  }
+  void add_count(int32_t count) {
+    fbb_.AddElement<int32_t>(BoundaryMove::VT_COUNT, count, 0);
+  }
+  void add_seed(uint64_t seed) {
+    fbb_.AddElement<uint64_t>(BoundaryMove::VT_SEED, seed, 0);
+  }
+  void add_grouped_constant_sites(::flatbuffers::Offset<::flatbuffers::Vector<int64_t>> grouped_constant_sites) {
+    fbb_.AddOffset(BoundaryMove::VT_GROUPED_CONSTANT_SITES, grouped_constant_sites);
+  }
+  void add_prng_states(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>>> prng_states) {
+    fbb_.AddOffset(BoundaryMove::VT_PRNG_STATES, prng_states);
+  }
+  void add_full_support(double full_support) {
+    fbb_.AddElement<double>(BoundaryMove::VT_FULL_SUPPORT, full_support, 0.0);
+  }
+  void add_full_temperature(double full_temperature) {
+    fbb_.AddElement<double>(BoundaryMove::VT_FULL_TEMPERATURE, full_temperature, 36.0);
+  }
+  void add_cross_root(bool cross_root) {
+    fbb_.AddElement<uint8_t>(BoundaryMove::VT_CROSS_ROOT, static_cast<uint8_t>(cross_root), 0);
+  }
+  void add_move_missing_boundaries(bool move_missing_boundaries) {
+    fbb_.AddElement<uint8_t>(BoundaryMove::VT_MOVE_MISSING_BOUNDARIES, static_cast<uint8_t>(move_missing_boundaries), 0);
+  }
+  void add_remap_calibrations(bool remap_calibrations) {
+    fbb_.AddElement<uint8_t>(BoundaryMove::VT_REMAP_CALIBRATIONS, static_cast<uint8_t>(remap_calibrations), 0);
+  }
+  void add_auto_tune_warmup_steps(int64_t auto_tune_warmup_steps) {
+    fbb_.AddElement<int64_t>(BoundaryMove::VT_AUTO_TUNE_WARMUP_STEPS, auto_tune_warmup_steps, 0);
+  }
+  void add_auto_tune_frozen(bool auto_tune_frozen) {
+    fbb_.AddElement<uint8_t>(BoundaryMove::VT_AUTO_TUNE_FROZEN, static_cast<uint8_t>(auto_tune_frozen), 0);
+  }
+  void add_auto_tune_decided(int64_t auto_tune_decided) {
+    fbb_.AddElement<int64_t>(BoundaryMove::VT_AUTO_TUNE_DECIDED, auto_tune_decided, 0);
+  }
+  void add_auto_tune_accepted(int64_t auto_tune_accepted) {
+    fbb_.AddElement<int64_t>(BoundaryMove::VT_AUTO_TUNE_ACCEPTED, auto_tune_accepted, 0);
+  }
+  explicit BoundaryMoveBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<BoundaryMove> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<BoundaryMove>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<BoundaryMove> CreateBoundaryMove(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    int32_t every = 0,
+    int32_t count = 0,
+    uint64_t seed = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<int64_t>> grouped_constant_sites = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>>> prng_states = 0,
+    double full_support = 0.0,
+    double full_temperature = 36.0,
+    bool cross_root = false,
+    bool move_missing_boundaries = false,
+    bool remap_calibrations = false,
+    int64_t auto_tune_warmup_steps = 0,
+    bool auto_tune_frozen = false,
+    int64_t auto_tune_decided = 0,
+    int64_t auto_tune_accepted = 0) {
+  BoundaryMoveBuilder builder_(_fbb);
+  builder_.add_auto_tune_accepted(auto_tune_accepted);
+  builder_.add_auto_tune_decided(auto_tune_decided);
+  builder_.add_auto_tune_warmup_steps(auto_tune_warmup_steps);
+  builder_.add_full_temperature(full_temperature);
+  builder_.add_full_support(full_support);
+  builder_.add_seed(seed);
+  builder_.add_prng_states(prng_states);
+  builder_.add_grouped_constant_sites(grouped_constant_sites);
+  builder_.add_count(count);
+  builder_.add_every(every);
+  builder_.add_auto_tune_frozen(auto_tune_frozen);
+  builder_.add_remap_calibrations(remap_calibrations);
+  builder_.add_move_missing_boundaries(move_missing_boundaries);
+  builder_.add_cross_root(cross_root);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<BoundaryMove> CreateBoundaryMoveDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    int32_t every = 0,
+    int32_t count = 0,
+    uint64_t seed = 0,
+    const std::vector<int64_t> *grouped_constant_sites = nullptr,
+    const std::vector<::flatbuffers::Offset<::flatbuffers::String>> *prng_states = nullptr,
+    double full_support = 0.0,
+    double full_temperature = 36.0,
+    bool cross_root = false,
+    bool move_missing_boundaries = false,
+    bool remap_calibrations = false,
+    int64_t auto_tune_warmup_steps = 0,
+    bool auto_tune_frozen = false,
+    int64_t auto_tune_decided = 0,
+    int64_t auto_tune_accepted = 0) {
+  auto grouped_constant_sites__ = grouped_constant_sites ? _fbb.CreateVector<int64_t>(*grouped_constant_sites) : 0;
+  auto prng_states__ = prng_states ? _fbb.CreateVector<::flatbuffers::Offset<::flatbuffers::String>>(*prng_states) : 0;
+  return delphy::api::CreateBoundaryMove(
+      _fbb,
+      every,
+      count,
+      seed,
+      grouped_constant_sites__,
+      prng_states__,
+      full_support,
+      full_temperature,
+      cross_root,
+      move_missing_boundaries,
+      remap_calibrations,
+      auto_tune_warmup_steps,
+      auto_tune_frozen,
+      auto_tune_decided,
+      auto_tune_accepted);
+}
+
 struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   typedef ParamsBuilder Builder;
   enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
@@ -727,7 +940,17 @@ struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_SUBST_EXCHANGEABILITY_PRIOR = 134,
     VT_COAL_PRIOR_CELL_GROWTH = 136,
     VT_GLOBAL_SCALE_ANCHORS = 138,
-    VT_FAST_GLOBAL_STEP = 140
+    VT_FAST_GLOBAL_STEP = 140,
+    VT_LONG_RANGE_REGRAFT = 142,
+    VT_LOCAL_BLOCK = 144,
+    VT_BOUNDARY_MOVE_ORDER = 146,
+    VT_FREERATE_WEIGHTS = 148,
+    VT_FREERATE_RATES = 150,
+    VT_FREERATE_WEIGHT_PRIOR_CONCENTRATION = 152,
+    VT_FREERATE_SHARE_PRIOR_CONCENTRATION = 154,
+    VT_RELAXED_CLOCK_S = 156,
+    VT_RELAXED_CLOCK_S_PRIOR_MEAN = 158,
+    VT_BRANCH_RATES = 160
   };
   int64_t step() const {
     return GetField<int64_t>(VT_STEP, 0);
@@ -943,6 +1166,36 @@ struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   bool fast_global_step() const {
     return GetField<uint8_t>(VT_FAST_GLOBAL_STEP, 0) != 0;
   }
+  const delphy::api::BoundaryMove *long_range_regraft() const {
+    return GetPointer<const delphy::api::BoundaryMove *>(VT_LONG_RANGE_REGRAFT);
+  }
+  const delphy::api::BoundaryMove *local_block() const {
+    return GetPointer<const delphy::api::BoundaryMove *>(VT_LOCAL_BLOCK);
+  }
+  int32_t boundary_move_order() const {
+    return GetField<int32_t>(VT_BOUNDARY_MOVE_ORDER, 0);
+  }
+  const ::flatbuffers::Vector<double> *freerate_weights() const {
+    return GetPointer<const ::flatbuffers::Vector<double> *>(VT_FREERATE_WEIGHTS);
+  }
+  const ::flatbuffers::Vector<double> *freerate_rates() const {
+    return GetPointer<const ::flatbuffers::Vector<double> *>(VT_FREERATE_RATES);
+  }
+  double freerate_weight_prior_concentration() const {
+    return GetField<double>(VT_FREERATE_WEIGHT_PRIOR_CONCENTRATION, 1.0);
+  }
+  double freerate_share_prior_concentration() const {
+    return GetField<double>(VT_FREERATE_SHARE_PRIOR_CONCENTRATION, 1.0);
+  }
+  double relaxed_clock_s() const {
+    return GetField<double>(VT_RELAXED_CLOCK_S, 0.0);
+  }
+  double relaxed_clock_s_prior_mean() const {
+    return GetField<double>(VT_RELAXED_CLOCK_S_PRIOR_MEAN, 0.0);
+  }
+  const ::flatbuffers::Vector<double> *branch_rates() const {
+    return GetPointer<const ::flatbuffers::Vector<double> *>(VT_BRANCH_RATES);
+  }
   bool Verify(::flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<int64_t>(verifier, VT_STEP, 8) &&
@@ -1027,6 +1280,21 @@ struct Params FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<double>(verifier, VT_COAL_PRIOR_CELL_GROWTH, 8) &&
            VerifyField<int32_t>(verifier, VT_GLOBAL_SCALE_ANCHORS, 4) &&
            VerifyField<uint8_t>(verifier, VT_FAST_GLOBAL_STEP, 1) &&
+           VerifyOffset(verifier, VT_LONG_RANGE_REGRAFT) &&
+           verifier.VerifyTable(long_range_regraft()) &&
+           VerifyOffset(verifier, VT_LOCAL_BLOCK) &&
+           verifier.VerifyTable(local_block()) &&
+           VerifyField<int32_t>(verifier, VT_BOUNDARY_MOVE_ORDER, 4) &&
+           VerifyOffset(verifier, VT_FREERATE_WEIGHTS) &&
+           verifier.VerifyVector(freerate_weights()) &&
+           VerifyOffset(verifier, VT_FREERATE_RATES) &&
+           verifier.VerifyVector(freerate_rates()) &&
+           VerifyField<double>(verifier, VT_FREERATE_WEIGHT_PRIOR_CONCENTRATION, 8) &&
+           VerifyField<double>(verifier, VT_FREERATE_SHARE_PRIOR_CONCENTRATION, 8) &&
+           VerifyField<double>(verifier, VT_RELAXED_CLOCK_S, 8) &&
+           VerifyField<double>(verifier, VT_RELAXED_CLOCK_S_PRIOR_MEAN, 8) &&
+           VerifyOffset(verifier, VT_BRANCH_RATES) &&
+           verifier.VerifyVector(branch_rates()) &&
            verifier.EndTable();
   }
 };
@@ -1250,6 +1518,36 @@ struct ParamsBuilder {
   void add_fast_global_step(bool fast_global_step) {
     fbb_.AddElement<uint8_t>(Params::VT_FAST_GLOBAL_STEP, static_cast<uint8_t>(fast_global_step), 0);
   }
+  void add_long_range_regraft(::flatbuffers::Offset<delphy::api::BoundaryMove> long_range_regraft) {
+    fbb_.AddOffset(Params::VT_LONG_RANGE_REGRAFT, long_range_regraft);
+  }
+  void add_local_block(::flatbuffers::Offset<delphy::api::BoundaryMove> local_block) {
+    fbb_.AddOffset(Params::VT_LOCAL_BLOCK, local_block);
+  }
+  void add_boundary_move_order(int32_t boundary_move_order) {
+    fbb_.AddElement<int32_t>(Params::VT_BOUNDARY_MOVE_ORDER, boundary_move_order, 0);
+  }
+  void add_freerate_weights(::flatbuffers::Offset<::flatbuffers::Vector<double>> freerate_weights) {
+    fbb_.AddOffset(Params::VT_FREERATE_WEIGHTS, freerate_weights);
+  }
+  void add_freerate_rates(::flatbuffers::Offset<::flatbuffers::Vector<double>> freerate_rates) {
+    fbb_.AddOffset(Params::VT_FREERATE_RATES, freerate_rates);
+  }
+  void add_freerate_weight_prior_concentration(double freerate_weight_prior_concentration) {
+    fbb_.AddElement<double>(Params::VT_FREERATE_WEIGHT_PRIOR_CONCENTRATION, freerate_weight_prior_concentration, 1.0);
+  }
+  void add_freerate_share_prior_concentration(double freerate_share_prior_concentration) {
+    fbb_.AddElement<double>(Params::VT_FREERATE_SHARE_PRIOR_CONCENTRATION, freerate_share_prior_concentration, 1.0);
+  }
+  void add_relaxed_clock_s(double relaxed_clock_s) {
+    fbb_.AddElement<double>(Params::VT_RELAXED_CLOCK_S, relaxed_clock_s, 0.0);
+  }
+  void add_relaxed_clock_s_prior_mean(double relaxed_clock_s_prior_mean) {
+    fbb_.AddElement<double>(Params::VT_RELAXED_CLOCK_S_PRIOR_MEAN, relaxed_clock_s_prior_mean, 0.0);
+  }
+  void add_branch_rates(::flatbuffers::Offset<::flatbuffers::Vector<double>> branch_rates) {
+    fbb_.AddOffset(Params::VT_BRANCH_RATES, branch_rates);
+  }
   explicit ParamsBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -1331,8 +1629,22 @@ inline ::flatbuffers::Offset<Params> CreateParams(
     ::flatbuffers::Offset<::flatbuffers::Vector<double>> subst_exchangeability_prior = 0,
     double coal_prior_cell_growth = 1.0,
     int32_t global_scale_anchors = 0,
-    bool fast_global_step = false) {
+    bool fast_global_step = false,
+    ::flatbuffers::Offset<delphy::api::BoundaryMove> long_range_regraft = 0,
+    ::flatbuffers::Offset<delphy::api::BoundaryMove> local_block = 0,
+    int32_t boundary_move_order = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<double>> freerate_weights = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<double>> freerate_rates = 0,
+    double freerate_weight_prior_concentration = 1.0,
+    double freerate_share_prior_concentration = 1.0,
+    double relaxed_clock_s = 0.0,
+    double relaxed_clock_s_prior_mean = 0.0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<double>> branch_rates = 0) {
   ParamsBuilder builder_(_fbb);
+  builder_.add_relaxed_clock_s_prior_mean(relaxed_clock_s_prior_mean);
+  builder_.add_relaxed_clock_s(relaxed_clock_s);
+  builder_.add_freerate_share_prior_concentration(freerate_share_prior_concentration);
+  builder_.add_freerate_weight_prior_concentration(freerate_weight_prior_concentration);
   builder_.add_coal_prior_cell_growth(coal_prior_cell_growth);
   builder_.add_site_partition_rate_prior_concentration(site_partition_rate_prior_concentration);
   builder_.add_partition_stencil_refresh_step(partition_stencil_refresh_step);
@@ -1372,6 +1684,12 @@ inline ::flatbuffers::Offset<Params> CreateParams(
   builder_.add_mu(mu);
   builder_.add_num_local_moves_per_global_move(num_local_moves_per_global_move);
   builder_.add_step(step);
+  builder_.add_branch_rates(branch_rates);
+  builder_.add_freerate_rates(freerate_rates);
+  builder_.add_freerate_weights(freerate_weights);
+  builder_.add_boundary_move_order(boundary_move_order);
+  builder_.add_local_block(local_block);
+  builder_.add_long_range_regraft(long_range_regraft);
   builder_.add_global_scale_anchors(global_scale_anchors);
   builder_.add_subst_exchangeability_prior(subst_exchangeability_prior);
   builder_.add_subst_class_rates(subst_class_rates);
@@ -1475,7 +1793,17 @@ inline ::flatbuffers::Offset<Params> CreateParamsDirect(
     const std::vector<double> *subst_exchangeability_prior = nullptr,
     double coal_prior_cell_growth = 1.0,
     int32_t global_scale_anchors = 0,
-    bool fast_global_step = false) {
+    bool fast_global_step = false,
+    ::flatbuffers::Offset<delphy::api::BoundaryMove> long_range_regraft = 0,
+    ::flatbuffers::Offset<delphy::api::BoundaryMove> local_block = 0,
+    int32_t boundary_move_order = 0,
+    const std::vector<double> *freerate_weights = nullptr,
+    const std::vector<double> *freerate_rates = nullptr,
+    double freerate_weight_prior_concentration = 1.0,
+    double freerate_share_prior_concentration = 1.0,
+    double relaxed_clock_s = 0.0,
+    double relaxed_clock_s_prior_mean = 0.0,
+    const std::vector<double> *branch_rates = nullptr) {
   auto nu__ = nu ? _fbb.CreateVector<double>(*nu) : 0;
   auto calibration_config__ = calibration_config ? _fbb.CreateString(calibration_config) : 0;
   auto prng_state__ = prng_state ? _fbb.CreateString(prng_state) : 0;
@@ -1487,6 +1815,9 @@ inline ::flatbuffers::Offset<Params> CreateParamsDirect(
   auto subst_frequency_mode__ = subst_frequency_mode ? _fbb.CreateString(subst_frequency_mode) : 0;
   auto subst_class_rates__ = subst_class_rates ? _fbb.CreateVector<double>(*subst_class_rates) : 0;
   auto subst_exchangeability_prior__ = subst_exchangeability_prior ? _fbb.CreateVector<double>(*subst_exchangeability_prior) : 0;
+  auto freerate_weights__ = freerate_weights ? _fbb.CreateVector<double>(*freerate_weights) : 0;
+  auto freerate_rates__ = freerate_rates ? _fbb.CreateVector<double>(*freerate_rates) : 0;
+  auto branch_rates__ = branch_rates ? _fbb.CreateVector<double>(*branch_rates) : 0;
   return delphy::api::CreateParams(
       _fbb,
       step,
@@ -1557,7 +1888,17 @@ inline ::flatbuffers::Offset<Params> CreateParamsDirect(
       subst_exchangeability_prior__,
       coal_prior_cell_growth,
       global_scale_anchors,
-      fast_global_step);
+      fast_global_step,
+      long_range_regraft,
+      local_block,
+      boundary_move_order,
+      freerate_weights__,
+      freerate_rates__,
+      freerate_weight_prior_concentration,
+      freerate_share_prior_concentration,
+      relaxed_clock_s,
+      relaxed_clock_s_prior_mean,
+      branch_rates__);
 }
 
 inline bool VerifyPopModel(::flatbuffers::Verifier &verifier, const void *obj, PopModel type) {

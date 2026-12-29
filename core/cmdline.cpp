@@ -21,6 +21,7 @@
 #include "io.h"
 #include "phylo_tree.h"
 #include "phylo_tree_calc.h"
+#include "run_config.h"
 #include "sequence_utils.h"
 #include "spr_trace.h"
 #include "utree.h"
@@ -215,6 +216,20 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       ("n,dry-run", "Dry run: process inputs, generate BEAST XMLs (if needed) but don't proceed with run")
       ;
 
+  options.add_options("Run configuration: the options of a run grouped by model component (see doc/extended/run_config.md)")
+      ("v0-config",
+       "Read options from a run configuration file, as written by --v0-write-config.  An option given on the "
+       "command line as well replaces the value in the file.",
+       cxxopts::value<std::string>())
+      ("v0-print-config",
+       "Print the run configuration (the options given, grouped by model component, and the state they resolved "
+       "to) to standard output before the run starts.  Combine with --dry-run to stop there.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-write-config",
+       "Write the run configuration to this file before the run starts.",
+       cxxopts::value<std::string>())
+      ;
+
   options.add_options("Version-0 options: unstable, temporary syntax for specifying Delphy's behaviour")
       ("v0-threads", "Number of threads to use (default: use all cores)",
        cxxopts::value<int>())
@@ -282,6 +297,35 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        cxxopts::value<std::string>())
       ("v0-delphy-snapshot-every", "Steps between run snapshots in .dphy run file (default: steps / 100)",
        cxxopts::value<int64_t>())
+      ("v0-site-rate-model",
+       "Site-rate model: 'gamma' (continuous Gamma rates, the same as --v0-site-rate-heterogeneity) or 'freerate' "
+       "(K categories with estimated weights and rates, see doc/extended/freerate.md).  Without this option and "
+       "without --v0-site-rate-heterogeneity every site has relative rate 1.",
+       cxxopts::value<std::string>())
+      ("v0-freerate-categories",
+       "[site-rate-model == freerate] Number of FreeRate categories K (2 to 255).",
+       cxxopts::value<int>())
+      ("v0-freerate-weight-prior-concentration",
+       "[site-rate-model == freerate] Concentration a of the symmetric Dirichlet prior on the category weights.",
+       cxxopts::value<double>()->default_value("1.0"))
+      ("v0-freerate-share-prior-concentration",
+       "[site-rate-model == freerate] Concentration b of the symmetric Dirichlet prior on the rate shares "
+       "x_k = w_k r_k.",
+       cxxopts::value<double>()->default_value("1.0"))
+      ("v0-relaxed-clock",
+       "Enable the uncorrelated lognormal relaxed clock: every branch carries its own rate multiplier rho_b, with "
+       "log rho_b ~ Normal(-s^2/2, s) so that E[rho_b] = 1 (see doc/extended/relaxed_clock.md).  Needs "
+       "--v0-fix-topology and --v0-history-gibbs; experimental.",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-relaxed-clock-initial-dispersion",
+       "[relaxed-clock] Initial (or fixed) value of the dispersion s, the standard deviation of log rho_b.",
+       cxxopts::value<double>()->default_value("0.3"))
+      ("v0-relaxed-clock-s-prior-mean",
+       "[relaxed-clock] Mean of the exponential prior on the dispersion s.",
+       cxxopts::value<double>()->default_value("0.5"))
+      ("v0-relaxed-clock-fix-dispersion",
+       "[relaxed-clock] Keep the dispersion s at its initial value instead of sampling it.",
+       cxxopts::value<bool>()->default_value("false"))
       ("v0-site-rate-heterogeneity", "Enable site rate heterogeneity",
        cxxopts::value<bool>()->default_value("false"))
       ("v0-fix-mutation-rate", "Fix mutation rate",
@@ -367,9 +411,10 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "[Experimental] After every this many batches of local moves (see --v0-local-moves-per-node-per-global-move), "
        "make --v0-long-range-regraft-count long-range regraft proposals: a subtree is moved to a branch anywhere in "
        "the tree, with the histories of the affected branches integrated out, and the move is accepted or rejected "
-       "against the full posterior.  The sampled distribution is unchanged.  Needs --v0-threads 1, "
-       "--v0-exact-coalescent-correction, a staircase Skygrid population model, one site partition, no site rate "
-       "heterogeneity and a free topology.  0 (the default) turns it off.",
+       "against the full posterior.  The sampled distribution is unchanged.  Needs "
+       "--v0-exact-coalescent-correction, a free topology, deterministic tip dates and, with more than one thread, "
+       "--v0-threshold-partition.  Works with every population model, site partitions and site rate "
+       "heterogeneity; not with --v0-mpox-hack.  0 (the default) turns it off.",
        cxxopts::value<int>()->default_value("0"))
       ("v0-long-range-regraft-count",
        "[Experimental] Number of long-range regraft proposals each time (see --v0-long-range-regraft-every)",
@@ -378,6 +423,60 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "[Experimental] Seed of the random number stream of the long-range regraft, which is separate from the stream "
        "of the other moves (default: derived from --v0-seed)",
        cxxopts::value<uint64_t>())
+      ("v0-long-range-regraft-full-support",
+       "[Experimental] Share of long-range regraft proposals whose target branch is drawn from every candidate branch "
+       "(weighted by exp(-score / --v0-long-range-regraft-full-temperature)) instead of the shortlist of the 32 "
+       "best.  The proposal density is the mixture of both rules in both directions, so a subtree whose current "
+       "branch is outside the shortlist can still move.  0 (the default) keeps the shortlist alone.",
+       cxxopts::value<double>()->default_value("0"))
+      ("v0-long-range-regraft-full-temperature",
+       "[Experimental] Temperature of the full-support target weights, in units of the shortlist score (9 per "
+       "differing column); larger is flatter (see --v0-long-range-regraft-full-support)",
+       cxxopts::value<double>()->default_value("36"))
+      ("v0-long-range-regraft-cross-root",
+       "[Experimental] Let the long-range regraft change the root: a child of the root may be moved (the root is "
+       "removed and the sibling becomes the root) and the branch above the root is a target (the moved subtree's "
+       "new parent becomes the root, with its time drawn on an unbounded range).  Off by default.")
+      ("v0-long-range-regraft-move-missing-boundaries",
+       "[Experimental] Let the long-range regraft change which ancestors are missing at a site: where the moved "
+       "subtree is the only observed descendant of the old junction's ancestors, or where the new junction's "
+       "ancestors are missing, those ancestors become missing or observed, with their states and histories "
+       "integrated out (otherwise such moves are refused).  Off by default.")
+      ("v0-long-range-regraft-remap-calibrations",
+       "[Experimental] Let the long-range regraft change a calibrated node or its age: the calibration targets of "
+       "every candidate tree are found again from their sample sets and the change of the calibration densities "
+       "enters the acceptance ratio (otherwise such moves are refused).  Candidates that break a required "
+       "monophyly or a hard bound are refused.  Off by default.")
+      ("v0-local-block-every",
+       "[Experimental] After every this many batches of local moves (see --v0-local-moves-per-node-per-global-move), "
+       "make --v0-local-block-count local block proposals: the resolution of the three subtrees around an internal "
+       "node and that node's time are changed together, with the histories of the branches of the block integrated "
+       "out, and the move is accepted or rejected against the full posterior.  Runs after any long-range regraft "
+       "due at the same boundary, or before it (see --v0-boundary-move-order).  The sampled distribution is unchanged.  Needs --v0-exact-coalescent-correction, "
+       "a free topology and, with more than one thread, --v0-threshold-partition.  Works with every population "
+       "model, site partitions, heterochronous tips and --v0-site-rate-heterogeneity; not with --v0-mpox-hack.  "
+       "0 (the default) turns it off.",
+       cxxopts::value<int>()->default_value("0"))
+      ("v0-local-block-count",
+       "[Experimental] Number of local block proposals each time (see --v0-local-block-every)",
+       cxxopts::value<int>()->default_value("1"))
+      ("v0-local-block-seed",
+       "[Experimental] Seed of the random number streams of the local block update, which are separate from the "
+       "streams of the other moves (default: derived from --v0-seed)",
+       cxxopts::value<uint64_t>())
+      ("v0-auto-tune-warmup-steps",
+       "[Experimental] Tune the number of proposals per batch boundary of the long-range regraft and of the local "
+       "block update during the first N steps: each count starts at its --v0-*-count, and at the first boundary at "
+       "or after step N becomes round(20 x its acceptance rate during the warm-up), clamped to [1, 16], and is then "
+       "frozen and reported.  Samples before that boundary are warm-up and should fall in the burn-in.  Needs "
+       "--v0-long-range-regraft-every or --v0-local-block-every.  0 (the default) turns it off.",
+       cxxopts::value<int64_t>()->default_value("0"))
+      ("v0-boundary-move-order",
+       "[Experimental] Order of the long-range regrafts and the local block updates when both are due after the same "
+       "batch: 'lr-first' (the default) or 'block-first' (the order of the research driver).  Each move leaves the "
+       "sampled distribution unchanged, so either order does.  Needs --v0-long-range-regraft-every or "
+       "--v0-local-block-every.",
+       cxxopts::value<std::string>()->default_value("lr-first"))
       ("v0-skip-fixed-tip-moves",
        "Leave the tip-date move out of the local move mix in every part of the tree whose tips all have a "
        "fixed sampling date (identical lower and upper date bound), where that move cannot change the "
@@ -583,6 +682,17 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
        "steps, so they are always accepted and nothing about them degrades with sequence length or divergence.  The "
        "sampled posterior is unchanged.  See doc/extended/history_gibbs.md.  Default: off.",
        cxxopts::value<bool>()->default_value("false"))
+      ("v0-count-rates", "Use reference base counts for eligible constant-site blocks (experimental).",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-split-model", "Reuse unchanged site arrays in global model snapshots (experimental).",
+       cxxopts::value<bool>()->default_value("false"))
+      ("v0-history-storage", "Experimental history model storage (copy, shared or cached).",
+       cxxopts::value<std::string>()->default_value("copy"))
+      ("v0-history-profile", "History sampler diagnostics (off, counts or full).",
+       cxxopts::value<std::string>()->default_value("off"))
+      ("v0-history-gibbs-mode",
+       "Experimental history scan: off (original), lazy, mix-c1 or mix-both. Mixed scans use 25% blocks.",
+       cxxopts::value<std::string>()->default_value("off"))
       ("v0-history-gibbs-weight",
        "[--v0-history-gibbs] Weight of the history Gibbs updates in the local move mix, split evenly between the "
        "branch-history update and the node-state update.  For scale, the existing weights are 7.5 for each node-time "
@@ -917,7 +1027,18 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       ;
 
   try {
-    auto opts = options.parse(argc, argv);
+    auto config_notes = std::vector<std::string>{};
+    auto expanded_args = std::vector<std::string>{argv, argv+argc};
+    try {
+      expanded_args = expand_config_args(expanded_args, &config_notes);
+    } catch (const Run_config_error& e) {
+      std::cerr << "ERROR: " << e.what() << "\n";
+      std::exit(EXIT_FAILURE);
+    }
+    for (const auto& note : config_notes) { std::cerr << "Run configuration: " << note << "\n"; }
+    auto expanded_argv = std::vector<const char*>{};
+    for (const auto& arg : expanded_args) { expanded_argv.push_back(arg.c_str()); }
+    auto opts = options.parse(static_cast<int>(std::ssize(expanded_argv)), expanded_argv.data());
 
     if (opts.count("version") || opts.count("help") || argc == 1) {
       std::cout << absl::StreamFormat("Delphy Version %s (build %d, commit %s)",
@@ -1025,7 +1146,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     auto human_mode = opts["v0-human-mode"].as<bool>();
     auto human_no_time_signal = false;
     auto human_observed_sites = 0;  // sites that are observed in at least one sample
-    auto human_constant_sites_appended = Seq_vector<Site_index>{0, 0, 0, 0};
+    auto human_constant_sites_appended_per_partition = std::vector<Seq_vector<Site_index>>{};
     if (not human_mode) {
       for (const auto* name : {"v0-human-reference-standard", "v0-human-expected-length", "v0-human-reference-fasta",
                                "v0-human-reference-id", "v0-human-metadata", "v0-human-uniform-sample-date",
@@ -1037,7 +1158,8 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                                "v0-global-scale-moves-per-global-move",
                                "v0-global-scale-batch", "v0-global-scale-sweeps",
                                "v0-global-scale-refit-skygrid", "v0-global-warp-move", "v0-global-warp-window",
-                               "v0-history-gibbs", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
+                               "v0-count-rates", "v0-split-model", "v0-history-storage",
+                               "v0-history-profile", "v0-history-gibbs", "v0-history-gibbs-mode", "v0-history-gibbs-weight", "v0-history-gibbs-sites",
                                "v0-site-history-refreshes", "v0-site-history-refresh-mode",
                                "v0-site-history-refresh-weights", "v0-site-history-refresh-uniform-fraction",
                                "v0-marginal-node-time-move",
@@ -1181,7 +1303,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
         }
         human_no_time_signal = result.audit.no_time_signal;
         human_observed_sites = result.audit.num_sites - result.audit.num_never_observed_sites;
-        human_constant_sites_appended = result.audit.num_constant_sites_appended;
+        human_constant_sites_appended_per_partition = result.audit.num_constant_sites_appended_per_partition;
         maple_file = std::move(result.maple);
       } catch (const Human_input_error& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
@@ -1555,6 +1677,55 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     }
 
     auto alpha_move_enabled = opts["v0-site-rate-heterogeneity"].as<bool>();
+    auto freerate_model = std::optional<Freerate_model>{};
+    if (opts.count("v0-site-rate-model") > 0) {
+      auto model_name = opts["v0-site-rate-model"].as<std::string>();
+      if (model_name == "gamma") {
+        alpha_move_enabled = true;
+      } else if (model_name == "freerate") {
+        if (alpha_move_enabled) {
+          std::cerr << "ERROR: --v0-site-rate-model freerate cannot be combined with --v0-site-rate-heterogeneity "
+                    << "(continuous Gamma rates); pick one site-rate model\n";
+          std::exit(EXIT_FAILURE);
+        }
+        if (opts["v0-mpox-hack"].as<bool>()) {
+          std::cerr << "ERROR: --v0-site-rate-model freerate is not supported with --v0-mpox-hack\n";
+          std::exit(EXIT_FAILURE);
+        }
+        if (opts.count("v0-freerate-categories") == 0) {
+          std::cerr << "ERROR: --v0-site-rate-model freerate needs --v0-freerate-categories K\n";
+          std::exit(EXIT_FAILURE);
+        }
+        auto K = opts["v0-freerate-categories"].as<int>();
+        if (K < 2 || K > 255) {
+          std::cerr << "ERROR: --v0-freerate-categories must be between 2 and 255, got " << K << "\n";
+          std::exit(EXIT_FAILURE);
+        }
+        try {
+          freerate_model = make_initial_freerate(K, opts["v0-freerate-weight-prior-concentration"].as<double>(),
+                                                 opts["v0-freerate-share-prior-concentration"].as<double>());
+        } catch (const std::invalid_argument& e) {
+          std::cerr << "ERROR: " << e.what() << "\n";
+          std::exit(EXIT_FAILURE);
+        }
+        std::cerr << absl::StreamFormat("Site rates: FreeRate with %d categories (Dirichlet(%g) on the weights, "
+                                        "Dirichlet(%g) on the rate shares)\n", K,
+                                        freerate_model->weight_prior_concentration,
+                                        freerate_model->share_prior_concentration);
+      } else {
+        std::cerr << "ERROR: --v0-site-rate-model must be 'gamma' or 'freerate', not '" << model_name << "'\n";
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    if (not freerate_model) {
+      for (const auto* name : {"v0-freerate-categories", "v0-freerate-weight-prior-concentration",
+                               "v0-freerate-share-prior-concentration"}) {
+        if (opts.count(name) > 0) {
+          std::cerr << "ERROR: --" << name << " is only valid together with --v0-site-rate-model freerate\n";
+          std::exit(EXIT_FAILURE);
+        }
+      }
+    }
 
     auto fix_mutation_rate = opts["v0-fix-mutation-rate"].as<bool>();
     auto init_mu = opts["v0-init-mutation-rate"].as<double>();
@@ -1660,6 +1831,24 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     }
     auto run = std::make_shared<Run>(*thread_pool, prng, seed, std::move(tree),
                                      init_coal_prior_t_step);
+    run->set_split_model(opts["v0-split-model"].as<bool>());
+    auto profile = opts["v0-history-profile"].as<std::string>();
+    if (profile == "counts") { run->set_history_profile(History_profile::counts); }
+    else if (profile == "full") { run->set_history_profile(History_profile::full); }
+    else if (profile != "off") {
+      std::cerr << "ERROR: --v0-history-profile requires off, counts or full\n";
+      std::exit(EXIT_FAILURE);
+    }
+    if (opts["v0-count-rates"].as<bool>()) {
+      auto tail = std::optional<Tail_counts>{};
+      if (std::ssize(human_constant_sites_appended_per_partition) == 1) {
+        auto& block = tail.emplace();
+        for (auto a : k_all_real_seq_letters) {
+          block[index_of(a)] = human_constant_sites_appended_per_partition.front()[a];
+        }
+      }
+      run->set_count_rates(true, tail);
+    }
     run->set_paranoid(opts["v0-paranoid"].as<bool>());
     {
       auto per_node = opts["v0-local-moves-per-node-per-global-move"].as<int>();
@@ -1721,6 +1910,7 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     run->set_topology_moves_enabled(not opts["v0-fix-topology"].as<bool>());
     run->set_mpox_hack_enabled(mpox_hack_enabled);
     run->set_alpha_move_enabled(alpha_move_enabled);
+    if (freerate_model) { run->set_freerate(std::move(freerate_model)); }
     run->set_mu_move_enabled(not fix_mutation_rate);
     run->set_mu(init_mu);
     run->set_mu_prior_alpha(mu_prior_alpha);
@@ -2710,8 +2900,24 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::exit(EXIT_FAILURE);
     }
 
+    auto storage = opts["v0-history-storage"].as<std::string>();
+    if (storage == "shared") { run->set_history_storage(History_storage::shared); }
+    else if (storage == "cached") { run->set_history_storage(History_storage::cached); }
+    else if (storage != "copy") {
+      std::cerr << "ERROR: --v0-history-storage requires copy, shared or cached\n";
+      std::exit(EXIT_FAILURE);
+    }
+    if (opts.count("v0-history-storage")) { std::cerr << "History storage " << storage << "\n"; }
     if (opts["v0-history-gibbs"].as<bool>()) {
       try {
+        auto mode = opts["v0-history-gibbs-mode"].as<std::string>();
+        if (mode == "lazy") { run->set_history_mode(History_mode::lazy); }
+        else if (mode == "mix-c1") { run->set_history_mode(History_mode::mix_c1); }
+        else if (mode == "mix-both") { run->set_history_mode(History_mode::mix_both); }
+        else if (mode != "off") { throw std::invalid_argument("Choose off, lazy, mix-c1 or mix-both"); }
+        if (mode != "off") {
+          std::cerr << "History scan " << mode << ", block probability " << (mode == "lazy" ? 0. : 0.25) << "\n";
+        }
         run->set_history_gibbs_weight(opts["v0-history-gibbs-weight"].as<double>());
         run->set_history_gibbs_sites_per_move(opts["v0-history-gibbs-sites"].as<int>());
       } catch (const std::invalid_argument& e) {
@@ -2722,9 +2928,18 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
                 << opts["v0-history-gibbs-weight"].as<double>() << ", "
                 << opts["v0-history-gibbs-sites"].as<int>() << " site(s) per update; experimental, see "
                 << "doc/extended/history_gibbs.md)\n";
+    } else if (opts.count("v0-history-gibbs-mode") > 0) {
+      std::cerr << "ERROR: --v0-history-gibbs-mode needs --v0-history-gibbs\n";
+      std::exit(EXIT_FAILURE);
     } else if (opts.count("v0-history-gibbs-weight") > 0 || opts.count("v0-history-gibbs-sites") > 0) {
       std::cerr << "ERROR: --v0-history-gibbs-weight and --v0-history-gibbs-sites need --v0-history-gibbs\n";
       std::exit(EXIT_FAILURE);
+    } else if (human_mode && (alpha_move_enabled || freerate_model.has_value())) {
+      std::cerr << "WARNING: site-rate heterogeneity is on without --v0-history-gibbs.  Fast sites can carry several "
+                << "changes along the tree, and the default history proposals add such multiple hits slowly: "
+                << "chains started from the parsimony history can agree with each other while their branch "
+                << "lengths and node ages are still too short.  Add --v0-history-gibbs and "
+                << "--v0-site-history-refreshes (see doc/extended/history_gibbs.md).\n";
     }
 
     if (opts.count("v0-site-history-refreshes") > 0) {
@@ -2802,7 +3017,16 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       lr.seed = opts.count("v0-long-range-regraft-seed") > 0
           ? opts["v0-long-range-regraft-seed"].as<uint64_t>()
           : (uint64_t{run->prng_seed()} << 32) ^ 0x4c52'5267'7261'6674ULL;
-      for (auto a : k_all_real_seq_letters) { lr.grouped_constant_sites[index_of(a)] = human_constant_sites_appended[a]; }
+      for (const auto& block : human_constant_sites_appended_per_partition) {
+        auto& counts = lr.grouped_constant_sites.emplace_back();
+        for (auto a : k_all_real_seq_letters) { counts[index_of(a)] = block[a]; }
+      }
+      lr.full_support = opts["v0-long-range-regraft-full-support"].as<double>();
+      lr.full_temperature = opts["v0-long-range-regraft-full-temperature"].as<double>();
+      lr.cross_root = opts.count("v0-long-range-regraft-cross-root") > 0;
+      lr.move_missing_boundaries = opts.count("v0-long-range-regraft-move-missing-boundaries") > 0;
+      lr.remap_calibrations = opts.count("v0-long-range-regraft-remap-calibrations") > 0;
+      lr.auto_tune.warmup_steps = opts["v0-auto-tune-warmup-steps"].as<int64_t>();
       try {
         run->set_long_range_regraft_settings(lr);
       } catch (const std::invalid_argument& e) {
@@ -2812,10 +3036,108 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
       std::cerr << absl::StreamFormat(
           "Long-range regraft: ON (%d proposal%s after every %d batch%s; experimental)\n",
           lr.count, lr.count == 1 ? "" : "s", lr.every, lr.every == 1 ? "" : "es");
-    } else if (opts.count("v0-long-range-regraft-seed") > 0 || opts["v0-long-range-regraft-count"].as<int>() != 1) {
-      std::cerr << "ERROR: --v0-long-range-regraft-count and --v0-long-range-regraft-seed need "
-                << "--v0-long-range-regraft-every\n";
+      if (lr.full_support > 0) {
+        std::cerr << absl::StreamFormat(
+            "Long-range regraft full support: %g of the targets from every branch, temperature %g\n",
+            lr.full_support, lr.full_temperature);
+      }
+      if (lr.cross_root) { std::cerr << "Long-range regraft across the root: ON\n"; }
+      if (lr.move_missing_boundaries) { std::cerr << "Long-range regraft moving missing-data boundaries: ON\n"; }
+      if (lr.remap_calibrations) { std::cerr << "Long-range regraft remapping calibrations: ON\n"; }
+    } else if (opts.count("v0-long-range-regraft-seed") > 0 || opts["v0-long-range-regraft-count"].as<int>() != 1 ||
+               opts["v0-long-range-regraft-full-support"].as<double>() != 0 ||
+               opts["v0-long-range-regraft-full-temperature"].as<double>() != 36 ||
+               opts.count("v0-long-range-regraft-cross-root") > 0 ||
+               opts.count("v0-long-range-regraft-move-missing-boundaries") > 0 ||
+               opts.count("v0-long-range-regraft-remap-calibrations") > 0) {
+      std::cerr << "ERROR: --v0-long-range-regraft-count, --v0-long-range-regraft-seed, "
+                << "--v0-long-range-regraft-full-*, --v0-long-range-regraft-cross-root, "
+                << "--v0-long-range-regraft-move-missing-boundaries and "
+                << "--v0-long-range-regraft-remap-calibrations need --v0-long-range-regraft-every\n";
       std::exit(EXIT_FAILURE);
+    }
+
+    if (opts["v0-local-block-every"].as<int>() != 0) {
+      auto lb = Run::Local_block_settings{};
+      lb.every = opts["v0-local-block-every"].as<int>();
+      lb.count = opts["v0-local-block-count"].as<int>();
+      lb.seed = opts.count("v0-local-block-seed") > 0
+          ? opts["v0-local-block-seed"].as<uint64_t>()
+          : (uint64_t{run->prng_seed()} << 32) ^ 0x4c6f'6342'6c6f'636bULL;
+      for (const auto& block : human_constant_sites_appended_per_partition) {
+        auto& counts = lb.grouped_constant_sites.emplace_back();
+        for (auto a : k_all_real_seq_letters) { counts[index_of(a)] = block[a]; }
+      }
+      lb.auto_tune.warmup_steps = opts["v0-auto-tune-warmup-steps"].as<int64_t>();
+      try {
+        run->set_local_block_settings(lb);
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-local-block-every: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << absl::StreamFormat(
+          "Local block update: ON (%d proposal%s after every %d batch%s; experimental)\n",
+          lb.count, lb.count == 1 ? "" : "s", lb.every, lb.every == 1 ? "" : "es");
+    } else if (opts.count("v0-local-block-seed") > 0 || opts["v0-local-block-count"].as<int>() != 1) {
+      std::cerr << "ERROR: --v0-local-block-count and --v0-local-block-seed need --v0-local-block-every\n";
+      std::exit(EXIT_FAILURE);
+    }
+
+    {
+      auto order = opts["v0-boundary-move-order"].as<std::string>();
+      if (order != "lr-first" && order != "block-first") {
+        std::cerr << "ERROR: --v0-boundary-move-order must be 'lr-first' or 'block-first', not '" << order << "'\n";
+        std::exit(EXIT_FAILURE);
+      }
+      auto lr_on = run->long_range_regraft_settings().every > 0;
+      auto block_on = run->local_block_settings().every > 0;
+      if (opts.count("v0-boundary-move-order") > 0 && not lr_on && not block_on) {
+        std::cerr << "ERROR: --v0-boundary-move-order needs --v0-long-range-regraft-every or --v0-local-block-every\n";
+        std::exit(EXIT_FAILURE);
+      }
+      run->set_boundary_move_order(order == "block-first" ? Run::Boundary_move_order::block_first
+                                                          : Run::Boundary_move_order::lr_first);
+      if ((lr_on && block_on) || opts.count("v0-boundary-move-order") > 0) {
+        std::cerr << "Boundary move order: " << order << " (when both are due after the same batch)\n";
+      }
+      auto warmup = opts["v0-auto-tune-warmup-steps"].as<int64_t>();
+      if (warmup < 0 || (warmup > 0 && not lr_on && not block_on)) {
+        std::cerr << "ERROR: --v0-auto-tune-warmup-steps should be 0 or a positive number of steps, and needs "
+                  << "--v0-long-range-regraft-every or --v0-local-block-every\n";
+        std::exit(EXIT_FAILURE);
+      }
+      if (warmup > 0) {
+        std::cerr << absl::StreamFormat(
+            "Warm-up tuning of the boundary move counts: ON (frozen at the first boundary at or after step %d)\n",
+            warmup);
+      }
+    }
+
+    // The relaxed clock, last of the move settings: every option it refuses has been read by now
+    if (opts["v0-relaxed-clock"].as<bool>()) {
+      auto model = Relaxed_clock_model{.s = opts["v0-relaxed-clock-initial-dispersion"].as<double>(),
+                                       .s_prior_mean = opts["v0-relaxed-clock-s-prior-mean"].as<double>()};
+      auto fix_s = opts["v0-relaxed-clock-fix-dispersion"].as<bool>();
+      try {
+        run->set_relaxed_clock(model);
+        run->set_relaxed_clock_dispersion_move_enabled(not fix_s);
+        run->check_relaxed_clock_supported();
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ERROR: --v0-relaxed-clock: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      std::cerr << absl::StreamFormat(
+          "Relaxed clock: ON (uncorrelated lognormal, dispersion %g%s, exponential prior with mean %g; "
+          "experimental, see doc/extended/relaxed_clock.md)\n",
+          model.s, fix_s ? " (fixed)" : "", model.s_prior_mean);
+    } else {
+      for (const auto* name : {"v0-relaxed-clock-initial-dispersion", "v0-relaxed-clock-s-prior-mean",
+                               "v0-relaxed-clock-fix-dispersion"}) {
+        if (opts.count(name) > 0) {
+          std::cerr << "ERROR: --" << name << " needs --v0-relaxed-clock\n";
+          std::exit(EXIT_FAILURE);
+        }
+      }
     }
 
     // Which version of BEAST to target for input XML and output log & trees files
@@ -2832,6 +3154,53 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
 
       // Very rough rule of thumb: 10 Delphy steps = 1 BEAST2 step
       export_beast_input(*run, beast_version, beast_xml_os, steps / 10, std::max(1L, log_every / 10), std::max(1L, tree_every / 10));
+    }
+
+    // Run configuration
+    if (opts["v0-print-config"].as<bool>() || opts.count("v0-write-config") > 0) {
+      auto registered = std::vector<Cli_option_description>{};
+      for (const auto& group : options.groups()) {
+        for (const auto& detail : options.group_help(group).options) {
+          registered.push_back({.option = detail.l.empty() ? detail.s : detail.l.front(),
+                                .help = detail.desc,
+                                .default_value = detail.has_default ? std::optional{detail.default_value}
+                                                                    : std::nullopt});
+        }
+      }
+      auto given = std::vector<std::pair<std::string, std::string>>{};
+      for (const auto& kv : opts.arguments()) { given.emplace_back(kv.key(), kv.value()); }
+      auto config = Run_config{};
+      try {
+        check_config_option_table(registered);
+        config.settings = make_config_settings(given);
+      } catch (const Run_config_error& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+      config.notes = config_notes;
+      for (auto& note : find_unmet_requirements(config.settings, registered)) {
+        config.notes.push_back(std::move(note));
+      }
+      if (opts.count("v0-seed") == 0) {
+        config.notes.push_back(absl::StrFormat(
+            "the seed was drawn at random; add 'seed = %d' to [schedule] to repeat this run", seed));
+      }
+      config.resolved = resolve_run_config(*run);
+      config.resolved.push_back({Config_section::schedule, "steps", absl::StrFormat("%d", steps), "MCMC steps"});
+      config.resolved.push_back({Config_section::schedule, "threads", absl::StrFormat("%d", threads), ""});
+      config.resolved.push_back({Config_section::schedule, "seed", absl::StrFormat("%d", seed), ""});
+      if (opts["v0-print-config"].as<bool>()) {
+        write_run_config(config, std::cout);
+      }
+      if (opts.count("v0-write-config") > 0) {
+        auto filename = opts["v0-write-config"].as<std::string>();
+        auto os = std::ofstream{filename};
+        if (not os) {
+          std::cerr << "ERROR: Could not write run configuration file '" << filename << "'\n";
+          std::exit(EXIT_FAILURE);
+        }
+        write_run_config(config, os);
+      }
     }
 
     // Dry run => stop here

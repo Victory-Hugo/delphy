@@ -182,6 +182,24 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
         run.global_scale_abs_log_scale_accepted(),
         total_nanos > 0 ? run.global_scale_abs_log_scale_accepted() / (secs(total_nanos) / 3600.0) : 0.0);
   }
+  const auto& lr = run.long_range_regraft_counts();
+  if (lr.proposed > 0) {
+    auto lr_stage = [&](const char* name, int64_t nanos) {
+      std::cerr << absl::StreamFormat("    %-26s %12.3f s (%6.2f%% of loop), %10.3f ms per proposal\n", name,
+                                      secs(nanos), pct(nanos, total_nanos), 1e3 * secs(nanos) / lr.proposed);
+    };
+    std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %10.3f ms per proposal\n",
+                                    "long-range regraft", secs(lr.nanos), pct(lr.nanos, total_nanos),
+                                    1e3 * secs(lr.nanos) / lr.proposed);
+    lr_stage("model setup", lr.model_nanos);
+    lr_stage("columns and distances", lr.stage_nanos[0]);
+    lr_stage("targets and time", lr.stage_nanos[1]);
+    lr_stage("Z and densities", lr.stage_nanos[2]);
+    lr_stage("candidate", lr.stage_nanos[3]);
+    lr_stage("calibrations, reverse X", lr.stage_nanos[4]);
+    lr_stage("commit: integrity check", lr.check_nanos);
+    lr_stage("commit: recompute", lr.recompute_nanos);
+  }
   std::cerr << absl::StreamFormat("  %-28s %12.3f s (%6.2f%% of loop), %d calls (overlaps the rows above)\n",
                                   "recompute derived quantities", secs(t.recalc_derived_nanos),
                                   pct(t.recalc_derived_nanos, total_nanos), t.recalc_derived_calls);
@@ -266,6 +284,38 @@ static auto print_timing_report(const Run& run, int64_t total_nanos, const char*
   }
 }
 
+static auto print_long_cost(const Run& run) -> void {
+  const auto& x = run.long_cost();
+  std::cerr << "Long cost step=" << run.step() << " split=" << run.split_model() << " count=" << run.count_rates()
+            << " layout_elements=" << x.layout_elements
+            << " rate_elements=" << x.rate_elements
+            << " model_ns=" << x.model_ns
+            << " temporary=" << x.temporary
+            << " shared_fill=" << x.shared_fill
+            << " fill_elements=" << x.fill_elements
+            << " fill_ns=" << x.fill_ns
+            << " repeat_fill=" << x.repeat_fill
+            << " table_hits=" << x.table_hits
+            << " cold=" << x.cold
+            << " ref_miss=" << x.ref_miss
+            << " layout_miss=" << x.layout_miss
+            << " rate_miss=" << x.rate_miss
+            << " model_miss=" << x.model_miss
+            << " ref_scan=" << x.ref_scan
+            << " weighted_scan=" << x.weighted_scan
+            << " ref_copy=" << x.ref_copy
+            << " lr_scan=" << x.lr_scan
+            << " lr_reuse=" << x.lr_reuse
+            << " indexed=" << x.indexed
+            << " fallback=" << x.fallback
+            << " head_scan=" << x.head_scan
+            << " tail_scan=" << x.tail_scan
+            << " index_ns=" << x.index_ns
+            << " stats_ns=" << x.stats_ns
+            << " lr_scan_ns=" << x.lr_scan_ns
+            << "\n";
+}
+
 auto cli_main_loop(Processed_cmd_line& c) -> int {
 
   auto parallelism = c.thread_pool->size();
@@ -310,6 +360,8 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     delphy_output->output_preamble(*c.run, c.delphy_snapshot_every);
   }
 
+  auto output_ns = int64_t{0};
+  auto profile = c.run->history_profile() != History_profile::off;
   auto mcmc_start = std::chrono::steady_clock::now();
   auto step_granularity = std::gcd(std::gcd(std::gcd(c.steps, c.log_every), c.tree_every), c.delphy_snapshot_every);
   // With batch-aligned output, the chain advances one whole batch at a time and each output is written at the first
@@ -336,6 +388,7 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
   auto next_tree = c.run->step();
   auto next_snapshot = c.run->step();
   while (true) {
+    auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto log_now = due(c.log_every, next_log);
     if (log_now) {
       print_stats_line(*c.run);
@@ -361,10 +414,47 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
       }
     }
 
+    if (profile) { output_ns += nanos_since(start); }
     if (c.run->step() >= c.steps) {
       break;
     } else {
       c.run->do_mcmc_steps(step_granularity);
+      if (c.run->history_profile() != History_profile::off && c.batch_aligned_output) {
+        const auto& h = c.run->history_cost();
+        const auto& t = c.run->timing();
+        print_long_cost(*c.run);
+        std::cerr << "History cost step=" << c.run->step()
+                  << " pushes=" << h.pushes
+                  << " parts=" << h.parts
+                  << " snapshots=" << h.snapshots
+                  << " overwrites=" << h.overwrites
+                  << " releases=" << h.releases
+                  << " calls=" << h.calls
+                  << " builds=" << h.builds
+                  << " copies=" << h.copies
+                  << " scans=" << h.scans
+                  << " elements=" << h.elements
+                  << " reused=" << h.reused
+                  << " build_ns=" << h.build_ns
+                  << " scan_ns=" << h.scan_ns
+                  << " global_scans=" << h.global_scans
+                  << " global_elements=" << h.global_elements
+                  << " global_scan_ns=" << h.global_scan_ns
+                  << " push_ns=" << t.push_global_params_nanos << " local_ns=" << t.local_moves_nanos
+                  << " repartition_ns=" << t.repartition_nanos << " global_ns=" << t.global_moves_nanos;
+        for (auto j : {0, 1, 2}) {
+          std::cerr << " first" << j << "=" << h.first[j] << " first_ns" << j << "=" << h.first_ns[j];
+        }
+        std::cerr << "\n";
+      }
+      if (c.run->history_mode() != History_mode::off && c.run->timing_enabled() && c.batch_aligned_output) {
+        for (auto i : {0, 1}) {
+          const auto& s = c.run->sparse_stats()[i];
+          std::cerr << "Cumulative step=" << c.run->step() << " C" << i + 1 << " blocks=" << s.blocks
+                    << " coverage=" << s.coverage << " visits=" << s.visits << " rewrites=" << s.paths + s.time_only
+                    << " retained=" << s.retained << "\n";
+        }
+      }
       
       timestamps.push_back(Timestamp{c.run->step(), std::chrono::high_resolution_clock::now()});
       if (timestamps.size() > k_max_timestamps) {
@@ -373,6 +463,9 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     }
   }
 
+  if (profile) {
+    std::cerr << "History loop_ns=" << nanos_since(mcmc_start) << " output_ns=" << output_ns << "\n";
+  }
   {
     static constexpr const char* k_move_names[k_num_move_kinds] = {
         "inner_node_displace", "tip_displace", "branch_reform", "subtree_slide", "spr1",
@@ -440,6 +533,29 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
     }
 
     // A Gibbs update has no acceptance rate; what matters is how much history it moved.
+    if (c.run->history_mode() != History_mode::off) {
+      for (auto i : {0, 1}) {
+        const auto& s = c.run->sparse_stats()[i];
+        std::cerr << "Sparse C" << i + 1
+                  << " calls=" << s.calls
+                  << " blocks=" << s.blocks
+                  << " coverage=" << s.coverage
+                  << " candidates=" << s.candidates
+                  << " fast=" << s.fast
+                  << " occupied=" << s.occupied
+                  << " incomplete=" << s.incomplete
+                  << " unequal=" << s.unequal
+                  << " root=" << s.root
+                  << " model=" << s.model
+                  << " scale=" << s.scale
+                  << " visits=" << s.visits
+                  << " time_only=" << s.time_only
+                  << " paths=" << s.paths
+                  << " centers=" << s.centers
+                  << " retained=" << s.retained
+                  << "\n";
+      }
+    }
     const auto& g = c.run->history_gibbs_stats();
     if (g.branch_updates_proposed > 0 || g.node_updates_proposed > 0 || g.site_refreshes > 0) {
       std::cerr << "\nSingle-site history Gibbs diagnostics:\n";
@@ -494,7 +610,50 @@ auto cli_main_loop(Processed_cmd_line& c) -> int {
       std::cerr << absl::StreamFormat(
           "Long-range regraft: proposed %12d, accepted %12d (%.2f%%), stopped without a candidate %d\n",
           lr.proposed, lr.accepted, 100.0 * lr.accepted / lr.proposed, lr.stopped);
+      std::cerr << absl::StreamFormat(
+          "Long-range regraft: boundaries %d, decided %d, accepted across partition parts %d, %.3f s; "
+          "stops by reason (no target, missing pattern, calibration, age boundary, reverse shortlist, "
+          "unrepresentable, invalid, reverse unsupported) %d %d %d %d %d %d %d %d\n",
+          lr.scheduled, lr.decided, lr.cross_part, 1e-9 * static_cast<double>(lr.nanos),
+          lr.stops[1], lr.stops[2], lr.stops[3], lr.stops[4], lr.stops[5], lr.stops[6], lr.stops[7], lr.stops[8]);
+      if (c.run->long_range_regraft_settings().cross_root) {
+        std::cerr << absl::StreamFormat(
+            "Long-range regraft across the root: accepted moves of a child of the root %d, above the root %d\n",
+            lr.root_removed, lr.above_root);
+      }
+      if (c.run->long_range_regraft_settings().move_missing_boundaries) {
+        std::cerr << absl::StreamFormat(
+            "Long-range regraft moving missing-data boundaries: accepted moves that changed them %d\n",
+            lr.moved_boundaries);
+      }
+      if (c.run->long_range_regraft_settings().remap_calibrations) {
+        std::cerr << absl::StreamFormat(
+            "Long-range regraft remapping calibrations: accepted moves that changed a calibrated node or its age %d, "
+            "stops for zero calibration density %d\n",
+            lr.remapped, lr.stops[9]);
+      }
     }
+    const auto& lb = c.run->local_block_counts();
+    if (lb.proposed > 0) {
+      auto decided = lb.stops[0];
+      std::cerr << absl::StreamFormat(
+          "Local block update: proposed %12d, decided %12d, accepted %12d (%.2f%% of decided), topology changed %d, "
+          "boundaries %d, %.3f s; stops by reason (no edge, root child, calibration node, calibration change) "
+          "%d %d %d %d\n",
+          lb.proposed, decided, lb.accepted, decided > 0 ? 100.0 * lb.accepted / decided : 0.0,
+          lb.resolution_changed, lb.scheduled, 1e-9 * static_cast<double>(lb.nanos),
+          lb.stops[1], lb.stops[2], lb.stops[3], lb.stops[4]);
+    }
+    auto report_tuning = [](const char* name, const delphy::Run::Auto_tune& a, int count) {
+      if (a.warmup_steps <= 0) { return; }
+      std::cerr << absl::StreamFormat(
+          "Warm-up tuning of the %s: %s, count %d (warm-up decisions %d, acceptances %d)\n",
+          name, a.frozen ? "frozen" : "not yet frozen", count, a.decided, a.accepted);
+    };
+    const auto& lrs = c.run->long_range_regraft_settings();
+    if (lrs.every > 0) { report_tuning("long-range regraft", lrs.auto_tune, lrs.count); }
+    const auto& lbs = c.run->local_block_settings();
+    if (lbs.every > 0) { report_tuning("local block update", lbs.auto_tune, lbs.count); }
   }
 
   if (beasty_log_output) {
@@ -519,7 +678,12 @@ auto main(int argc, char** argv) -> int {
 
   auto scope = Local_arena_scope{};
 
+  auto begin = std::chrono::steady_clock::now();
   auto c = process_args(argc, argv);
+  if (c.run->history_profile() != History_profile::off) {
+    print_long_cost(*c.run);
+    std::cerr << "History init_ns=" << nanos_since(begin) << "\n";
+  }
 
   return cli_main_loop(c);
 }

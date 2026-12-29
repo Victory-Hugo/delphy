@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "absl/random/distributions.h"
@@ -24,7 +25,9 @@
 #include "ctmc_bridge.h"
 #include "distributions.h"
 #include "history_gibbs.h"
+#include "long_range_regraft.h"
 #include "phylo_tree_calc.h"
+#include "reference_rates.h"
 #include "run.h"
 #include "spr_move.h"
 #include "spr_trace.h"
@@ -55,6 +58,41 @@ struct Kernel_test_peer {
         part.spr_move_core(x, {tree.at_root().sibling_of(x), tree.at_root().t}, 1.0);
       }
     }
+  }
+
+  static auto history_move(Subrun& part, bool star) -> bool {
+    part.validate_derived_quantities();
+    part.move_accepted_ = false;
+    if (star) { part.node_state_gibbs_move(); }
+    else { part.branch_history_gibbs_move(); }
+    return part.move_accepted_;
+  }
+
+  static auto table(Run& run) -> std::shared_ptr<const Reference_rates> {
+    run.validate_derived_quantities();
+    return run.cur_ref_cum_Q_l();
+  }
+
+  static auto lr_model(Run& run) -> lr::Model {
+    auto m = lr::Model{};
+    run.fill_long_range_regraft_model(m);
+    return m;
+  }
+
+  static auto same_rng(const Run& a, const Run& b) -> bool {
+    return a.bitgen_ == b.bitgen_ && a.subbitgens_ == b.subbitgens_
+        && a.long_range_regraft_bitgen_ == b.long_range_regraft_bitgen_;
+  }
+
+  static auto bind(Run& run) -> Site_history_sampler& {
+    run.validate_derived_quantities();
+    if (run.subruns_.empty()) { run.repartition(); }
+    run.push_global_params_to_subruns();
+    return run.subruns_.front().history_sampler(Move_kind::branch_history_gibbs);
+  }
+
+  static auto sampler(Subrun& part) -> Site_history_sampler& {
+    return part.history_sampler(Move_kind::branch_history_gibbs);
   }
 
   static auto start_batch(Run& run) -> void {
@@ -752,6 +790,338 @@ TEST(Spr_trace_test, paired_search_preserves_calibrated_batches) {
   std::filesystem::remove_all(path);
 }
 
+TEST(Kernel_balance, sampler_owns_snapshot_across_moves_and_rebinding) {
+  auto scope = Local_arena_scope{};
+  auto g = std::mt19937{103};
+  auto e = model();
+  e.nu_l.assign(5, 1.);
+  auto source = std::make_shared<Global_evo_model>(e);
+  auto parts = std::vector<Subrun>{};
+  auto& part = parts.emplace_back(g, example(), true, source);
+  part.set_history_storage(History_storage::shared);
+  EXPECT_EQ(&Kernel_test_peer::sampler(part).evo(), source.get());
+  auto weak = std::weak_ptr<const Global_evo_model>{source};
+  source.reset();
+  parts.emplace_back(g, example(), true, e);
+  EXPECT_EQ(&Kernel_test_peer::sampler(parts.front()).evo(), weak.lock().get());
+  auto snapshot = Site_history_sampler{e};
+  auto temporary = Site_history_sampler{model()};
+  e.partition_evo_model[0].mu *= 2.;
+  EXPECT_EQ(snapshot.rate_scale_of_site(0), 0.4);
+  EXPECT_EQ(temporary.rate_scale_of_site(0), 0.4);
+  parts.front().set_evo(e);
+  EXPECT_TRUE(weak.expired());
+  auto& replaced = Kernel_test_peer::sampler(parts.front());
+  EXPECT_EQ(replaced.rate_scale_of_site(0), 0.8);
+  auto omega = replaced.sparse_omega();
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) { e.partition_evo_model[0].q_ab[a][b] *= 2.; }
+  }
+  parts.front().set_evo(e);
+  EXPECT_EQ(Kernel_test_peer::sampler(parts.front()).sparse_omega(), 2. * omega);
+  auto layout = make_global_evo_model({0, 1, 0, 1, 1});
+  layout.partition_evo_model.assign(2, e.partition_evo_model.front());
+  parts.front().set_evo(layout);
+  EXPECT_EQ(Kernel_test_peer::sampler(parts.front()).sparse_omega(), 0.);
+  auto shorter = make_single_partition_global_evo_model(2);
+  shorter.partition_evo_model = e.partition_evo_model;
+  EXPECT_EQ(Site_history_sampler{shorter}.sparse_omega(), 2. * omega);
+  EXPECT_THROW((Site_history_sampler{std::shared_ptr<const Global_evo_model>{}}), std::invalid_argument);
+}
+
+TEST(Kernel_balance, rate_predicate_tracks_version_and_external_readers) {
+  auto scope = Local_arena_scope{};
+  auto pool = ctpl::thread_pool{1};
+  auto run = batch_run(pool, 181, false);
+  run->set_history_storage(History_storage::cached);
+  run->set_history_profile(History_profile::full);
+  run->set_history_gibbs_weight(1.);
+  run->set_history_mode(History_mode::lazy);
+  auto old = Kernel_test_peer::bind(*run);
+  auto initial = old.rate_scale_of_site(0);
+  run->set_mu(2. * initial);
+  auto& next = Kernel_test_peer::bind(*run);
+  EXPECT_NE(&next.evo(), &old.evo());
+  EXPECT_EQ(old.rate_scale_of_site(0), initial);
+  EXPECT_EQ(next.rate_scale_of_site(0), 2. * initial);
+  auto address = &next.evo();
+  auto scans = run->history_cost().global_scans;
+  for (auto nu : {1., 0.5, 1.}) {
+    auto rates = std::vector<double>(5, 1.);
+    rates[2] = nu;
+    run->set_nu(rates);
+    auto& current = Kernel_test_peer::bind(*run);
+    EXPECT_EQ(&current.evo(), address);
+    auto control = Site_history_sampler{run->evo()};
+    EXPECT_EQ(current.sparse_omega(), control.sparse_omega());
+    EXPECT_EQ(current.sparse_omega() > 0., nu == 1.);
+    EXPECT_TRUE(current.scan.reused);
+    EXPECT_EQ(current.scan.elements, 0);
+    EXPECT_EQ(control.scan.elements, nu == 1. ? 5 : 3);
+    ++scans;
+    EXPECT_EQ(run->history_cost().global_scans, scans);
+    Kernel_test_peer::bind(*run);
+    EXPECT_EQ(run->history_cost().global_scans, scans);
+  }
+  EXPECT_GT(run->history_cost().overwrites, 0);
+}
+
+TEST(Kernel_balance, history_storage_preserves_fixed_draws) {
+  auto scope = Local_arena_scope{};
+  for (auto mode : {History_mode::off, History_mode::lazy, History_mode::mix_c1, History_mode::mix_both}) {
+    for (auto seed = 1; seed <= 512; ++seed) {
+      auto e = model();
+      if (seed % 5) { e.nu_l.assign(5, 1.); }
+      e.partition_evo_model[0].mu = seed % 11 ? 0.09 : 1.;
+      auto g = std::mt19937(seed);
+      auto twin = g;
+      auto a = Subrun{g, example(), seed % 3 != 0, e};
+      auto b = Subrun{twin, example(), seed % 3 != 0, e};
+      b.set_history_storage(History_storage::shared);
+      for (auto* part : {&a, &b}) {
+        part->set_history_mode(mode);
+        part->set_history_gibbs_sites_per_move(10);
+        if (seed % 7 == 0) { part->set_branch_rates(Node_vector<double>(7, 1.1)); }
+      }
+      auto star = seed % 2 == 0;
+      EXPECT_EQ(Kernel_test_peer::history_move(a, star), Kernel_test_peer::history_move(b, star));
+      EXPECT_EQ(g, twin);
+      compare_tree(a.tree(), b.tree());
+      EXPECT_EQ(a.log_G(), b.log_G());
+      EXPECT_EQ(a.lambda_i(), b.lambda_i());
+      const auto& x = a.sparse_stats()[star];
+      const auto& y = b.sparse_stats()[star];
+      EXPECT_EQ(x.model, y.model);
+      EXPECT_EQ(x.root, y.root);
+      EXPECT_EQ(x.scale, y.scale);
+      EXPECT_EQ(x.incomplete, y.incomplete);
+      EXPECT_EQ(x.candidates, y.candidates);
+    }
+  }
+}
+
+TEST(Kernel_balance, missing_history_draws_are_only_proposals) {
+  auto scope = Local_arena_scope{};
+  auto tree = example();
+  auto evo = model();
+  evo.nu_l.assign(5, 1.);
+  evo.partition_evo_model[0].mu = 0.01;
+  for (auto i : index_order_traversal(tree)) {
+    tree.at(i).mutations.clear();
+    tree.at(i).missations.clear();
+  }
+  tree.at_root().missations.intervals.insert(Site_interval{0, 5});
+  for (auto star : {false, true}) {
+    for (auto k : {1, 10}) {
+      for (auto mode : {History_mode::off, History_mode::lazy}) {
+        auto g = std::mt19937{7};
+        auto part = Subrun{g, tree, false, evo};
+        part.set_history_mode(mode);
+        part.set_history_gibbs_sites_per_move(k);
+        const auto& stats = part.history_gibbs_stats();
+        for (auto i = 0; i < 100 && stats.branch_updates_proposed + stats.node_updates_proposed == 0; ++i) {
+          EXPECT_FALSE(Kernel_test_peer::history_move(part, star));
+        }
+        EXPECT_EQ(stats.branch_updates_proposed + stats.node_updates_proposed, k);
+        EXPECT_EQ(stats.branch_updates_performed + stats.node_updates_performed, 0);
+        compare_tree(tree, part.tree());
+      }
+    }
+  }
+}
+
+TEST(Kernel_balance, split_arrays_survive_held_readers_and_rate_changes) {
+  auto pool = ctpl::thread_pool{1};
+  auto scope = Local_arena_scope{};
+  auto run = batch_run(pool, 55, false);
+  run->set_history_profile(History_profile::full);
+  run->set_history_storage(History_storage::cached);
+  run->set_split_model(true);
+  run->set_count_rates(true, Tail_counts{});
+  auto old = Kernel_test_peer::bind(*run);
+  auto rates = Kernel_test_peer::table(*run);
+  ASSERT_TRUE(rates->index);
+  auto before = run->long_cost();
+  run->set_mu(0.1);
+  auto next = Kernel_test_peer::bind(*run);
+  auto after = Kernel_test_peer::table(*run);
+  EXPECT_NE(&old.evo(), &next.evo());
+  EXPECT_EQ(old.evo().nu_l.data(), next.evo().nu_l.data());
+  EXPECT_EQ(old.evo().partition_for_site.data(), next.evo().partition_for_site.data());
+  EXPECT_EQ(old.rate_scale_of_site(0), 0.05);
+  EXPECT_EQ(next.rate_scale_of_site(0), 0.1);
+  EXPECT_EQ(rates->index, after->index);
+  EXPECT_EQ(Rate_view{*after}.total(), 2 * Rate_view{*rates}.total());
+  EXPECT_EQ(run->long_cost().rate_elements, before.rate_elements);
+  EXPECT_EQ(run->long_cost().layout_elements, before.layout_elements);
+  EXPECT_EQ(run->long_cost().fill_elements, before.fill_elements);
+  EXPECT_EQ(run->long_cost().head_scan, before.head_scan);
+  run->set_nu({1., 1., 0.25, 1., 1.});
+  auto mixed = Kernel_test_peer::bind(*run);
+  EXPECT_NE(old.evo().nu_l.data(), mixed.evo().nu_l.data());
+  EXPECT_EQ(old.evo().partition_for_site.data(), mixed.evo().partition_for_site.data());
+  EXPECT_FALSE(Kernel_test_peer::table(*run)->index);
+  EXPECT_EQ(mixed.evo().nu_l[2], 0.25);
+  EXPECT_EQ(old.evo().nu_l[2], 1.);
+  run->set_nu(std::vector<double>(5, 1.));
+  ASSERT_TRUE(Kernel_test_peer::table(*run)->index);
+  run->set_count_rates(true, Tail_counts{1, 0, 0, 0});
+  EXPECT_FALSE(Kernel_test_peer::table(*run)->index);  // last column missing
+  run->set_count_rates(true, std::nullopt);
+  EXPECT_FALSE(Kernel_test_peer::table(*run)->index);
+}
+
+TEST(Kernel_balance, grouped_columns_keep_returns_and_reference_exceptions_separate) {
+  auto scope = Local_arena_scope{};
+  auto tree = example(2);
+  auto sizes = lr::Tail{{1, 1, 1, 1}};
+  auto counts = Reference_counts{tree.ref_sequence, {1, 1, 1, 1}};
+  EXPECT_EQ(counts.mismatches(), lr::tail_ref_mismatches(tree, sizes));
+  tree.ref_sequence = {A, A, C, G, T};
+  auto current = Reference_counts{tree.ref_sequence, counts, {4, 3, 1, 2, 2}};
+  EXPECT_TRUE(current.mismatches().empty());
+  tree.at(0).mutations = {{A, 1, G, -0.8}, {G, 1, A, -0.3}};
+  tree.at(1).mutations = {{A, 1, T, -0.5}};
+  for (auto i : {0, 1}) {
+    auto w = lr::Columns{tree, sizes, &current.mismatches()};
+    EXPECT_EQ(w.extra, std::vector<int>{1});
+    EXPECT_EQ(w.ordinary(0), 0u);
+    EXPECT_EQ(w.label(w.rank(1)), 1);
+    tree.at(i).mutations.clear();
+  }
+  auto w = lr::Columns{tree, sizes, &current.mismatches()};
+  EXPECT_EQ(w.ordinary(0), 1u);
+  EXPECT_EQ(current.total()[0], 2);
+}
+
+TEST(Kernel_balance, indexed_regraft_matches_expanded_reference) {
+  auto pool = ctpl::thread_pool{1};
+  auto scope = Local_arena_scope{};
+  auto run = batch_run(pool, 7, false);
+  run->set_count_rates(true, Tail_counts{});
+  run->set_history_profile(History_profile::full);
+  run->set_long_range_regraft_settings({.every = 1, .grouped_constant_sites = {Tail_counts{}}});
+  run->log_G();
+  auto model = Kernel_test_peer::lr_model(*run);
+  auto control = model;
+  control.ref_mismatch.reset();
+  auto cfg = lr::Config{};
+  cfg.move_missing_boundaries = cfg.remap_calibrations = true;
+  auto decided = 0;
+  const auto& tree = std::as_const(*run).tree();
+  for (auto seed = 1; seed <= 64; ++seed) {
+    auto g = lr::Engine(seed);
+    auto twin = g;
+    auto a = lr::propose(tree, model, cfg, g);
+    auto b = lr::propose(tree, control, cfg, twin);
+    EXPECT_EQ(a.stop, b.stop);
+    EXPECT_EQ(a.q_fwd, b.q_fwd);
+    EXPECT_EQ(a.q_rev, b.q_rev);
+    EXPECT_EQ(a.log_r, b.log_r);
+    EXPECT_EQ(a.dcal, b.dcal);
+    EXPECT_EQ(g, twin);
+    if (a.stop == lr::k_none) {
+      ++decided;
+      compare_tree(*a.candidate, *b.candidate);
+    }
+  }
+  EXPECT_GT(decided, 0);
+  EXPECT_GT(run->long_cost().lr_reuse, 0);
+}
+
+TEST(Kernel_balance, storage_only_preserves_batches_and_engines) {
+  auto pool = ctpl::thread_pool{2};
+  auto scope = Local_arena_scope{};
+  for (auto indexed : {false, true}) {
+    for (auto multi : {false, true}) {
+      auto a = batch_run(pool, 77, multi);
+      auto b = batch_run(pool, 77, multi);
+      b->set_split_model(true);
+      for (auto* r : {a.get(), b.get()}) {
+        r->set_count_rates(indexed, Tail_counts{});
+        r->set_history_storage(History_storage::cached);
+        r->set_history_mode(History_mode::mix_both);
+        r->set_history_gibbs_weight(15.);
+        r->set_local_moves_per_global_move(100);
+      }
+      for (auto i = 0; i < 12; ++i) {
+        a->do_mcmc_steps(100);
+        b->do_mcmc_steps(100);
+        compare_tree(std::as_const(*a).tree(), std::as_const(*b).tree());
+        EXPECT_EQ(a->log_G(), b->log_G());
+        EXPECT_TRUE(Kernel_test_peer::same_rng(*a, *b));
+      }
+    }
+  }
+}
+
+auto check_sparse_after_regraft(History_storage storage, bool indexed = false) -> void {
+  auto pool = ctpl::thread_pool{2};
+  auto scope = Local_arena_scope{};
+  auto run = batch_run(pool, 761, false);
+  run->set_split_model(indexed);
+  run->set_count_rates(indexed, Tail_counts{});
+  run->set_history_storage(storage);
+  run->set_history_mode(History_mode::mix_both);
+  run->set_history_gibbs_weight(15.);
+  run->set_local_moves_per_global_move(100);
+  run->set_long_range_regraft_settings({.every = 1, .count = 2, .seed = 92913,
+                                        .move_missing_boundaries = true, .remap_calibrations = true});
+  run->do_mcmc_steps(4000);
+  EXPECT_GT(run->long_range_regraft_counts().accepted, 0);
+  auto before = run->sparse_stats();
+  run->do_mcmc_steps(4000);
+  for (auto i : {0, 1}) { EXPECT_GT(run->sparse_stats()[i].blocks, before[i].blocks); }
+  EXPECT_LT(audit_state(*run, false), 1e-9);
+}
+
+TEST(Kernel_balance, sparse_after_regraft) { check_sparse_after_regraft(History_storage::copy); }
+TEST(Kernel_balance, cached_sparse_after_regraft) { check_sparse_after_regraft(History_storage::cached); }
+
+TEST(Kernel_balance, indexed_after_regraft) { check_sparse_after_regraft(History_storage::cached, true); }
+
+auto check_sparse_corrected_batch(History_storage storage, bool indexed = false) -> void {
+  auto pool = ctpl::thread_pool{2};
+  for (auto multi : {false, true}) {
+    auto rejected = 0, accepted = 0;
+    auto worst = 0.;
+    for (auto seed = 1u; seed <= 96; ++seed) {
+      auto scope = Local_arena_scope{};
+      auto run = batch_run(pool, seed, multi);
+      run->set_count_rates(indexed, Tail_counts{});
+      run->set_split_model(indexed);
+      run->set_history_storage(storage);
+      run->set_history_mode(History_mode::mix_both);
+      run->set_history_gibbs_weight(30.);
+      run->set_history_gibbs_sites_per_move(10);
+      Kernel_test_peer::start_batch(*run);
+      auto snapshot = run->tree();
+      Kernel_test_peer::batch(*run, 100);
+      const auto& stats = run->sparse_stats();
+      auto changes = stats[0].paths + stats[1].paths + stats[0].time_only + stats[1].time_only;
+      auto kept = stats[0].retained + stats[1].retained;
+      if (run->exact_coalescent_batches_accepted()) {
+        EXPECT_EQ(kept, changes);
+        accepted += changes > 0;
+      } else {
+        EXPECT_EQ(kept, 0);
+        compare_tree(run->tree(), snapshot);
+        rejected += changes > 0;
+      }
+      worst = std::max(worst, audit_state(*run, multi));
+    }
+    std::cout << "multi=" << multi << " changed_accept=" << accepted << " changed_reject=" << rejected
+              << " posterior_error=" << worst << '\n';
+    EXPECT_GT(accepted, 0);
+    EXPECT_GT(rejected, 0);
+    EXPECT_LT(worst, 1e-9);
+  }
+}
+
+TEST(Kernel_balance, indexed_corrected_batch) { check_sparse_corrected_batch(History_storage::cached, true); }
+TEST(Kernel_balance, sparse_corrected_batch) { check_sparse_corrected_batch(History_storage::copy); }
+TEST(Kernel_balance, cached_sparse_corrected_batch) { check_sparse_corrected_batch(History_storage::cached); }
+
 TEST(Kernel_balance, corrected_batch) {
   auto pool = ctpl::thread_pool{2};
   for (auto multi : {false, true}) {
@@ -957,7 +1327,7 @@ TEST(Kernel_balance, fixed_conditional_counts) {
       }
     }
   }
-  // Independent block matrix exponential and pruning in tools/py/mixing/conditional_counts.py.
+  // Independent block matrix exponential and pruning in tests/reference/conditional_counts.py.
   constexpr auto means = std::array{3.33397511237, 1.04959973312, 2.14009473334, 14.4821395566, 0.0, 5.70985e-13};
   constexpr auto vars = std::array{3.34888759040, 2.20630904449, 1.60642337284, 13.9814237511, 0.0, 1.14197e-12};
   constexpr auto m4 = std::array{38.8414644194, 19.6164924857, 10.6751250252, 599.98240398, 0.0, 4.56789e-12};

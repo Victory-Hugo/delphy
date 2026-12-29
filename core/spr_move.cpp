@@ -9,6 +9,31 @@
 
 namespace delphy {
 
+// The duration of a hot path in the coordinate its proposals and densities use: real time under a strict clock,
+// effective time under a relaxed one (protocol M20, section 5)
+auto Spr_move::path_time(const Spr_graft::Branch_info& info) const -> double {
+  return rho.empty() ? info.T_to_X : info.segments.total_effective_time();
+}
+
+// Rewrites the times of a freshly sampled history from effective time back to real time.  The sampler returns
+// times in [-T, 0] measured from the end of the path, so the sign is flipped on the way in and out.
+auto Spr_move::map_history_to_real_time(const Spr_graft::Branch_info& info,
+                                        Scratch_vector<Mutation>& history) const -> void {
+  if (rho.empty() || info.segments.is_identity()) { return; }
+  for (auto& m : history) { m.t = -info.segments.from_effective(-m.t); }
+}
+
+// sum of log rho over the mutations of a path: the Jacobian of the map from effective to real time, which the
+// target and the proposal density share
+auto Spr_move::log_rho_of_path_muts(const Spr_graft::Branch_info& info) const -> double {
+  if (rho.empty() || info.segments.is_identity()) { return 0.0; }
+  auto result = 0.0;
+  for (const auto& m : info.hot_muts_to_X) {
+    result += std::log(info.segments.rate_at(info.path_end_t - m.t));
+  }
+  return result;
+}
+
 auto Spr_move::analyze_graft(Node_index X) const -> Spr_graft {
   auto graft = start_graft_analysis(X);
   finish_graft_analysis(graft);
@@ -138,8 +163,10 @@ auto Spr_move::start_rooty_graft_analysis(Node_index X) const -> Spr_graft {
   P_X_path.B = X;
   P_X_path.is_open = true;
   P_X_path.T_to_X = t_X - t_P;
+  P_X_path.path_end_t = t_X;
+  if (not rho.empty()) { P_X_path.segments.push_back(t_X - t_P, rho_of(rho, X)); }
   P_X_path.partial_lambda_at_A =
-      -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, *ref_cum_Q_l, miss_S);
+      -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, ref_cum_Q_l, miss_S);
   P_X_path.warm_sites = miss_S.intervals;
   P_X_path.hot_sites = P_X_path.warm_sites;
   
@@ -159,8 +186,10 @@ auto Spr_move::start_rooty_graft_analysis(Node_index X) const -> Spr_graft {
   P_S_path.B = S;
   P_S_path.is_open = true;
   P_S_path.T_to_X = t_S - t_P;
+  P_S_path.path_end_t = t_S;
+  if (not rho.empty()) { P_S_path.segments.push_back(t_S - t_P, rho_of(rho, S)); }
   P_S_path.partial_lambda_at_A =
-      -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, *ref_cum_Q_l, miss_X);
+      -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, ref_cum_Q_l, miss_X);
   P_S_path.warm_sites = miss_X.intervals;
   P_S_path.hot_sites = P_S_path.warm_sites;
   
@@ -180,6 +209,12 @@ auto Spr_move::start_rooty_graft_analysis(Node_index X) const -> Spr_graft {
   S_P_X_path.B = P;
   S_P_X_path.is_open = false;
   S_P_X_path.T_to_X = (t_S - t_P) + (t_X - t_P);
+  S_P_X_path.path_end_t = t_X;
+  if (not rho.empty()) {
+    // The folded path runs S -> P -> X; measured back from X it crosses the P-X branch and then the P-S branch
+    S_P_X_path.segments.push_back(t_X - t_P, rho_of(rho, X));
+    S_P_X_path.segments.push_back(t_S - t_P, rho_of(rho, S));
+  }
   S_P_X_path.partial_lambda_at_X = lambda_i->at(X) - P_X_path.partial_lambda_at_X;
   S_P_X_path.partial_lambda_at_A = lambda_i->at(S) - P_S_path.partial_lambda_at_X;
   
@@ -222,12 +257,13 @@ auto Spr_move::propose_new_rooty_graft_mutations(Spr_graft& graft, absl::BitGenR
       auto new_mutations =
           branch_info.is_open
           ? sample_unconstrained_mutational_history(
-              tree->num_sites(), branch_info.T_to_X, mu_proposal, bitgen)
+              tree->num_sites(), path_time(branch_info), mu_proposal, bitgen)
           : sample_mutational_history(
-                tree->num_sites(), branch_info.T_to_X, mu_proposal,
+                tree->num_sites(), path_time(branch_info), mu_proposal,
                 branch_info.hot_deltas_to_X, bitgen);
       if (not new_mutations.empty()) {
         std::erase_if(new_mutations, [&](const auto& m) { return not branch_info.hot_sites.contains(m.site); });
+        map_history_to_real_time(branch_info, new_mutations);
 
         auto path_end = (branch_info_idx == Spr_graft::k_branch_info_P_S ? tree->node_loc(S) : tree->node_loc(X));
         adjust_mutational_history(new_mutations, branch_info.hot_deltas_to_X, *tree, path_end);
@@ -259,9 +295,13 @@ auto Spr_move::finish_rooty_graft_analysis(Spr_graft& graft) const -> void {
   const auto& S_P_X_path = graft.branch_infos[Spr_graft::k_branch_info_S_P_X];
   
   // Contribution of hot paths to log_G
+  auto rho_X = rho_of(rho, X);
+  auto rho_S = rho_of(rho, S);
   graft.delta_log_G = 0.0;
-  graft.delta_log_G += calc_branch_log_G(t_P, t_X, P_X_path.partial_lambda_at_X, *evo, P_X_path.hot_muts_to_X);
-  graft.delta_log_G += calc_branch_log_G(t_P, t_S, P_S_path.partial_lambda_at_X, *evo, P_S_path.hot_muts_to_X);
+  graft.delta_log_G += calc_branch_log_G(t_P, t_X, P_X_path.partial_lambda_at_X, *evo, P_X_path.hot_muts_to_X,
+                                         rho_X);
+  graft.delta_log_G += calc_branch_log_G(t_P, t_S, P_S_path.partial_lambda_at_X, *evo, P_S_path.hot_muts_to_X,
+                                         rho_S);
   
   // S-P-X path is a bit trickier since the substitution model need not be time-reversible
   auto S_P_X_muts_P_S_muts = Scratch_vector<Mutation>{};
@@ -276,8 +316,10 @@ auto Spr_move::finish_rooty_graft_analysis(Spr_graft& graft) const -> void {
       S_P_X_muts_P_X_muts.push_back(m);
     }
   }
-  graft.delta_log_G += calc_branch_log_G(t_P, t_X, S_P_X_path.partial_lambda_at_X, *evo, S_P_X_muts_P_X_muts);
-  graft.delta_log_G += calc_branch_log_G(t_P, t_S, S_P_X_path.partial_lambda_at_A, *evo, S_P_X_muts_P_S_muts);
+  graft.delta_log_G += calc_branch_log_G(t_P, t_X, S_P_X_path.partial_lambda_at_X, *evo, S_P_X_muts_P_X_muts,
+                                         rho_X);
+  graft.delta_log_G += calc_branch_log_G(t_P, t_S, S_P_X_path.partial_lambda_at_A, *evo, S_P_X_muts_P_S_muts,
+                                         rho_S);
   
   // Final complication: root sequence changes
   // For P->X and P->S paths, imagine slipping in the mutations right-to-left from above the root
@@ -308,8 +350,11 @@ auto Spr_move::log_mutation_density(const Spr_graft& graft, double rate) const -
       L = tree->num_sites() - num_sites_missing_at_every_node->at(graft.X)
           - (path.warm_sites.num_sites() - path.hot_sites.num_sites());
     }
-    auto u = rate * path.T_to_X;
+    auto u = rate * path_time(path);
     result += -u * L + std::ssize(path.hot_muts_to_X) * std::log(rate / 3);
+    // The history is drawn in effective time; its density in real time picks up one rho per mutation, which cancels
+    // against the same factor in the target (protocol M20, section 5)
+    result += log_rho_of_path_muts(path);
     if (not path.is_open) {
       auto d = std::ssize(path.hot_deltas_to_X);
       auto p_ac = -0.25 * std::expm1(-4.0 / 3.0 * u);
@@ -457,7 +502,7 @@ auto Spr_move::peel_rooty_graft(const Spr_graft& graft) -> void {
   }
 
   // Recalculate lambda_i at P (might differ from lambda_i at S owing to missations above S)
-  lambda_i->at(P) = calc_lambda_at_node(*tree, P, *evo, *ref_cum_Q_l);
+  lambda_i->at(P) = calc_lambda_at_node(*tree, P, *evo, ref_cum_Q_l);
 
   assert_phylo_tree_integrity(*tree);
 }
@@ -574,7 +619,7 @@ auto Spr_move::apply_rooty_graft(const Spr_graft& graft) -> void {
 
   // Recalculate lambda_i at the root
   lambda_i->at(P) = lambda_i->at(X) -
-        calc_delta_lambda_across_branch(*evo, tree->ref_sequence, *ref_cum_Q_l,
+        calc_delta_lambda_across_branch(*evo, tree->ref_sequence, ref_cum_Q_l,
                                         tree->at(X).mutations, tree->at(X).missations);
 }
 
@@ -641,6 +686,8 @@ auto Spr_move::start_inner_graft_analysis(Node_index X) const -> Spr_graft {
   P_X_path.B = X;
   P_X_path.is_open = false;
   P_X_path.T_to_X = t_X - t_P;
+  P_X_path.path_end_t = t_X;
+  if (not rho.empty()) { P_X_path.segments.push_back(t_X - t_P, rho_of(rho, X)); }
   P_X_path.warm_sites.insert({0, tree->num_sites()});
   subtract_interval_sets(P_X_path.hot_sites, P_X_path.warm_sites, tree->at(S).missations.intervals);
 
@@ -653,7 +700,7 @@ auto Spr_move::start_inner_graft_analysis(Node_index X) const -> Spr_graft {
   // Remove contribution to partial_lambda from sites that are not hot on the A->X path
   // (next_partial_lambda_at_B is the contribution to lambda just above A ["the next B"] coming from sites that
   // are are warm both below and above A)
-  auto next_partial_lambda_at_B = -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, *ref_cum_Q_l,
+  auto next_partial_lambda_at_B = -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, ref_cum_Q_l,
                                                                            sliding_missations);
   P_X_path.partial_lambda_at_A -= next_partial_lambda_at_B;
   // partial_lambda_at_X, hot_muts_to_X and hot_deltas_to_X filled in later
@@ -675,6 +722,12 @@ auto Spr_move::start_inner_graft_analysis(Node_index X) const -> Spr_graft {
     branch_info.B = cur;
     branch_info.is_open = false;
     branch_info.T_to_X = t_X - tree->at(parent).t;
+    branch_info.path_end_t = t_X;
+    if (not rho.empty()) {
+      // The path to X is the previous one plus the branch that ends at `cur`
+      branch_info.segments = graft.branch_infos[std::ssize(graft.branch_infos) - 2].segments;
+      branch_info.segments.push_back(tree->at(cur).t - tree->at(parent).t, rho_of(rho, cur));
+    }
     branch_info.warm_sites = sliding_missations.intervals;
 
     for (const auto& m : tree->at(cur).mutations | std::views::reverse) {
@@ -697,7 +750,7 @@ auto Spr_move::start_inner_graft_analysis(Node_index X) const -> Spr_graft {
       }
     }
     
-    next_partial_lambda_at_B = -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, *ref_cum_Q_l,
+    next_partial_lambda_at_B = -1 * calc_delta_lambda_across_missations(*evo, tree->ref_sequence, ref_cum_Q_l,
                                                                         sliding_missations);
     branch_info.partial_lambda_at_A = partial_lambda - next_partial_lambda_at_B;  // *only* includes hot sites
     partial_lambda = next_partial_lambda_at_B;
@@ -720,6 +773,11 @@ auto Spr_move::start_inner_graft_analysis(Node_index X) const -> Spr_graft {
           final_open_branch_info.B = tree->root;
           final_open_branch_info.is_open = true;
           final_open_branch_info.T_to_X = t_X - tree->at(parent).t;
+          final_open_branch_info.path_end_t = t_X;
+          if (not rho.empty()) {
+            // Same span of branches as the path that ends at the root: nothing above the root is a real branch
+            final_open_branch_info.segments = graft.branch_infos[std::ssize(graft.branch_infos) - 2].segments;
+          }
           final_open_branch_info.warm_sites = sliding_missations.intervals;
           final_open_branch_info.hot_sites = final_open_branch_info.warm_sites;
           final_open_branch_info.partial_lambda_at_A = partial_lambda;
@@ -783,12 +841,13 @@ auto Spr_move::propose_new_inner_graft_mutations(Spr_graft& graft, absl::BitGenR
     auto new_mutations =
         branch_info.is_open
         ? sample_unconstrained_mutational_history(
-            tree->num_sites(), branch_info.T_to_X, mu_proposal, bitgen)
+            tree->num_sites(), path_time(branch_info), mu_proposal, bitgen)
         : sample_mutational_history(
-              tree->num_sites(), branch_info.T_to_X, mu_proposal,
+              tree->num_sites(), path_time(branch_info), mu_proposal,
               branch_info.hot_deltas_to_X, bitgen);
     if (not new_mutations.empty()) {
       std::erase_if(new_mutations, [&](const auto& m) { return not branch_info.hot_sites.contains(m.site); });
+      map_history_to_real_time(branch_info, new_mutations);
       if (branch_info.B == X) {
         // In the very first branch, `hot_sites` may cover sites that are actually missing at X
         // (but we don't know about them because the missations are further above X than we ever look).
@@ -823,8 +882,14 @@ auto Spr_move::finish_inner_graft_analysis(Spr_graft& graft) const -> void {
   // Contribution of hot paths to log_G
   graft.delta_log_G = 0.0;
   for (const auto& branch_info : graft.branch_infos) {
-    graft.delta_log_G += calc_branch_log_G(t_X - branch_info.T_to_X, t_X, branch_info.partial_lambda_at_X, *evo,
-                                           branch_info.hot_muts_to_X);
+    if (rho.empty()) {
+      graft.delta_log_G += calc_branch_log_G(t_X - branch_info.T_to_X, t_X, branch_info.partial_lambda_at_X, *evo,
+                                             branch_info.hot_muts_to_X);
+    } else {
+      // The path crosses several branches at different rates: the density is homogeneous in effective time
+      graft.delta_log_G += calc_relaxed_path_log_G(branch_info.segments, t_X, branch_info.partial_lambda_at_X, *evo,
+                                                   branch_info.hot_muts_to_X).log_G;
+    }
   }
 
   // Possible complication: root sequence changes from final open path
@@ -949,7 +1014,7 @@ auto Spr_move::peel_inner_graft(const Spr_graft& graft) -> void {
     auto A = branch_info.A;
     auto B = branch_info.B;
     lambda_i->at(A) = lambda_i->at(B) -
-        calc_delta_lambda_across_branch(*evo, tree->ref_sequence, *ref_cum_Q_l,
+        calc_delta_lambda_across_branch(*evo, tree->ref_sequence, ref_cum_Q_l,
                                         tree->at(B).mutations, tree->at(B).missations);
   }
 
@@ -1065,7 +1130,7 @@ auto Spr_move::apply_inner_graft(const Spr_graft& graft) -> void {
     auto A = branch_info.A;
     auto B = branch_info.B;
     lambda_i->at(A) = lambda_i->at(B) -
-        calc_delta_lambda_across_branch(*evo, tree->ref_sequence, *ref_cum_Q_l,
+        calc_delta_lambda_across_branch(*evo, tree->ref_sequence, ref_cum_Q_l,
                                         tree->at(B).mutations, tree->at(B).missations);
   }
 
@@ -1102,7 +1167,7 @@ auto Spr_move::summarize_inner_closed_mutations(const Spr_graft& graft) -> Site_
   return result;
 }
 
-auto Spr_move::move(Node_index X, Node_index SS, double new_t_P) -> void {
+auto Spr_move::move(Node_index X, Node_index SS, double new_t_P) -> double {
   CHECK_NE(X, tree->root);
   DCHECK(not descends_from(*tree, SS, X));
   auto P = tree->at(X).parent;
@@ -1121,7 +1186,7 @@ auto Spr_move::move(Node_index X, Node_index SS, double new_t_P) -> void {
   auto A = find_MRCA_of(*tree, G, GG);
 
   // 1. First, we displace X's attachment point until X and SS are siblings
-  auto edit = Tree_editing_session{*tree, X, *evo, *lambda_i, *ref_cum_Q_l, *num_sites_missing_at_every_node};
+  auto edit = Tree_editing_session{*tree, X, *evo, *lambda_i, ref_cum_Q_l, *num_sites_missing_at_every_node, rho};
 
   // Slide X up just below A
   while (tree->at(P).parent != A) {
@@ -1157,6 +1222,10 @@ auto Spr_move::move(Node_index X, Node_index SS, double new_t_P) -> void {
 
   // Done!
   edit.end();
+
+  // Under a relaxed clock the slides handed stretches of time between branches of different rates, which changes
+  // the genetic density of every site over them
+  return edit.delta_log_G_rate;
 }
 
 static auto choose_different_state(Real_seq_letter s, absl::BitGenRef bitgen) {

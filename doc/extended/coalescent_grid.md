@@ -275,6 +275,30 @@ the root partition's grid when a root move proposes an older root.  With `t_step
 is bounded, and the existing warning at more than 10,000 new cells at once is the right tripwire;
 nothing here changes it.
 
+### 6.1 Cells left behind on a pinned grid
+
+`Scalable_coalescent_prior::ensure_space` also grows `Run`'s own grid whenever the derived quantities
+are recomputed for a proposed state, including proposals that are then rejected, and the grid never
+shrinks.  Without a pinned grid the retargeting rule of the global step rebuilds it; with one
+(`--v0-coal-prior-fixed-t-step`, required by the exact correction) nothing did.  The global moves
+bound a proposal only by `coal_prior_grid_max_cells` (4,000,000 cells), and the Warp move can reach
+that bound: with a Skygrid whose oldest segment has a very large population, a node mapped into that
+segment lands at an enormous age.  Such a proposal is rejected, but its cells stay, and every later
+change of the population curve (`pop_model_changed`, called by the Warp, joint time-scale and Skygrid
+HMC moves) walks all of them.  In a 50-tip run with the full operator set the grid held between
+6,700 and 3.6 million cells of 20 years while every accepted root stayed younger than 2,600 years, and
+a chain with 1.6 million cells advanced about 0.3 million steps per minute against 2.3 million in its
+first minutes; the chain speeds ordered exactly as their cell counts.
+
+`Run::trim_coal_prior_grid`, called at the start of every global step, rebuilds a pinned grid on the
+current genealogy (same width, same cell boundaries) when its oldest cell lies more than four spans
+plus 64 cells beyond the root.  The dropped cells hold one lineage and contribute nothing to the cell
+prior, the per-partition grids are built from the subtrees and not from these cells, the exact
+correction does not depend on the grid, and no random number is drawn; the target and the kernel are
+unchanged and the stored prior differs only by rounding.  A grid that only covers the genealogy is
+never touched, so chains that never leave such cells behind are bit-identical.  Tested in
+`tests/global_warp_move_tests.cpp` (`Coalescent_grid_trim`).
+
 ## 7. Skygrid at human time scales
 
 ### 7.1 The smoothing precision is tied to the knot spacing

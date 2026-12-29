@@ -2,6 +2,9 @@
 #define DELPHY_HISTORY_GIBBS_H_
 
 #include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -34,19 +37,37 @@ namespace delphy {
 // and no other term of the posterior -- the coalescent prior, the calibrations, the parameter priors
 // -- depends on where the substitutions sit inside a branch or on the state of an internal node.
 
+enum class History_storage { copy, shared, cached };
+enum class History_profile { off, counts, full };
+
+struct History_scan {
+  int64_t elements{};
+  int64_t nanos{};
+  bool reused{};
+};
+
+auto check_unit_rates(std::span<const double> rates, History_scan& scan, bool timed) -> bool;
+
 // Per-partition bridge samplers for the current parameters.  Rebuild it whenever the evolutionary
 // model changes; construction only forms the uniformized matrices and is cheap.
 class Site_history_sampler {
  public:
   explicit Site_history_sampler(const Global_evo_model& evo);
 
-  auto evo() const -> const Global_evo_model& { return evo_; }
+  explicit Site_history_sampler(std::shared_ptr<const Global_evo_model> model);
+
+  History_scan scan{};
+  bool time_scan = false;
+  auto sparse_omega() -> double;
+  auto evo() const -> const Global_evo_model& { return *evo_; }
 
   // The factor multiplying the partition's rate matrix at site `l`, i.e. mu_l nu_l.
   auto rate_scale_of_site(Site_index l) const -> double;
 
-  // exp(Q_l T), where Q_l is the effective rate matrix of site `l`.
-  auto calc_transition_probs(Site_index l, double T) const -> Seq_matrix<double>;
+  // exp(Q_l T), where Q_l is the effective rate matrix of site `l`.  Under a relaxed clock the branch in question
+  // runs at `rho` times that rate (protocol M20); within one branch the multiplier is a constant, so it is a rate
+  // scale and the event times stay in real time.
+  auto calc_transition_probs(Site_index l, double T, double rho = 1.0) const -> Seq_matrix<double>;
 
   // Appends to `out` the substitution events of an exact draw from the conditional history of site
   // `l` across a branch of duration `T` that starts in state `a` and ends in state `b`.  Event times
@@ -57,13 +78,16 @@ class Site_history_sampler {
       Real_seq_letter b,
       double T,
       absl::BitGenRef bitgen,
-      std::vector<Ctmc_bridge_event>& out)
+      std::vector<Ctmc_bridge_event>& out,
+      double rho = 1.0)
       -> void;
 
  private:
-  // Held by value: the samplers outlive any particular `Global_evo_model` object, and a `Subrun` that
-  // owns one can be moved inside a vector.
-  Global_evo_model evo_;
+  // The snapshot can outlive its caller. Each sampler owns its bridge workspaces.
+  std::shared_ptr<const Global_evo_model> evo_;
+  friend class Subrun;
+  std::optional<bool> unit_rates_;
+  std::optional<double> sparse_omega_;
   std::vector<Ctmc_bridge_sampler> per_partition_;
 };
 
@@ -76,7 +100,8 @@ auto calc_site_branch_log_G(
     Real_seq_letter start_state,
     const Global_evo_model& evo,
     Site_index l,
-    std::span<const Mutation> site_muts)
+    std::span<const Mutation> site_muts,
+    double rho = 1.0)
     -> double;
 
 // Result of one Gibbs update, for the move's bookkeeping and for the efficiency diagnostics the task
@@ -130,7 +155,8 @@ auto gibbs_resample_branch_site_history(
     Site_index l,
     Real_seq_letter state_at_parent,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    double rho = 1.0)
     -> History_gibbs_result;
 
 // C2: redraws the state of site `l` at the inner node `V` from its full conditional, and then the
@@ -150,7 +176,8 @@ auto gibbs_resample_node_site_state(
     Site_index l,
     Real_seq_letter state_at_parent,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho = {})
     -> History_gibbs_result;
 
 // C3: redraws the whole history of site `l` over the whole tree.  Felsenstein pruning for the single
@@ -171,7 +198,8 @@ auto gibbs_refresh_site_history(
     Phylo_tree& tree,
     Site_index l,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho = {})
     -> Site_refresh_result;
 
 // C3 in two phases, for refreshing many sites in parallel.  Given the tree and the parameters the
@@ -197,7 +225,8 @@ auto plan_site_history_refresh(
     const Phylo_tree& tree,
     Site_index l,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho = {})
     -> Site_refresh_plan;
 
 // Writes back plans for pairwise distinct sites, drawn from the same tree.  The result does not
@@ -250,7 +279,8 @@ auto calc_local_marginal_log_likelihood(
     Node_index V,
     double t_V,
     const Incident_sequences& outside,
-    Site_history_sampler& sampler)
+    Site_history_sampler& sampler,
+    std::span<const double> rho = {})
     -> double;
 
 // The refresh replaces the whole content of three branches, so it reports only what moved; the caller
@@ -272,7 +302,8 @@ auto gibbs_refresh_node_histories(
     Node_index V,
     const Incident_sequences& outside,
     Site_history_sampler& sampler,
-    absl::BitGenRef bitgen)
+    absl::BitGenRef bitgen,
+    std::span<const double> rho = {})
     -> Node_refresh_result;
 
 }  // namespace delphy

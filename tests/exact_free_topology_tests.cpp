@@ -1923,6 +1923,12 @@ struct Scale_case {
   bool parallel_refresh = false;
   bool variable_site_weights = false;
   double marginal_node_time_weight = 0.0;      // the node-time move with the histories integrated out (6b)
+  // Moves at batch boundaries: long-range regrafts after every batch, local block updates after every
+  // `local_block_every`-th, in the order `boundary_order` when both are due
+  int long_range_regrafts = 0;
+  bool lr_cross_root = false;                  // the long-range regrafts may change the root
+  int local_block_every = 0;
+  Run::Boundary_move_order boundary_order = Run::Boundary_move_order::lr_first;
   auto has_history_operators() const -> bool {
     return history_gibbs_weight > 0.0 || site_refreshes > 0 || marginal_node_time_weight > 0.0;
   }
@@ -2061,6 +2067,21 @@ auto run_scale_stationarity(int chains, int iterations, const Scale_case& sc, ui
       run->set_site_history_refresh_weights(Run::Site_refresh_weights::alignment_variable, 0.25);
     }
     if (sc.marginal_node_time_weight > 0.0) { run->set_marginal_node_time_weight(sc.marginal_node_time_weight); }
+    if (sc.long_range_regrafts > 0) {
+      auto lr = Run::Long_range_regraft_settings{};
+      lr.every = 1;
+      lr.count = sc.long_range_regrafts;
+      lr.seed = g();
+      lr.cross_root = sc.lr_cross_root;
+      run->set_long_range_regraft_settings(lr);
+    }
+    if (sc.local_block_every > 0) {
+      auto lb = Run::Local_block_settings{};
+      lb.every = sc.local_block_every;
+      lb.seed = g();
+      run->set_local_block_settings(lb);
+    }
+    run->set_boundary_move_order(sc.boundary_order);
     auto move = [&](double u, double draw) {
       return sc.anchors == Run::Global_scale_anchors::youngest_sample ? run->global_scale_move_with(u, draw)
                                                                       : run->ratio_root_move_with(u, draw);
@@ -2362,6 +2383,67 @@ TEST(Node_hmc_stationarity, twenty_dated_tips_with_calibrations_on_three_parts) 
   check_scale_stationarity("node HMC, 20 dated tips, three parts, calibrated",
                            {.tips = tips, .cals = scale_cals(), .threshold = true, .scale_move = false, .node_hmc = 2},
                            434);
+}
+
+// Node-age HMC trajectories in every global step with long-range regrafts at every batch boundary
+TEST(Node_hmc_stationarity, with_long_range_regrafts_dated_with_calibrations) {
+  check_scale_stationarity("node HMC with long-range regrafts, dated, calibrated",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false, .node_hmc = 2,
+                            .long_range_regrafts = 2}, 435);
+}
+
+TEST(Node_hmc_stationarity, with_long_range_regrafts_twenty_dated_tips_staircase_on_three_parts) {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  check_scale_stationarity("node HMC with long-range regrafts, 20 dated tips, staircase, three parts",
+                           {.tips = tips, .skygrid_x = staircase_knots(), .threshold = true, .scale_move = false,
+                            .node_hmc = 2, .long_range_regrafts = 2}, 436);
+}
+
+// Long-range regrafts that may change the root (removing it, or joining above it)
+TEST(Long_range_cross_root_stationarity, dated_with_calibrations) {
+  check_scale_stationarity("long-range regrafts across the root, dated, calibrated",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false, .long_range_regrafts = 2,
+                            .lr_cross_root = true}, 441);
+}
+
+TEST(Long_range_cross_root_stationarity, twenty_dated_tips_staircase_on_three_parts) {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  check_scale_stationarity("long-range regrafts across the root, 20 dated tips, staircase, three parts",
+                           {.tips = tips, .skygrid_x = staircase_knots(), .threshold = true, .scale_move = false,
+                            .long_range_regrafts = 2, .lr_cross_root = true}, 442);
+}
+
+// Long-range regrafts and local block updates due at every boundary, in either order
+TEST(Boundary_order_stationarity, lr_first) {
+  check_scale_stationarity("long-range regrafts then local blocks, dated, calibrated",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false, .long_range_regrafts = 2,
+                            .local_block_every = 1, .boundary_order = Run::Boundary_move_order::lr_first}, 437);
+}
+
+TEST(Boundary_order_stationarity, block_first) {
+  check_scale_stationarity("local blocks then long-range regrafts, dated, calibrated",
+                           {.tips = dated_tips(), .cals = scale_cals(), .scale_move = false, .long_range_regrafts = 2,
+                            .local_block_every = 1, .boundary_order = Run::Boundary_move_order::block_first}, 438);
+}
+
+TEST(Boundary_order_stationarity, lr_first_staircase_on_three_parts) {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  check_scale_stationarity("long-range regrafts then local blocks, 20 dated tips, staircase, three parts",
+                           {.tips = tips, .skygrid_x = staircase_knots(), .threshold = true, .scale_move = false,
+                            .long_range_regrafts = 2, .local_block_every = 1,
+                            .boundary_order = Run::Boundary_move_order::lr_first}, 440);
+}
+
+TEST(Boundary_order_stationarity, block_first_staircase_on_three_parts) {
+  auto tips = twelve_dated_tips();
+  for (auto i = 0; i != 8; ++i) { tips.push_back(-50.0 * i); }
+  check_scale_stationarity("local blocks then long-range regrafts, 20 dated tips, staircase, three parts",
+                           {.tips = tips, .skygrid_x = staircase_knots(), .threshold = true, .scale_move = false,
+                            .long_range_regrafts = 2, .local_block_every = 1,
+                            .boundary_order = Run::Boundary_move_order::block_first}, 439);
 }
 
 // The mutational-history operators together with the moves of the efficiency arms: exact correction, threshold

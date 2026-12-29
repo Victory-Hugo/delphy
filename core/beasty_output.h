@@ -3,6 +3,7 @@
 
 #include <array>
 #include <fstream>
+#include <span>
 #include <vector>
 
 #include "run.h"
@@ -17,11 +18,16 @@ auto beasty_tip_indices(const Phylo_tree& tree) -> Node_vector<Node_index>;
 // indices of `node_to_tip`, branch lengths and mutation times are in years, printed with
 // `significant_digits` significant digits.  Exposed so that the serialization precision of deep node
 // ages can be measured without running an MCMC chain.
+//
+// `rho` are the relaxed-clock rate multipliers (doc/extended/relaxed_clock.md), indexed by the node at the lower
+// end of the branch; a non-empty span adds a `rate=` annotation to every branch.  Empty, the default, writes
+// exactly what Delphy has always written.
 auto write_beasty_newick_tree(
     const Phylo_tree& tree,
     const Node_vector<Node_index>& node_to_tip,
     int significant_digits,
-    std::ostream& os)
+    std::ostream& os,
+    std::span<const double> rho = {})
     -> void;
 
 // Lineage counts k of the columns lttAge<k> (see `calc_ltt_quantile_ages`).

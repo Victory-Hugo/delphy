@@ -3,9 +3,12 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <random>
+#include <tuple>
+#include <vector>
 
 #include "safe_gamma_math.h"
 
@@ -310,6 +313,131 @@ TEST(SafeGammaMathTest, SampleTruncatedGammaSmallArgumentsLargeShape) {
       den += w;
     }
     EXPECT_NEAR(sample_mean, num / den, 0.02 * (c.hi - c.lo)) << "a=" << c.a;
+  }
+}
+
+// Independent reference for the upper tail: log of the Gamma(a) mass on [x_min, x_max] by Simpson's rule on the
+// integrand scaled by its value at x_min, over at most 400 units past x_min (beyond that it is below e^{-300} of it)
+namespace {
+auto reference_log_tail(double a, double x_min, double x_max) -> double {
+  auto top = std::min(x_max, x_min + 400.0);
+  auto n = 400000;
+  auto h = (top - x_min) / n;
+  auto g = [&](double y) { return std::exp((a - 1.0) * std::log(y / x_min) - (y - x_min)); };
+  auto sum = g(x_min) + g(top);
+  for (auto i = 1; i != n; ++i) { sum += (i % 2 == 1 ? 4.0 : 2.0) * g(x_min + i * h); }
+  return std::log(sum * h / 3.0) + (a - 1.0) * std::log(x_min) - x_min - std::lgamma(a);
+}
+}  // namespace
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailMatchesBoostWhereRepresentable) {
+  for (auto [a, x_min, x_max] : {std::tuple{5.0, 30.0, 60.0}, std::tuple{128.2, 300.0, 3000.0},
+                                 std::tuple{1.8, 10.0, 1e9}, std::tuple{40.0, 150.0, 151.0}}) {
+    auto expected = std::log(boost::math::gamma_q(a, x_min) - boost::math::gamma_q(a, x_max));
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), expected, 1e-10 * std::abs(expected))
+        << "a=" << a << " x_min=" << x_min << " x_max=" << x_max;
+  }
+}
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailIsFiniteWhereQUnderflows) {
+  for (auto [a, x_min, x_max] : {std::tuple{5.0, 1000.0, 2000.0}, std::tuple{128.2, 2650.0, 55640.0},
+                                 std::tuple{1.8, 4000.0, 1e6}, std::tuple{128.2, 2650.0, 2650.5}}) {
+    ASSERT_TRUE(std::isinf(safe_log_gamma_integral(a, x_min, x_max)));
+    auto expected = reference_log_tail(a, x_min, x_max);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+    EXPECT_TRUE(std::isfinite(actual));
+    EXPECT_NEAR(actual, expected, 1e-8 * std::abs(expected)) << "a=" << a << " x_min=" << x_min;
+  }
+}
+
+// Where Q(alpha, beta lo) underflows, samples follow the truncated density: the empirical distribution function at
+// several points against the reference integral, within 4.5 binomial standard deviations
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaFarInTheUpperTail) {
+  auto bitgen = std::mt19937{7};
+  for (auto [alpha, beta, lo, hi] : {std::tuple{128.2, 0.5, 5300.0, 111280.0}, std::tuple{1.8, 2.0, 2000.0, 2001.0},
+                                     std::tuple{5.0, 1.0, 1000.0, std::numeric_limits<double>::infinity()}}) {
+    SCOPED_TRACE(alpha);
+    ASSERT_EQ(boost::math::gamma_q(alpha, beta * lo), 0.0);
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto total = reference_log_tail(alpha, beta * lo, beta * hi);
+    for (auto d : {0.1, 0.5, 1.0, 2.0, 4.0}) {
+      auto cut = lo + d / beta;
+      if (not (cut < hi)) { continue; }
+      auto p = std::exp(reference_log_tail(alpha, beta * lo, beta * cut) - total);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-12) << "cut " << cut;
+    }
+  }
+}
+
+// Q(alpha, beta * lo) is subnormal here (about 1e-323) rather than zero.  Inverting it once put a draw 100 days below
+// lo = 3.5e7 days (the parameters of the first case come from that run) and aborted the range check; the sampler now
+// treats a subnormal Q like an underflowed one.  Reference: the Simpson-rule upper tail above.
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaWhereQIsSubnormal) {
+  auto bitgen = std::mt19937{13};
+  for (auto [alpha, beta, y_lo, hi] : {std::tuple{1123.4, 8.5114384661191339e-05, 2944.85, 770402524.05101836},
+                                       std::tuple{50.0, 1.0, 899.5, 950.0}}) {
+    SCOPED_TRACE(alpha);
+    auto lo = y_lo / beta;
+    auto Q = boost::math::gamma_q(alpha, beta * lo);
+    ASSERT_GT(Q, 0.0);
+    ASSERT_LT(Q, std::numeric_limits<double>::min());
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto total = reference_log_tail(alpha, beta * lo, beta * hi);
+    for (auto d : {0.1, 0.5, 1.0, 2.0, 4.0}) {
+      auto cut = lo + d / beta;
+      auto p = std::exp(reference_log_tail(alpha, beta * lo, beta * cut) - total);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-12) << "cut " << cut;
+    }
+  }
+}
+
+// Where Q(alpha, beta * lo) is within rounding of 1, inverting Q loses its precision; the sampler then inverts the
+// lower function instead.  The intervals below hold Gamma mass only in P(alpha, .) in [1e-15, 1e-13], so every draw
+// falls there; inverting Q there put about 0.2% of the draws outside the interval.  The second case moves the same
+// interval to tens of millions of time units.  Reference: the truncated CDF from boost's gamma_p.
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaWhereQRoundsToOne) {
+  auto bitgen = std::mt19937{11};
+  constexpr auto alpha = 89.0;
+  auto y_lo = boost::math::gamma_p_inv(alpha, 1e-15);
+  auto y_hi = boost::math::gamma_p_inv(alpha, 1e-13);
+  ASSERT_GT(1.0 - boost::math::gamma_q(alpha, y_lo), 0.0);
+  ASSERT_LT(1.0 - boost::math::gamma_q(alpha, y_lo), 1e-6);
+  for (auto beta : {1.0, 1e-6}) {
+    SCOPED_TRACE(beta);
+    auto lo = y_lo / beta;
+    auto hi = y_hi / beta;
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto P_lo = boost::math::gamma_p(alpha, y_lo);
+    auto P_hi = boost::math::gamma_p(alpha, y_hi);
+    for (auto f : {0.1, 0.3, 0.5, 0.7, 0.9}) {
+      auto cut = lo + f * (hi - lo);
+      auto p = (boost::math::gamma_p(alpha, beta * cut) - P_lo) / (P_hi - P_lo);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n)) << "cut " << cut;
+    }
   }
 }
 

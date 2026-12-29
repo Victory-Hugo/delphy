@@ -122,6 +122,7 @@ function(CheckGitSetup)
         -DBUILD_NUMBER=${BUILD_NUMBER}
         -DBUILD_PREV_GIT_HASH=${BUILD_PREV_GIT_HASH}
         -P ${CURRENT_LIST_DIR}/CheckGit.cmake
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         BYPRODUCTS ${post_configure_file}
         )
 

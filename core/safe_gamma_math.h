@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 
@@ -99,7 +100,42 @@ inline auto log_gamma_p_series(double a, double x) -> double {
   return a * std::log(x) - x - std::lgamma(a + 1.0) + std::log(sum);
 }
 
+// log Q(a, x) for x > a + 1, from the continued fraction of Gamma(a, x) (modified Lentz), without underflow:
+//   Gamma(a, x) = e^{-x} x^a / (x + 1 - a - 1 (1 - a) / (x + 3 - a - 2 (2 - a) / (x + 5 - a - ...)))
+inline auto log_gamma_q_continued_fraction(double a, double x) -> double {
+  CHECK_GT(x, a + 1.0) << "log_gamma_q_continued_fraction: needs x > a + 1, got a=" << a << ", x=" << x;
+  constexpr auto tiny = 1e-300;
+  auto b = x + 1.0 - a;
+  auto c = 1.0 / tiny;
+  auto d = 1.0 / b;
+  auto h = d;
+  for (auto i = 1; i < 10000; ++i) {
+    auto an = -i * (i - a);
+    b += 2.0;
+    d = an * d + b;
+    if (std::abs(d) < tiny) { d = tiny; }
+    c = b + an / c;
+    if (std::abs(c) < tiny) { c = tiny; }
+    d = 1.0 / d;
+    auto delta = d * c;
+    h *= delta;
+    if (std::abs(delta - 1.0) < 1e-16) { break; }
+  }
+  return -x + a * std::log(x) - std::lgamma(a) + std::log(h);
+}
+
 }  // namespace internal
+
+// Returns log(Q(a, x_min) - Q(a, x_max)) for x_min > a + 1 in log space, so that it stays finite where Q(a, x_min)
+// underflows (where safe_log_gamma_integral returns -inf)
+inline auto log_gamma_integral_in_upper_tail(double a, double x_min, double x_max) -> double {
+  CHECK_LT(x_min, x_max) << "log_gamma_integral_in_upper_tail: x_min must be < x_max, got "
+                          << x_min << " >= " << x_max;
+  auto log_q_hi = internal::log_gamma_q_continued_fraction(a, x_min);
+  if (std::isinf(x_max)) { return log_q_hi; }
+  auto log_q_lo = internal::log_gamma_q_continued_fraction(a, x_max);
+  return log_q_hi + std::log1p(-std::exp(log_q_lo - log_q_hi));
+}
 
 inline auto safe_log_gamma_integral(double a, double x_min, double x_max) -> double {
   CHECK_LT(x_min, x_max) << "safe_log_gamma_integral: x_min must be < x_max, got "
@@ -166,6 +202,24 @@ inline auto safe_sample_truncated_gamma(
     return std::clamp(0.5 * (a + b) / beta, lo, hi);
   }
 
+  if (not (Q_hi >= std::numeric_limits<double>::min()) && alpha >= 1.0 && y_lo > alpha + 1.0) {
+    // Far in the upper tail Q(alpha, y_lo) underflows and cannot be inverted: once it is subnormal it has lost
+    // most of its significant bits, and its inverse can fall short of y_lo by a relative 1e-4.  There the log density
+    // g(y) = (alpha - 1) log y - y is concave and decreasing, so its tangent at y_lo bounds it from above: draw
+    // y - y_lo from the exponential distribution of rate 1 - (alpha - 1) / y_lo truncated to [0, y_hi - y_lo] and
+    // accept with probability exp(g(y) - g(y_lo) - g'(y_lo) (y - y_lo)).
+    auto rate = 1.0 - (alpha - 1.0) / y_lo;
+    auto width = y_hi - y_lo;
+    auto mass = -std::expm1(-rate * width);  // 1 when y_hi is infinite
+    while (true) {
+      auto u = absl::Uniform(absl::IntervalOpenOpen, bitgen, 0.0, 1.0);
+      auto y = y_lo - std::log1p(-u * mass) / rate;
+      auto log_accept = (alpha - 1.0) * (std::log(y / y_lo) - (y - y_lo) / y_lo);
+      auto v = absl::Uniform(absl::IntervalOpenOpen, bitgen, 0.0, 1.0);
+      if (std::log(v) < log_accept) { return std::clamp(y / beta, lo, hi); }
+    }
+  }
+
   CHECK_LT(Q_lo, Q_hi) << "safe_sample_truncated_gamma: Q range is degenerate: "
                        << "Q_lo=" << Q_lo << " >= Q_hi=" << Q_hi;
 
@@ -173,12 +227,28 @@ inline auto safe_sample_truncated_gamma(
   auto rand_Q = absl::Uniform(absl::IntervalOpenClosed, bitgen, Q_lo, Q_hi);
 
   // Invert: Y = Q^{-1}(alpha, rand_Q) ~ Gamma(alpha, 1) in [y_lo, y_hi]
-  auto y = safe_gamma_q_inv(alpha, rand_Q);
+  auto y = 0.0;
+  constexpr auto k_lower_band = 1e-6;
+  if (1.0 - rand_Q < k_lower_band) {
+    // Within rounding of Q = 1 the inverse loses all precision and can land well below y_lo.  The draw fell in
+    // the band Q in (1 - k_lower_band, Q_hi], i.e. P = 1 - Q in [P(y_lo), k_lower_band), so redraw it uniformly
+    // there in P, which keeps its relative precision, and invert P instead.  Draws outside the band are unchanged.
+    auto P_lo = boost::math::gamma_p(alpha, y_lo, internal::gamma_policy{});
+    auto P_hi = std::min(k_lower_band, boost::math::gamma_p(alpha, y_hi, internal::gamma_policy{}));
+    auto rand_P = absl::Uniform(absl::IntervalOpenClosed, bitgen, P_lo, std::max(P_hi, P_lo));
+    y = (rand_P > 0.0) ? boost::math::gamma_p_inv(alpha, rand_P, internal::gamma_policy{}) : y_lo;
+  } else {
+    y = safe_gamma_q_inv(alpha, rand_Q);
+  }
 
   // Transform back to Gamma(alpha, beta)
   auto x = y / beta;
-  CHECK_GE(x, lo - 1e-6) << "safe_sample_truncated_gamma: sample x " << x << " < lo " << lo;
-  CHECK_LE(x, hi + 1e-6) << "safe_sample_truncated_gamma: sample x " << x << " > hi " << hi;
+  CHECK_GE(x, lo - 1e-6) << "safe_sample_truncated_gamma: sample x " << x << " < lo " << lo << std::setprecision(17)
+                         << " (alpha=" << alpha << ", beta=" << beta << ", hi=" << hi << ", Q_lo=" << Q_lo
+                         << ", Q_hi=" << Q_hi << ", rand_Q=" << rand_Q << ", y=" << y << ")";
+  CHECK_LE(x, hi + 1e-6) << "safe_sample_truncated_gamma: sample x " << x << " > hi " << hi << std::setprecision(17)
+                         << " (alpha=" << alpha << ", beta=" << beta << ", lo=" << lo << ", Q_lo=" << Q_lo
+                         << ", Q_hi=" << Q_hi << ", rand_Q=" << rand_Q << ", y=" << y << ")";
   x = std::clamp(x, lo, hi);
   return x;
 }

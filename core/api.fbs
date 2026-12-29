@@ -89,11 +89,36 @@ union PopModel {
 }
 
 
+// Settings and random number stream states of an opt-in move made at batch boundaries (the long-range regraft or the
+// local block update; see Run::Long_range_regraft_settings and Run::Local_block_settings).  grouped_constant_sites
+// holds 4 counts (A, C, G, T) per block; prng_states the text forms of the std::mt19937_64 streams (one for the
+// long-range regraft; choice, acceptance and paths for the local block update).  full_support and full_temperature
+// belong to the long-range regraft only (absent: the shortlist rule alone), as do cross_root,
+// move_missing_boundaries and remap_calibrations (absent: off).
+table BoundaryMove {
+  every: int32 (id: 0);
+  count: int32 (id: 1);
+  seed: uint64 (id: 2);
+  grouped_constant_sites: [int64] (id: 3);
+  prng_states: [string] (id: 4);
+  full_support: double = 0 (id: 5);
+  full_temperature: double = 36 (id: 6);
+  cross_root: bool = false (id: 7);
+  move_missing_boundaries: bool = false (id: 8);
+  remap_calibrations: bool = false (id: 9);
+  // Warm-up tuning of `count` (off while 0); after freezing, `count` is the tuned value
+  auto_tune_warmup_steps: int64 = 0 (id: 10);
+  auto_tune_frozen: bool = false (id: 11);
+  auto_tune_decided: int64 = 0 (id: 12);
+  auto_tune_accepted: int64 = 0 (id: 13);
+}
+
+
 // Run parameters
 // --------------
 
 table Params {
-  // Next free id: 66
+  // Next free id: 79
 
   step: int64   (id:  0);      // MCMC steps taken so far [unitless, >= 0]
   num_local_moves_per_global_move: int64 = -1 (id: 1);  // [unitless, >= 1].  -1 => use reasonable default
@@ -210,6 +235,30 @@ table Params {
   // when not the default; absent, as in every file written before these fields existed, means 0 and off.
   global_scale_anchors: int32 = 0 (id: 67);
   fast_global_step: bool = false (id: 68);
+
+  // Opt-in moves at batch boundaries, written only when on; absent, as in every file written before these fields
+  // existed, means off.  boundary_move_order: 0 long-range regrafts first, 1 local block updates first, when both are
+  // due after the same batch (Run::Boundary_move_order); written only when not 0.
+  long_range_regraft: BoundaryMove (id: 69);
+  local_block: BoundaryMove (id: 70);
+  boundary_move_order: int32 = 0 (id: 71);
+
+  // FreeRate site rates (doc/extended/freerate.md), written only when on; absent, as in every file written before
+  // these fields existed, means no FreeRate.  K weights and K strictly increasing rates with sum w = 1 and
+  // sum w r = 1, and the concentrations of the Dirichlet priors on w and on x = w r.  The category of every site is
+  // the index of its rate `nu` among freerate_rates.
+  freerate_weights: [float64] (id: 72);
+  freerate_rates: [float64] (id: 73);
+  freerate_weight_prior_concentration: float64 = 1.0 (id: 74);
+  freerate_share_prior_concentration: float64 = 1.0 (id: 75);
+
+  // Uncorrelated lognormal relaxed clock (doc/extended/relaxed_clock.md), written only when on; absent, as in
+  // every file written before these fields existed, means a strict clock.  `branch_rates` has one multiplier per
+  // node, indexed as the nodes of this file are, for the branch that ends at that node; the entry at the root is
+  // 1 and is not used.  The dispersion s is the standard deviation of log rho [dimensionless, > 0].
+  relaxed_clock_s: float64 = 0.0 (id: 76);
+  relaxed_clock_s_prior_mean: float64 = 0.0 (id: 77);
+  branch_rates: [float64] (id: 78);
 
   // Mpox hack
   mpox_hack_enabled: bool = false (id: 22);  // If true, use Andrew Rambaut's approximate APOBEC-aware model (see run.h)

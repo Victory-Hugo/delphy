@@ -596,70 +596,97 @@ auto randomize_mutation_times(Phylo_tree& tree, absl::BitGenRef bitgen) -> void 
   }
 }
 
-auto randomize_branch_mutation_times(
+auto draw_branch_mutation_times(
     Phylo_tree& tree,
     Branch_index X,
     absl::BitGenRef bitgen)
     -> Scratch_vector<Mutation> {
 
   const auto& old_mutations = tree.at(X).mutations;
-  
+  auto new_mutations = Scratch_vector<Mutation>(old_mutations.begin(), old_mutations.end());
+
   if (X == tree.root) {
     // Mutations above the root are not really mutations
-    return Scratch_vector<Mutation>(old_mutations.begin(), old_mutations.end());
+    return new_mutations;
   }
-  
+
+  auto num_mutations = std::ssize(old_mutations);
   auto P = tree.at(X).parent;
   auto t_X = tree.at(X).t;
   auto t_P = tree.at(P).t;
-  
-  // See if branch has multiply mutated sites (it rarely does)
-  auto mutated_sites = Scratch_flat_hash_set<Site_index>{};
-  mutated_sites.reserve(std::ssize(old_mutations));
+
+  // Label each mutated site in the order it is first seen, and note whether any site carries more
+  // than one mutation (it rarely does).
+  auto label_of_site = Scratch_flat_hash_map<Site_index, int>{};
+  label_of_site.reserve(num_mutations);
+  auto num_labels = 0;
   auto complicated = false;
-  for (auto& m : old_mutations) {
-    auto [it, inserted] = mutated_sites.insert(m.site);
-    if (not inserted) {
+  for (const auto& m : old_mutations) {
+    auto [it, inserted] = label_of_site.emplace(m.site, num_labels);
+    if (inserted) {
+      ++num_labels;
+    } else {
       complicated = true;  // This site has 2+ mutations
     }
   }
-  
-  auto new_mutations = Scratch_vector<Mutation>{};
-  new_mutations.reserve(std::ssize(old_mutations));
+
   if (not complicated) {
-    // Pick new mutation times uniformly
-    for (const auto& m : old_mutations) {
-      new_mutations.push_back(Mutation{m.from, m.site, m.to,
-          absl::Uniform(absl::IntervalOpenClosed, bitgen, t_P, t_X)});
+    // Every site mutated once, so the times are independent and need no ordering
+    for (auto& m : new_mutations) {
+      m.t = absl::Uniform(absl::IntervalOpenClosed, bitgen, t_P, t_X);
     }
-  } else {
-    // We have to treat each site separately, and propose new mutation times
-    // uniformly but in the same order.
-    // This path is intentionally written for clarity instead of speed because it is rare.
-    auto new_site_mut_times = Scratch_vector<double>{};
-    new_site_mut_times.reserve(std::ssize(old_mutations));
-    for (auto l : mutated_sites) {
-      new_site_mut_times.clear();
-      for (const auto& m : old_mutations) {
-        if (m.site == l) {
-          new_site_mut_times.push_back(absl::Uniform(absl::IntervalOpenClosed, bitgen, t_P, t_X));
-        }
-      }
-      std::ranges::sort(new_site_mut_times);
-      auto it = new_site_mut_times.begin();
-      for (const auto& m : old_mutations) {
-        if (m.site == l) {
-          CHECK(it != new_site_mut_times.end());
-          new_mutations.push_back(Mutation{m.from, m.site, m.to, *it});
-          ++it;
-        }
-      }
-      CHECK(it == new_site_mut_times.end());
+    return new_mutations;
+  }
+
+  // Some site mutated more than once.  Chain each site's mutations together in one pass over the
+  // branch, in the order they occur, so that each site is then served by walking its own chain.
+  auto first_of_label = Scratch_vector<int>(num_labels, -1);
+  auto last_of_label = Scratch_vector<int>(num_labels, -1);
+  auto next_at_site = Scratch_vector<int>(num_mutations, -1);
+  for (auto i = 0; i != num_mutations; ++i) {
+    auto label = label_of_site.at(old_mutations[i].site);
+    if (first_of_label[label] < 0) {
+      first_of_label[label] = i;
+    } else {
+      next_at_site[last_of_label[label]] = i;
+    }
+    last_of_label[label] = i;
+  }
+
+  // A site with k mutations gets k uniform times, sorted and handed out in the order its mutations
+  // occur: the states of that site then pass through the same sequence as before, at new times.
+  auto new_site_mut_times = Scratch_vector<double>{};
+  new_site_mut_times.reserve(num_mutations);
+  for (auto label = 0; label != num_labels; ++label) {
+    auto first = first_of_label[label];
+    if (next_at_site[first] < 0) {
+      new_mutations[first].t = absl::Uniform(absl::IntervalOpenClosed, bitgen, t_P, t_X);
+      continue;
+    }
+    new_site_mut_times.clear();
+    for (auto i = first; i >= 0; i = next_at_site[i]) {
+      new_site_mut_times.push_back(absl::Uniform(absl::IntervalOpenClosed, bitgen, t_P, t_X));
+    }
+    std::ranges::sort(new_site_mut_times);
+    auto next_time = new_site_mut_times.begin();
+    for (auto i = first; i >= 0; i = next_at_site[i]) {
+      DCHECK(next_time != new_site_mut_times.end());
+      new_mutations[i].t = *next_time;
+      ++next_time;
     }
   }
-  
+
+  return new_mutations;
+}
+
+auto randomize_branch_mutation_times(
+    Phylo_tree& tree,
+    Branch_index X,
+    absl::BitGenRef bitgen)
+    -> Scratch_vector<Mutation> {
+
+  auto new_mutations = draw_branch_mutation_times(tree, X, bitgen);
   sort_mutations(new_mutations);
-  
   return new_mutations;
 }
 

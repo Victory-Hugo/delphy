@@ -18,7 +18,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
 
 # Git hash in version string (adapted from https://jonathanhamberg.com/post/cmake-embedding-git-hash/)
-include(${CMAKE_SOURCE_DIR}/CheckGit.cmake)
+include(${PROJECT_SOURCE_DIR}/CheckGit.cmake)
 CheckGitSetup()
 
 # Set up common options
@@ -89,16 +89,16 @@ set(ABSL_PROPAGATE_CXX_STD ON)
 # If the patch has already been applied (e.g., on a reconfigure), git apply
 # --check --reverse will detect that and we skip it.  If the patch fails for
 # any other reason (e.g., Abseil was upgraded), the build fails loudly.
-set(_abseil_patch "${CMAKE_SOURCE_DIR}/patches/abseil-deterministic-hash-iteration.patch")
+set(_abseil_patch "${PROJECT_SOURCE_DIR}/patches/abseil-deterministic-hash-iteration.patch")
 execute_process(
   COMMAND git apply --check --reverse ${_abseil_patch}
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/third-party/abseil-cpp
+  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/third-party/abseil-cpp
   RESULT_VARIABLE _patch_already_applied
   OUTPUT_QUIET ERROR_QUIET)
 if(_patch_already_applied)
   execute_process(
     COMMAND git apply ${_abseil_patch}
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/third-party/abseil-cpp
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/third-party/abseil-cpp
     RESULT_VARIABLE _patch_result)
   if(_patch_result)
     message(FATAL_ERROR
@@ -132,24 +132,27 @@ if(EMSCRIPTEN)
   )
 endif()
 
-# Tests are built for WASM to both catch Clang compilation issues and to verify
-# WASM-specific functionality (e.g., gamma_q with promote_double<false> policy)
-include(FetchContent)
-# To update to latest GoogleTest release:
-# 1. Lookup latest commit SHA, e.g., at the top of https://github.com/google/googletest/commits/main
-# 2. Adapt the url below to use the commit SHA & bump timestamp in comment
-# 3. Recalculate and update the SHA256 of the artifact by running:
-#      curl -sL --output - https://github.com/google/googletest/archive/<COMMIT_SHA>.zip | sha256sum -
-FetchContent_Declare(
-  googletest
-  URL https://github.com/google/googletest/archive/d25e625364a2078c940da2cb1fcf098aa184fd9f.zip # 2022-04-18
-  URL_HASH SHA256=45085e7a631f9da804723b8c71a07a32b2ea2da6b699a4bf85039d4b6e1fb7dc
-  )
-# For Windows: Prevent overriding the parent project's compiler/linker settings
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+option(DELPHY_BUILD_TESTS "Build the unit tests and the verification programs" ON)
+if(DELPHY_BUILD_TESTS)
+  # Tests are built for WASM to both catch Clang compilation issues and to verify
+  # WASM-specific functionality (e.g., gamma_q with promote_double<false> policy)
+  include(FetchContent)
+  # To update to latest GoogleTest release:
+  # 1. Lookup latest commit SHA, e.g., at the top of https://github.com/google/googletest/commits/main
+  # 2. Adapt the url below to use the commit SHA & bump timestamp in comment
+  # 3. Recalculate and update the SHA256 of the artifact by running:
+  #      curl -sL --output - https://github.com/google/googletest/archive/<COMMIT_SHA>.zip | sha256sum -
+  FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/archive/d25e625364a2078c940da2cb1fcf098aa184fd9f.zip # 2022-04-18
+    URL_HASH SHA256=45085e7a631f9da804723b8c71a07a32b2ea2da6b699a4bf85039d4b6e1fb7dc
+    )
+  # For Windows: Prevent overriding the parent project's compiler/linker settings
+  set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
 
-add_subdirectory(tests)
+  add_subdirectory(tests)
+endif()
 
 # Set up delphy_ui executable if we have OpenGL and GLUT.
 if(SDL2_FOUND AND SDL2_ttf_FOUND)
@@ -165,8 +168,6 @@ if(NOT DEFINED EMSCRIPTEN)
   add_executable(delphy tools/delphy.cpp)
   target_include_directories(delphy PUBLIC tools)
   target_link_libraries(delphy delphy_core)
-  add_executable(delphy_spr_experiment EXCLUDE_FROM_ALL tools/delphy_spr_experiment.cpp)
-  target_link_libraries(delphy_spr_experiment delphy_core)
 
   add_executable(delphy_mcc tools/delphy_mcc.cpp)
   target_include_directories(delphy_mcc PUBLIC tools)
@@ -186,8 +187,6 @@ if(EMSCRIPTEN)
   # delphy WASM target
   add_executable(delphy tools/delphy_wasm.cpp)
   target_link_libraries(delphy delphy_core)
-  add_executable(delphy_spr_experiment EXCLUDE_FROM_ALL tools/delphy_spr_experiment.cpp)
-  target_link_libraries(delphy_spr_experiment delphy_core)
   target_link_options(delphy PRIVATE
     ${WASM_LINKER_FLAGS}
     --no-entry
@@ -208,6 +207,3 @@ if(EMSCRIPTEN)
     )
   endif()
 endif()
-
-add_subdirectory(b10test)
-add_subdirectory(b14test)

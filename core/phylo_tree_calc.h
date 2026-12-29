@@ -5,6 +5,7 @@
 
 #include "evo_model.h"
 #include "phylo_tree.h"
+#include "reference_rates.h"
 #include "sequence_overlay.h"
 
 namespace delphy {
@@ -79,17 +80,30 @@ auto calc_site_state_at(const Phylo_tree& tree, Phylo_tree_loc loc, Site_index l
 //                                               adjusted for state escape rate and relative mutation rates
 // lambda_i = sum_{l in xi_i} mu^(l) nu^(l) q_{s^(l)_i}
 //          = effective rate at which new mutations accumulate just above node i
+//
+// Under a relaxed clock the branch that ends at node b runs at rho_b times that rate (protocol M20).  The
+// functions below take the multipliers as `rho`, a span indexed by the node at the lower end of the branch; an
+// empty span means a strict clock, in which case every calculation below is bit-for-bit what it was before.
+// lambda_i itself does not depend on rho: the multiplier belongs to the branch, not to the node, which is what
+// keeps its caches and incremental updates untouched.
+
+// The rate multiplier of the branch that ends at `node`; an empty span means a strict clock
+inline auto rho_of(std::span<const double> rho, Node_index node) -> double {
+  return rho.empty() ? 1.0 : rho[node];
+}
 
 auto calc_T(const Phylo_tree& tree) -> double;
 auto calc_T_l_a(const Phylo_tree& tree) -> std::vector<Seq_vector<double>>;
 auto calc_Ttwiddle_l(
     const Phylo_tree& tree,
-    const Global_evo_model& evo)
+    const Global_evo_model& evo,
+    std::span<const double> rho = {})
     -> std::vector<double>;
 auto calc_Ttwiddle_a(const Phylo_tree& tree, std::span<const double> nu_l) -> Seq_vector<double>;
 auto calc_Ttwiddle_beta_a(
     const Phylo_tree& tree,
-    const Global_evo_model& evo)
+    const Global_evo_model& evo,
+    std::span<const double> rho = {})
     -> Partition_vector<Seq_vector<double>>;
 // The same, with the nu-weighted count of the sites in each state of the reference sequence, per partition, supplied by the
 // caller.  That count is the only part of the calculation that visits every site, and it depends only on the reference
@@ -98,7 +112,8 @@ auto calc_Ttwiddle_beta_a(
 auto calc_Ttwiddle_beta_a(
     const Phylo_tree& tree,
     const Global_evo_model& evo,
-    Partition_vector<Seq_vector<double>> ref_ntwiddle_beta_a)
+    Partition_vector<Seq_vector<double>> ref_ntwiddle_beta_a,
+    std::span<const double> rho = {})
     -> Partition_vector<Seq_vector<double>>;
 auto calc_ref_ntwiddle_beta_a(
     const Real_sequence& ref_sequence,
@@ -118,12 +133,12 @@ auto calc_lambda_at_node(
     const Phylo_tree& tree,
     Node_index node,
     const Global_evo_model& evo,
-    const std::vector<double>& ref_cum_Q_l)
+    Rate_view ref_cum_Q_l)
     -> double;
 auto calc_lambda_i(
     const Phylo_tree& tree,
     const Global_evo_model& evo,
-    const std::vector<double>& ref_cum_Q_l)
+    Rate_view ref_cum_Q_l)
     -> Node_vector<double>;
 auto recalc_lambda_i_upstream(
     const Phylo_tree& tree,
@@ -131,19 +146,19 @@ auto recalc_lambda_i_upstream(
     Node_index ancestor,
     const Global_evo_model& evo,
     Node_vector<double>& lambda_i,
-    const std::vector<double>& ref_cum_Q_l)
+    Rate_view ref_cum_Q_l)
     -> void;
 
 template<typename Alloc>
 auto calc_delta_lambda_across_missations(
     const Global_evo_model& evo,
     const Real_sequence& ref_sequence,
-    const std::vector<double>& ref_cum_Q_l,
+    Rate_view ref_cum_Q_l,
     const Missation_map<Alloc>& missations)
     -> double {
   auto result = 0.0;
   for (const auto& [mi_start, mi_end] : missations.intervals) {
-    result -= ref_cum_Q_l[mi_end] - ref_cum_Q_l[mi_start];
+    result -= ref_cum_Q_l.range(mi_start, mi_end);
   }
   for (const auto& [mi_site, mi_from] : missations.from_states) {
     auto l = mi_site;
@@ -157,7 +172,7 @@ template<typename Alloc1, typename Alloc2>
 auto calc_delta_lambda_across_branch(
     const Global_evo_model& evo,
     const Real_sequence& ref_sequence,
-    const std::vector<double>& ref_cum_Q_l,
+    Rate_view ref_cum_Q_l,
     const Mutation_list<Alloc1>& mutations,
     const Missation_map<Alloc2>& missations)
     -> double {
@@ -181,13 +196,15 @@ auto calc_log_root_prior(
     -> double;
 auto calc_log_G_below_root(
     const Phylo_tree& tree,
-    const Global_evo_model& evo)
+    const Global_evo_model& evo,
+    std::span<const double> rho = {})
     -> double;
 auto calc_log_G_below_root(
     const Phylo_tree& tree,
     const Global_evo_model& evo,
     const Node_vector<double>& lambda_i,
-    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition)
+    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition,
+    std::span<const double> rho = {})
     -> double;
 
 auto calc_branch_log_G(
@@ -195,29 +212,70 @@ auto calc_branch_log_G(
     Branch_index X,
     double lambda_X,
     const Global_evo_model& evo,
-    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition)
+    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition,
+    double rho_X = 1.0)
     -> double;
 
+// `rho_X` multiplies every rate on the branch: the exposure and the rate of each explicit mutation.  With the
+// default 1.0 the arithmetic is exactly what it was before the relaxed clock existed.
 template<typename Mutation_range>
 auto calc_branch_log_G(
     double t_P,
     double t_X,
     double lambda_X,
     const Global_evo_model& evo,
-    const Mutation_range& mutations)
+    const Mutation_range& mutations,
+    double rho_X = 1.0)
     -> double {
   // Branch genetic prior of P-X branch in the absence of mutations
-  auto result = -lambda_X * (t_X - t_P);
+  auto result = -rho_X * lambda_X * (t_X - t_P);
   
   // Correct for mutations
   for (const auto& m : mutations | std::views::reverse) {
     auto l = m.site;
     // Remove contribution to log(G) from segment [t_P,m.t) when state is `m.to`
     // and replace it with the analogous contribution when state is `m.from`
-    result -= evo.mu_l(l) * evo.nu_l[l] * (evo.q_l_a(l, m.from) - evo.q_l_a(l, m.to)) * (m.t - t_P);
-    result += std::log(evo.mu_l(l) * evo.nu_l[l] * evo.q_l_ab(l, m.from, m.to));
+    result -= rho_X * evo.mu_l(l) * evo.nu_l[l] * (evo.q_l_a(l, m.from) - evo.q_l_a(l, m.to)) * (m.t - t_P);
+    result += std::log(rho_X * evo.mu_l(l) * evo.nu_l[l] * evo.q_l_ab(l, m.from, m.to));
   }
   
+  return result;
+}
+
+// The change in a branch's genetic prior when the mutations keep their substitutions, their branch and
+// the order in which each site's mutations occur, and only their times move.  Element i of
+// `new_mutations` must be the same substitution as element i of `old_mutations`, which is what
+// `draw_branch_mutation_times` guarantees; pairing by position in two time-sorted histories would be
+// wrong, because sorting mixes the sites together.
+//
+// Every factor of `calc_branch_log_G` then cancels except the exposure of each mutation: the branch has
+// the same length, so `-rho_X * lambda_X * (t_X - t_P)` is unchanged, and each mutation keeps its rate
+// `q_l_ab(from, to)`, so its logarithm is unchanged.  What is left is the time each mutation spends in
+// its `from` state rather than its `to` state.  This is an algebraic identity, not an approximation, so
+// it differs from the difference of two full evaluations only by floating-point summation order.
+template<typename Old_mutation_range, typename New_mutation_range>
+auto calc_branch_log_G_time_delta(
+    const Global_evo_model& evo,
+    const Old_mutation_range& old_mutations,
+    const New_mutation_range& new_mutations,
+    double rho_X = 1.0)
+    -> double {
+  DCHECK_EQ(std::ssize(old_mutations), std::ssize(new_mutations));
+
+  auto result = 0.0;
+  for (auto i = std::ssize(old_mutations); i != 0; ) {
+    --i;
+    const auto& old_m = old_mutations[i];
+    const auto& new_m = new_mutations[i];
+    DCHECK_EQ(old_m.site, new_m.site);
+    DCHECK_EQ(old_m.from, new_m.from);
+    DCHECK_EQ(old_m.to, new_m.to);
+
+    auto l = old_m.site;
+    result -= rho_X * evo.mu_l(l) * evo.nu_l[l]
+        * (evo.q_l_a(l, old_m.from) - evo.q_l_a(l, old_m.to)) * (new_m.t - old_m.t);
+  }
+
   return result;
 }
 
@@ -227,7 +285,8 @@ auto calc_path_log_G(
     Node_index B,
     const Global_evo_model& evo,
     const Node_vector<double>& lambda_i,
-    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition)
+    const Partition_vector<Seq_vector<int>>& state_frequencies_of_ref_sequence_per_partition,
+    std::span<const double> rho = {})
     -> double;
 
 auto calc_num_muts(const Phylo_tree& tree) -> int;
