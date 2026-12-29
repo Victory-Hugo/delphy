@@ -71,6 +71,16 @@ TEST(Run_config_test, table_check_reports_unmapped_and_unregistered_options) {
   EXPECT_THROW(check_config_option_table(without_one), Run_config_error);
 }
 
+TEST(Run_config_test, history_and_model_controls_round_trip) {
+  auto config = read_config_text(
+      "[schedule]\nhistory-gibbs = true\nhistory-gibbs-mode = mix-both\nhistory-storage = cached\n"
+      "split-model = true\ncount-rates = true\n[output]\nhistory-profile = counts\n");
+  EXPECT_THAT(config_settings_to_args(config.settings),
+              testing::ElementsAre("--v0-history-gibbs=true", "--v0-history-gibbs-mode=mix-both",
+                                   "--v0-history-storage=cached", "--v0-split-model=true",
+                                   "--v0-count-rates=true", "--v0-history-profile=counts"));
+}
+
 TEST(Run_config_test, settings_are_grouped_by_section_and_the_last_value_wins) {
   auto settings = make_config_settings({
       {"v0-steps", "1000"},
