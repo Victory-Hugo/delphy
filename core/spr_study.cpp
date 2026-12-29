@@ -467,13 +467,10 @@ auto Spr_study::pick_time_in_region(int region_idx, absl::BitGenRef bitgen) cons
     double rand_s;
     if (x_max < 0.01) {
       // Power-law fallback: sample s from s^{fm} on [s_min, s_max]
-      // via inverse CDF: s = (s_min^a + U (s_max^a - s_min^a))^{1/a}
       // TODO: Perhaps this power-law fallback should just be part of safe_sample_truncated_gamma?
       auto alpha = f * m + 1;
       auto U = absl::Uniform(absl::IntervalOpenOpen, bitgen, 0.0, 1.0);
-      auto s_min_a = std::pow(s_min, alpha);
-      auto s_max_a = std::pow(s_max, alpha);
-      rand_s = std::pow(s_min_a + U * (s_max_a - s_min_a), 1.0 / alpha);
+      rand_s = sample_truncated_power_law(s_min, s_max, alpha, U);
     } else {
       // Doubly-truncated Gamma via inverse CDF.  When x_max is large (normal case),
       // Q_min ~= 0 and this is nearly identical to the one-sided truncation used in
@@ -545,10 +542,7 @@ auto Spr_study::log_alpha_in_region(int region_idx, double t) const -> double {
       auto alpha = f * m + 1;
       return log_p_region +
           std::numbers::ln2 +
-          std::log(alpha) +
-          (alpha - 1) * std::log(s) +
-          -alpha*std::log(s_max) +
-          -std::log1p(-std::pow(s_min / s_max, alpha));
+          log_truncated_power_law_density(s_min, s_max, alpha, s);
     } else {
       // Doubly-truncated Gamma density.  When x_max is large (normal case),
       // Q(fm+1, x_max) ~= 0, and the result is nearly identical to the one-sided

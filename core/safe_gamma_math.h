@@ -301,6 +301,54 @@ inline auto safe_sample_truncated_gamma(
   return x;
 }
 
+// The truncated power law p(x) = alpha x^{alpha - 1} / (hi^alpha - lo^alpha) on [lo, hi], which is the
+// limit of a Gamma(alpha, beta) truncated to that interval as beta hi -> 0.  Both functions below are
+// written in terms of
+//
+//   w = (lo / hi)^alpha,
+//
+// and they never form lo^alpha or hi^alpha on their own: those two powers overflow to infinity for
+// perfectly ordinary arguments -- lo = 1e4, hi = 1e6 and alpha = 81 puts both of them past 1e308 -- and
+// the inverse CDF then evaluates infinity - infinity and samples a nan.  The ratio stays representable
+// wherever the distribution itself makes sense, because 0 <= w <= 1.
+//
+// `one_minus_power_ratio` returns 1 - w, computed so that it keeps its relative accuracy when the
+// interval is narrow and w is within rounding of one: there log(1 - w) is what both functions need, and
+// forming w first would round it to zero and send the density to infinity.  It returns exactly 1 when w
+// underflows (the deep-tail case, including lo = 0) and exactly 0 for a zero-width interval.
+inline auto one_minus_power_ratio(double lo, double hi, double alpha) -> double {
+  CHECK_GE(lo, 0.0) << "one_minus_power_ratio: lo must be >= 0, got " << lo;
+  CHECK_LE(lo, hi) << "one_minus_power_ratio: lo must be <= hi, got " << lo << " > " << hi;
+  CHECK_GT(alpha, 0.0) << "one_minus_power_ratio: alpha must be > 0, got " << alpha;
+  if (lo <= 0.0) { return 1.0; }
+  if (lo == hi) { return 0.0; }
+  // log(lo / hi) as log1p((lo - hi) / hi), which keeps its relative accuracy as lo -> hi
+  return -std::expm1(alpha * std::log1p((lo - hi) / hi));
+}
+
+// Draws from that power law given `u` uniform on (0, 1), by the inverse CDF
+//   x = (lo^alpha + u (hi^alpha - lo^alpha))^{1/alpha} = hi (u + (1 - u) w)^{1/alpha},
+// with the second factor evaluated as 1 - (1 - u)(1 - w) so that a narrow interval keeps its precision.
+// Where w has underflowed, (1 - u) (1 - w) would lose a small u against one, so u^{1/alpha} is used
+// directly.  The result is in [lo, hi] for every u in (0, 1), and is exactly hi for a zero-width interval.
+inline auto sample_truncated_power_law(double lo, double hi, double alpha, double u) -> double {
+  CHECK_GT(u, 0.0) << "sample_truncated_power_law: u must be in (0, 1), got " << u;
+  CHECK_LE(u, 1.0) << "sample_truncated_power_law: u must be in (0, 1], got " << u;
+  auto one_minus_w = one_minus_power_ratio(lo, hi, alpha);
+  auto log_factor = (one_minus_w >= 1.0) ? std::log(u) : std::log1p(-(1.0 - u) * one_minus_w);
+  return std::clamp(hi * std::exp(log_factor / alpha), lo, hi);
+}
+
+// log p(x) of that same power law, so that the proposal density and the draw above agree by construction.
+// Both the forward and the reverse proposal density go through here.  A zero-width interval has no density:
+// there 1 - w is zero and the result is +infinity, as the degenerate limit requires.
+inline auto log_truncated_power_law_density(double lo, double hi, double alpha, double x) -> double {
+  return std::log(alpha)
+      + (alpha - 1.0) * std::log(x)
+      + -alpha * std::log(hi)
+      + -std::log(one_minus_power_ratio(lo, hi, alpha));
+}
+
 }  // namespace delphy
 
 #endif  // DELPHY_SAFE_GAMMA_MATH_H_

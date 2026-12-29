@@ -565,4 +565,127 @@ TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailWithInfiniteUpperBound) {
 }
 
 
+// The truncated power law of the above-root SPR proposal (see Spr_study::pick_time_in_region), whose
+// inverse CDF used to be evaluated as (s_min^alpha + U (s_max^alpha - s_min^alpha))^(1/alpha).  Both
+// powers overflow to infinity for ordinary arguments -- the first row below puts them at 1e324 and
+// 1e486 -- so the expression evaluated infinity - infinity and the proposal drew a nan.  The references
+// are 100-digit values of the same closed form computed outside the build (mpmath, exact double inputs).
+struct Power_law_case {
+  double s_min;
+  double s_max;
+  double alpha;
+  double u;
+  double expected_s;
+  double expected_log_density;
+};
+
+TEST(SafeGammaMathTest, SampleTruncatedPowerLawMatchesTheClosedFormWhereThePowersOverflow) {
+  for (auto [s_min, s_max, alpha, u, expected_s, expected_log_density] : std::vector<Power_law_case>{
+      // The regression case: s_min^alpha and s_max^alpha are both past DBL_MAX
+      {1.0e4, 1.0e6, 81.0, 0.5, 991479.137495678017, -10.1056512112522752},
+      // A zero lower bound, which is the same draw once (s_min / s_max)^alpha has underflowed
+      {0.0, 1.0e6, 81.0, 0.5, 991479.137495678017, -10.1056512112522752},
+      // alpha = 1 is the uniform draw the formula must still reproduce
+      {1.0e4, 1.0e6, 1.0, 0.25, 257500.0, -13.8054602221107727},
+      // Extreme parameters on both ends of the interval and a large shape
+      {1.0e-6, 1.0e9, 400.0, 0.9, 999736633.397929389, -14.8368984042071109},
+      // An interval 1e-12 wide in relative terms, where forming (s_min / s_max)^alpha first would
+      // round it to one and send the density to infinity
+      {1.0e5, 100000.00000010002, 40.0, 0.3, 100000.000000030005, 16.1179425290286247},
+      // A draw from the very bottom of the interval, where 1 - u loses u against one
+      {1.0e4, 1.0e6, 81.0, 1.0e-12, 710970.943231243475, -36.7109588017397842},
+  }) {
+    SCOPED_TRACE(absl::StrFormat("s_min %g, s_max %.17g, alpha %g, u %g", s_min, s_max, alpha, u));
+
+    auto s = sample_truncated_power_law(s_min, s_max, alpha, u);
+    EXPECT_TRUE(std::isfinite(s));
+    EXPECT_GE(s, s_min);
+    EXPECT_LE(s, s_max);
+    EXPECT_NEAR(s, expected_s, 1e-14 * std::abs(expected_s));
+
+    // The density is evaluated at the reference point, not at the draw, so that the two are checked
+    // independently of one another.
+    auto log_density = log_truncated_power_law_density(s_min, s_max, alpha, expected_s);
+    EXPECT_NEAR(log_density, expected_log_density, 1e-12 * std::abs(expected_log_density));
+  }
+}
+
+TEST(SafeGammaMathTest, OneMinusPowerRatioKeepsItsPrecisionOnNarrowIntervals) {
+  // 1 - (s_min / s_max)^alpha.  Computing the power first gives exactly 1 for the narrow rows, and
+  // -log(1 - 1) = infinity in the density.
+  EXPECT_EQ(one_minus_power_ratio(1.0e4, 1.0e6, 81.0), 1.0);  // the ratio has underflowed
+  EXPECT_EQ(one_minus_power_ratio(0.0, 1.0e6, 81.0), 1.0);    // a zero lower bound
+  EXPECT_EQ(one_minus_power_ratio(1.0e6, 1.0e6, 5.0), 0.0);   // a zero-width interval
+  EXPECT_NEAR(one_minus_power_ratio(3.0, 7.0, 2.0), 0.816326530612244898, 1e-15);
+  EXPECT_NEAR(one_minus_power_ratio(1.0e5, 100000.00000010002, 40.0),
+              4.00061253450058978e-11, 1e-15 * 4.0e-11);
+  // One ulp apart: still strictly positive and of the right order (alpha * ulp / s_max)
+  auto s_min = 1.0e5;
+  auto s_max = std::nextafter(s_min, std::numeric_limits<double>::infinity());
+  auto one_minus_w = one_minus_power_ratio(s_min, s_max, 40.0);
+  EXPECT_GT(one_minus_w, 0.0);
+  EXPECT_NEAR(one_minus_w, 40.0 * (s_max - s_min) / s_max, 1e-6 * one_minus_w);
+}
+
+TEST(SafeGammaMathTest, SampleTruncatedPowerLawOnDegenerateIntervals) {
+  // A zero-width interval leaves one point, which every draw must return exactly -- not a nan, and
+  // not a value outside [s_min, s_max].
+  for (auto s : {1.0e-6, 1.0, 1.0e6}) {
+    SCOPED_TRACE(s);
+    for (auto u : {1e-12, 0.25, 0.5, 1.0}) {
+      EXPECT_EQ(sample_truncated_power_law(s, s, 81.0, u), s);
+    }
+    // The degenerate limit has no finite density
+    EXPECT_TRUE(std::isinf(log_truncated_power_law_density(s, s, 81.0, s)));
+  }
+
+  // Adjacent floats: every draw lands in the two-value interval
+  auto s_min = 1.0e5;
+  auto s_max = std::nextafter(s_min, std::numeric_limits<double>::infinity());
+  for (auto u : {1e-12, 0.25, 0.5, 1.0}) {
+    auto s = sample_truncated_power_law(s_min, s_max, 40.0, u);
+    EXPECT_GE(s, s_min);
+    EXPECT_LE(s, s_max);
+  }
+  EXPECT_TRUE(std::isfinite(log_truncated_power_law_density(s_min, s_max, 40.0, s_min)));
+}
+
+TEST(SafeGammaMathTest, SampleTruncatedPowerLawFollowsItsOwnDensity) {
+  // The draw and the density must describe the same distribution, since the Metropolis-Hastings ratio
+  // divides one by the other.  Check the sampler against the CDF implied by the density,
+  //   F(x) = ((x / s_max)^alpha - w) / (1 - w),
+  // evaluated here by numerically integrating exp(log_truncated_power_law_density) over the interval.
+  for (auto [s_min, s_max, alpha] : std::vector<std::tuple<double, double, double>>{
+      {1.0e4, 1.0e6, 81.0}, {1.0e4, 1.0e6, 1.0}, {1.0e4, 1.0e6, 3.5}, {0.0, 1.0e6, 12.0}}) {
+    SCOPED_TRACE(absl::StrFormat("s_min %g, s_max %g, alpha %g", s_min, s_max, alpha));
+
+    constexpr auto n = 20000;
+    auto bitgen = std::mt19937{12345};
+    auto samples = std::vector<double>{};
+    samples.reserve(n);
+    for (auto i = 0; i != n; ++i) {
+      auto u = std::uniform_real_distribution<double>{
+          std::numeric_limits<double>::min(), 1.0}(bitgen);
+      samples.push_back(sample_truncated_power_law(s_min, s_max, alpha, u));
+    }
+
+    for (auto frac : {0.1, 0.3, 0.5, 0.7, 0.9}) {
+      auto cut = s_min + frac * (s_max - s_min);
+      // P(X <= cut) by the trapezoid rule on exp(log density); the integrand is smooth here.
+      constexpr auto steps = 20000;
+      auto p = 0.0;
+      auto h = (cut - s_min) / steps;
+      for (auto i = 0; i <= steps; ++i) {
+        auto x = s_min + i * h;
+        if (x <= 0.0) { continue; }
+        auto weight = (i == 0 || i == steps) ? 0.5 : 1.0;
+        p += weight * h * std::exp(log_truncated_power_law_density(s_min, s_max, alpha, x));
+      }
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-3)
+          << "cut " << cut;
+    }
+  }
+}
+
 }  // namespace delphy
