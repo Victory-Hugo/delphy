@@ -507,4 +507,383 @@ TEST(Subst_model_test, a_grouping_can_be_named_back) {
                                    Frequency_mode::estimated).empty());
 }
 
+
+// Builds a model with the given frequencies, JC exchangeabilities and mu = 1.
+auto model_with_frequencies(std::array<double, 4> pi) -> Subst_model {
+  return make_model("000000", {1.0}, pi);
+}
+
+// The largest off-diagonal rate of `model`, and its mean substitution rate.
+auto worst_rate_and_mean(const Subst_model& model) -> std::pair<double, double> {
+  auto evo = model.derive_site_evo_model();
+  auto worst = 0.0;
+  auto mean = 0.0;
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) {
+      if (a != b) { worst = std::max(worst, evo.q_ab[a][b]); }
+    }
+    mean -= model.pi_a[a] * evo.q_ab[a][a];
+  }
+  return {worst, mean};
+}
+
+TEST(Subst_model_test, frequencies_too_extreme_for_the_normalization_are_refused) {
+  // Each frequency lies strictly between 0 and 1 and they sum to 1 to within the tolerance, yet the
+  // scale factor pi^T r pi shrinks until dividing by it overflows, and every rate out of the rare
+  // states comes out infinite.
+  auto overflowing = model_with_frequencies({1.0 - 1e-10, 1e-320, 1e-320, 1e-320});
+  auto [worst, mean] = worst_rate_and_mean(overflowing);
+  EXPECT_FALSE(std::isfinite(worst));
+  EXPECT_FALSE(std::isfinite(mean));
+  try {
+    overflowing.validate();
+    FAIL() << "expected a refusal";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("too extreme for the mean rate "
+                                                          "normalization"));
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("The smallest frequency is"));
+  }
+
+  // The first step past the representable range in this family.
+  EXPECT_THROW(model_with_frequencies({1.0 - 1e-10, 5e-310, 5e-310, 5e-310}).validate(),
+               std::invalid_argument);
+}
+
+TEST(Subst_model_test, extreme_but_representable_frequencies_are_still_accepted) {
+  // The bound is the representability of the matrix and nothing tighter: a rate of 1.7e299 is
+  // extreme but perfectly finite, and the mean rate still comes out at one.
+  auto skewed = model_with_frequencies({1.0 - 1e-10, 1e-300, 1e-300, 1e-300});
+  EXPECT_NO_THROW(skewed.validate());
+  auto [worst, mean] = worst_rate_and_mean(skewed);
+  EXPECT_TRUE(std::isfinite(worst));
+  EXPECT_NEAR(worst / 1.6666666666666666e+299, 1.0, 1e-9);
+  EXPECT_NEAR(mean, 1.0, 1e-15);
+
+  // The last step inside the representable range in this family: 1.7e308 against a largest double
+  // of 1.8e308.
+  auto edge = model_with_frequencies({1.0 - 1e-10, 1e-309, 1e-309, 1e-309});
+  EXPECT_NO_THROW(edge.validate());
+  EXPECT_TRUE(std::isfinite(worst_rate_and_mean(edge).first));
+
+  // A lower bound on each frequency would have to reject these, but there is nothing wrong with
+  // them: two frequencies near one half keep the scale factor at ~0.5 whatever the other two do.
+  auto two_large = model_with_frequencies({0.5, 0.5 - 2e-320, 1e-320, 1e-320});
+  EXPECT_NO_THROW(two_large.validate());
+  auto [two_large_worst, two_large_mean] = worst_rate_and_mean(two_large);
+  EXPECT_TRUE(std::isfinite(two_large_worst));
+  EXPECT_NEAR(two_large_mean, 1.0, 1e-15);
+}
+
+// For uniform frequencies and {eps, big, eps, eps, eps, 1}, c = (big + 1 + 4 eps) / 8.
+// Each exchangeability of size eps gives a rate of 2 eps / (big + 1 + 4 eps).
+auto model_with_exchangeability_ratio(double eps, double big) -> Subst_model {
+  return make_model("012345", {eps, big, eps, eps, eps, 1.0}, {0.25, 0.25, 0.25, 0.25});
+}
+
+TEST(Subst_model_test, exchangeabilities_too_extreme_for_the_normalization_are_refused) {
+  // Here c = 1.25e299.  The four exchangeabilities of 1e-100 each give two rates of
+  // about 2e-401, which round to zero.  The A-G and G-T rates remain positive.
+  auto underflowing = make_model("012345", {1e-100, 1e300, 1e-100, 1e-100, 1e-100, 1.0},
+                                 {0.25, 0.25, 0.25, 0.25});
+  auto evo = underflowing.derive_site_evo_model();
+
+  // C is isolated.  A and T can still communicate through G.
+  auto zeros = std::vector<std::string>{};
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) {
+      if (a == b) { continue; }
+      EXPECT_TRUE(std::isfinite(evo.q_ab[a][b])) << a << b;
+      if (evo.q_ab[a][b] == 0.0) { zeros.push_back(std::string{} + to_char(a) + to_char(b)); }
+    }
+  }
+  EXPECT_THAT(zeros, testing::ElementsAre("AC", "AT", "CA", "CG", "CT", "GC", "TA", "TC"));
+
+  // The mean still rounds to one.
+  auto [worst, mean] = worst_rate_and_mean(underflowing);
+  EXPECT_TRUE(std::isfinite(worst));
+  EXPECT_EQ(mean, 1.0);
+
+  // The uniform distribution remains stationary by symmetry, but is no longer unique.
+  // Starting in C, the process stays there at every time.
+  for (auto t : {1.0, 1e6, 1e12}) {
+    auto p = transition_matrix(evo, t);
+    EXPECT_NEAR(static_cast<double>(p[index_of(C)][index_of(C)]), 1.0, 1e-12) << t;
+    EXPECT_NEAR(static_cast<double>(p[index_of(C)][index_of(C)]) - underflowing.pi_a[C], 0.75, 1e-12)
+        << t;
+  }
+
+  try {
+    underflowing.validate();
+    FAIL() << "expected a refusal";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("works out to 0"));
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("not a finite positive number"));
+    EXPECT_THAT(std::string{e.what()},
+                testing::HasSubstr("too extreme for the mean rate normalization"));
+    EXPECT_THAT(std::string{e.what()},
+                testing::HasSubstr("only the ratios of the exchangeabilities matter"));
+  }
+
+  // For these parameters the smaller rates are representable in the first case only.
+  EXPECT_NO_THROW(model_with_exchangeability_ratio(1e-100, 1e223).validate());
+  EXPECT_THROW(model_with_exchangeability_ratio(1e-100, 1e224).validate(), std::invalid_argument);
+
+  // Repeat with smaller values of eps and big, keeping the G-T rate fixed at one.
+  EXPECT_NO_THROW(model_with_exchangeability_ratio(1e-200, 1e123).validate());
+  EXPECT_THROW(model_with_exchangeability_ratio(1e-200, 1e124).validate(), std::invalid_argument);
+}
+
+TEST(Subst_model_test, frequencies_can_tip_otherwise_usable_exchangeabilities_into_the_underflow) {
+  // An underflow driven by the frequencies alone does not exist.  With every exchangeability equal
+  // the scale factor is c = 2 sum_{a<b} pi_a pi_b, which is largest at the uniform vector, where it
+  // is 3/4; so q_ab = pi_b / c >= (4/3) pi_b, and every pi_b that passes the support check is a
+  // positive double.  Extreme frequencies therefore overflow, which the finite half of the check has
+  // always caught, and never underflow.
+  for (auto d : {1e-5, 1e-10, 1e-15}) {
+    auto rare = model_with_frequencies({1.0 - 3.0 * d, d, d, d});
+    EXPECT_NO_THROW(rare.validate()) << d;
+    auto evo = rare.derive_site_evo_model();
+    for (auto a : k_all_real_seq_letters) {
+      for (auto b : k_all_real_seq_letters) {
+        if (a != b) { EXPECT_GT(evo.q_ab[a][b], 0.0) << d << " " << a << b; }
+      }
+    }
+  }
+
+  // What the frequencies can do is tip exchangeabilities that are usable on their own.  With
+  // s_AG = 1e300 and every other exchangeability at one, the ratio is 1e300 and uniform frequencies
+  // give an ordinary matrix whose smallest entry is 2e-300.
+  auto wide = make_model("012345", {1.0, 1e300, 1.0, 1.0, 1.0, 1.0}, {0.25, 0.25, 0.25, 0.25});
+  EXPECT_NO_THROW(wide.validate());
+  EXPECT_NEAR(wide.derive_site_evo_model().q_ab[G][T] / 2e-300, 1.0, 1e-9);
+
+  // Holding A and G near one half keeps c at 5e299 while shrinking the numerator pi_b, and the rates
+  // into the rare states reach zero even though the exchangeabilities have not changed.
+  auto tipped = make_model("012345", {1.0, 1e300, 1.0, 1.0, 1.0, 1.0}, {0.5, 1e-24, 0.5, 1e-24});
+  EXPECT_EQ(tipped.derive_site_evo_model().q_ab[A][C], 0.0);
+  EXPECT_THROW(tipped.validate(), std::invalid_argument);
+}
+
+TEST(Subst_model_test, subnormal_but_nonzero_rates_are_still_accepted) {
+  // The refusal is of rates that are not strictly positive, not of rates that are not normal: two
+  // frequencies near one half keep the scale factor at about 0.5 whatever the other two do, and the
+  // rates into the rare states come out as subnormal doubles rather than as zero.  Those models are
+  // usable and must stay accepted.
+  auto two_large = model_with_frequencies({0.5, 0.5 - 2e-320, 1e-320, 1e-320});
+  EXPECT_NO_THROW(two_large.validate());
+  auto evo = two_large.derive_site_evo_model();
+  auto smallest = std::numeric_limits<double>::infinity();
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) {
+      if (a != b) {
+        EXPECT_GT(evo.q_ab[a][b], 0.0) << a << b;
+        smallest = std::min(smallest, evo.q_ab[a][b]);
+      }
+    }
+  }
+  EXPECT_LT(smallest, std::numeric_limits<double>::min());  // subnormal, and still accepted
+  EXPECT_GT(smallest, 0.0);
+
+  // This example rounds to the smallest positive subnormal double.
+  auto edge = model_with_exchangeability_ratio(1e-100, 6e223);
+  EXPECT_NO_THROW(edge.validate());
+  auto edge_evo = edge.derive_site_evo_model();
+  EXPECT_EQ(edge_evo.q_ab[A][C], std::numeric_limits<double>::denorm_min());
+}
+
+TEST(Subst_model_test, a_non_zero_exchangeability_diagonal_is_refused) {
+  auto r_ab = Seq_matrix<double>{0.0};
+  for (auto i = 0; i != k_num_exchangeabilities; ++i) {
+    auto [a, b] = exchangeability_pairs()[i];
+    r_ab[a][b] = 1.0;
+    r_ab[b][a] = 1.0;
+  }
+  auto pi_a = Seq_vector<double>{1.0 / k_num_real_seq_letters};
+  EXPECT_NO_THROW(derive_site_evo_model_from_exchangeabilities(1.0, r_ab, pi_a));
+
+  // Left unchecked, this normalizes against a scale factor that counts a substitution of A for
+  // itself, and the mean substitution rate silently comes out at 0.70588 instead of 1.
+  r_ab[A][A] = 5.0;
+  try {
+    derive_site_evo_model_from_exchangeabilities(1.0, r_ab, pi_a);
+    FAIL() << "expected a refusal";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("exchangeability of A with itself is 5"));
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("must be zero"));
+  }
+}
+
+TEST(Subst_model_test, frequency_modes_round_trip_through_their_names) {
+  for (auto mode : {Frequency_mode::equal, Frequency_mode::fixed, Frequency_mode::estimated}) {
+    EXPECT_EQ(frequency_mode_from_string(to_string(mode)), mode);
+  }
+  EXPECT_EQ(frequency_mode_from_string("ESTIMATED"), Frequency_mode::estimated);
+  EXPECT_THROW(frequency_mode_from_string(""), std::invalid_argument);
+  EXPECT_THROW(frequency_mode_from_string("free"), std::invalid_argument);
+}
+
+TEST(Subst_model_test, out_of_range_exchangeability_indices_are_refused) {
+  EXPECT_EQ(exchangeability_name(0), "AC");
+  EXPECT_EQ(exchangeability_name(1), "AG");
+  EXPECT_EQ(exchangeability_name(2), "AT");
+  EXPECT_EQ(exchangeability_name(3), "CG");
+  EXPECT_EQ(exchangeability_name(4), "CT");
+  EXPECT_EQ(exchangeability_name(5), "GT");
+  EXPECT_THROW(exchangeability_name(-1), std::invalid_argument);
+  EXPECT_THROW(exchangeability_name(k_num_exchangeabilities), std::invalid_argument);
+
+  auto gtr = Exchangeability_grouping::from_code("012345");
+  EXPECT_THROW(gtr.class_of(-1), std::invalid_argument);
+  EXPECT_THROW(gtr.class_of(k_num_exchangeabilities), std::invalid_argument);
+
+  // The pairs are in the same order as the names, and each letter pair appears exactly once.
+  auto pairs = exchangeability_pairs();
+  ASSERT_EQ(std::ssize(pairs), k_num_exchangeabilities);
+  EXPECT_EQ(pairs[0].a, A); EXPECT_EQ(pairs[0].b, C);
+  EXPECT_EQ(pairs[1].a, A); EXPECT_EQ(pairs[1].b, G);
+  EXPECT_EQ(pairs[2].a, A); EXPECT_EQ(pairs[2].b, T);
+  EXPECT_EQ(pairs[3].a, C); EXPECT_EQ(pairs[3].b, G);
+  EXPECT_EQ(pairs[4].a, C); EXPECT_EQ(pairs[4].b, T);
+  EXPECT_EQ(pairs[5].a, G); EXPECT_EQ(pairs[5].b, T);
+}
+
+TEST(Subst_model_test, reset_class_rates_matches_the_grouping) {
+  auto model = Subst_model{};
+  for (const auto& grouping : all_exchangeability_groupings()) {
+    model.grouping = grouping;
+    model.reset_class_rates();
+    EXPECT_EQ(std::ssize(model.class_rate), grouping.num_classes()) << grouping.code();
+    for (auto i = 0; i != k_num_exchangeabilities; ++i) {
+      EXPECT_EQ(model.exchangeability(i), 1.0) << grouping.code();
+    }
+  }
+  // Too few rates for the grouping is reported rather than read out of bounds.
+  model.grouping = Exchangeability_grouping::from_code("012345");
+  model.class_rate = {1.0};
+  EXPECT_THROW(model.exchangeability(5), std::invalid_argument);
+}
+
+TEST(Subst_model_test, the_summary_names_the_free_exchangeabilities) {
+  auto uneven = std::array<double, 4>{0.3, 0.2, 0.2, 0.3};
+  // HKY85 reports its single free rate as kappa, the name the transition/transversion ratio has
+  // carried since Delphy's original parameterization.
+  EXPECT_EQ(subst_model_summary(make_model("010010", {1.0, 3.25}, uneven)), "kappa = 3.25, ");
+  // Any other grouping names the members of each non-reference class.
+  EXPECT_EQ(subst_model_summary(make_model("010020", {1.0, 2.5, 4.5}, uneven)),
+            "rate(AG) = 2.5, rate(CT) = 4.5, ");
+  // 012012 groups A-C with C-G and A-G with C-T; A-T and G-T form the reference class.
+  EXPECT_EQ(subst_model_summary(make_model("012012", {2.0, 3.0, 1.0}, uneven)),
+            "rate(AC/CG) = 2, rate(AG/CT) = 3, ");
+  // JC69 and F81 have no free exchangeability at all.
+  EXPECT_EQ(subst_model_summary(make_model("000000", {1.0}, uneven)), "");
+}
+
+TEST(Subst_model_test, the_summary_refuses_fewer_rates_than_the_grouping_needs) {
+  auto uneven = std::array<double, 4>{0.3, 0.2, 0.2, 0.3};
+
+  // The HKY shortcut reads the class of A-G directly, so one rate short of the grouping used to be
+  // read past the end of the vector.
+  auto short_hky = make_model("010010", {1.0}, uneven);
+  try {
+    subst_model_summary(short_hky);
+    FAIL() << "expected a refusal";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("010010"));
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("2 relative rates"));
+  }
+
+  // So does the general path, which walks every class of the grouping.
+  EXPECT_THROW(subst_model_summary(make_model("012345", {1.0, 2.0}, uneven)), std::invalid_argument);
+  EXPECT_THROW(subst_model_summary(make_model("000000", {}, uneven)), std::invalid_argument);
+
+  // More rates than classes is just as inconsistent and is refused the same way.
+  EXPECT_THROW(subst_model_summary(make_model("000000", {1.0, 2.0}, uneven)), std::invalid_argument);
+
+  // The refusal must not reach any model whose vector does match, from the single class of JC69 to
+  // the six of GTR, so every grouping is summarized with the rates its own reset installs.
+  for (const auto& grouping : all_exchangeability_groupings()) {
+    auto model = make_model(grouping.code(), {}, uneven);
+    model.reset_class_rates();
+    EXPECT_NO_THROW(model.validate()) << grouping.code();
+    EXPECT_NO_THROW(subst_model_summary(model)) << grouping.code();
+    EXPECT_EQ(std::ssize(model.class_rate), grouping.num_classes()) << grouping.code();
+  }
+  EXPECT_EQ(subst_model_summary(make_model("000000", {1.0}, uneven)), "");
+  EXPECT_EQ(subst_model_summary(make_model("012345", {1.0, 2.0, 3.0, 4.0, 5.0, 1.0}, uneven)),
+            "rate(AC) = 1, rate(AG) = 2, rate(AT) = 3, rate(CG) = 4, rate(CT) = 5, ");
+}
+
+TEST(Subst_model_test, equal_frequencies_must_really_be_equal) {
+  // A model whose name says equal frequencies but whose vector is skewed is a contradiction the
+  // rate matrix cannot see: it is built from whatever pi_a holds, while the mode is what keeps the
+  // frequencies out of every update, so the skewed vector would simply be frozen in place.
+  auto skewed = std::array<double, 4>{0.4, 0.3, 0.2, 0.1};
+
+  auto jc69 = make_model("000000", {1.0}, skewed);
+  jc69.frequency_mode = Frequency_mode::equal;
+  try {
+    jc69.validate();
+    FAIL() << "expected a refusal";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("'equal'"));
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("0.4"));
+    EXPECT_THAT(std::string{e.what()}, testing::HasSubstr("0.1"));
+  }
+
+  auto k80 = make_model("010010", {1.0, 3.0}, skewed);
+  k80.frequency_mode = Frequency_mode::equal;
+  EXPECT_THROW(k80.validate(), std::invalid_argument);
+
+  // A vector that sums to one well inside the tolerance of the sum check but is not exactly uniform
+  // is the same contradiction, only harder to see.
+  auto nearly = make_model("000000", {1.0}, {0.25 + 1e-12, 0.25 - 1e-12, 0.25, 0.25});
+  nearly.frequency_mode = Frequency_mode::equal;
+  EXPECT_THROW(nearly.validate(), std::invalid_argument);
+
+  // The uniform vector itself passes in every mode.
+  auto equal_pi = std::array<double, 4>{0.25, 0.25, 0.25, 0.25};
+  for (auto mode : {Frequency_mode::equal, Frequency_mode::fixed, Frequency_mode::estimated}) {
+    auto model = make_model("010010", {1.0, 3.0}, equal_pi);
+    model.frequency_mode = mode;
+    EXPECT_NO_THROW(model.validate()) << to_string(mode);
+  }
+
+  // Negative control: the skewed vector keeps its original meaning under the other two modes, where
+  // it is exactly what the user asked for or what the sampler is free to move.
+  for (auto mode : {Frequency_mode::fixed, Frequency_mode::estimated}) {
+    auto model = make_model("000000", {1.0}, skewed);
+    model.frequency_mode = mode;
+    EXPECT_NO_THROW(model.validate()) << to_string(mode);
+
+    auto k80_skewed = make_model("010010", {1.0, 3.0}, skewed);
+    k80_skewed.frequency_mode = mode;
+    EXPECT_NO_THROW(k80_skewed.validate()) << to_string(mode);
+  }
+}
+
+TEST(Subst_model_test, every_construction_path_starts_from_equal_frequencies) {
+  // A default-constructed model declares equal frequencies, so its vector has to be uniform.
+  auto fresh = Subst_model{};
+  EXPECT_EQ(fresh.frequency_mode, Frequency_mode::equal);
+  for (auto a : k_all_real_seq_letters) { EXPECT_EQ(fresh.pi_a[a], 0.25) << to_char(a); }
+  EXPECT_NO_THROW(fresh.validate());
+
+  // Every name of the alias table, every grouping read as a code, and both frequency suffixes come
+  // out of the parser already consistent.
+  for (const auto& alias : subst_model_aliases()) {
+    auto model = parse_subst_model(alias.name);
+    EXPECT_NO_THROW(model.validate()) << alias.name;
+    if (model.frequency_mode == Frequency_mode::equal) {
+      for (auto a : k_all_real_seq_letters) { EXPECT_EQ(model.pi_a[a], 0.25) << alias.name; }
+    }
+  }
+  for (const auto& grouping : all_exchangeability_groupings()) {
+    EXPECT_NO_THROW(parse_subst_model(grouping.code()).validate()) << grouping.code();
+    EXPECT_NO_THROW(parse_subst_model(grouping.code() + "+FQ").validate()) << grouping.code();
+    EXPECT_NO_THROW(parse_subst_model(grouping.code() + "+FO").validate()) << grouping.code();
+  }
+  EXPECT_NO_THROW(parse_subst_model("HKY85+FQ").validate());
+  EXPECT_NO_THROW(parse_subst_model("JC69+FO").validate());
+}
+
 }  // namespace delphy

@@ -1,6 +1,7 @@
 #include "evo_subst_model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
@@ -232,9 +233,69 @@ auto Subst_model::validate() const -> void {
     throw std::invalid_argument(absl::StrFormat(
         "The stationary frequencies sum to %.12g; they must sum to 1", sum));
   }
+
+  // The rate matrix is built from whatever `pi_a` holds, while the frequency mode is what decides
+  // whether the frequencies are ever updated.  A model that declares equal frequencies and holds a
+  // skewed vector is therefore not an approximation of JC69 or K80: it is an arbitrary F81 or HKY85
+  // whose frequencies are frozen under a name that denies they exist.  The uniform vector is exact in
+  // binary and every construction path installs it exactly, so the check is exact too; a vector that
+  // merely sums to one within the tolerance above is still the same contradiction.
+  if (frequency_mode == Frequency_mode::equal) {
+    constexpr auto k_equal_pi = 1.0 / k_num_real_seq_letters;
+    auto uniform = true;
+    for (auto a : k_all_real_seq_letters) { uniform = uniform && pi_a[a] == k_equal_pi; }
+    if (not uniform) {
+      auto listed = std::string{};
+      for (auto a : k_all_real_seq_letters) {
+        if (not listed.empty()) { listed += ", "; }
+        absl::StrAppendFormat(&listed, "%c = %.17g", to_char(a), pi_a[a]);
+      }
+      throw std::invalid_argument(absl::StrFormat(
+          "The frequency mode of the model code %s is 'equal', so every stationary frequency must be "
+          "exactly %g, but they are %s.  Use the 'fixed' mode to hold the frequencies at a vector of "
+          "your own, or the 'estimated' mode to sample them",
+          grouping.code(), k_equal_pi, listed));
+    }
+  }
   if (not (mu >= 0.0) || not std::isfinite(mu)) {
     throw std::invalid_argument(absl::StrFormat(
         "The substitution rate is %g; it must be a finite non-negative number", mu));
+  }
+
+  // Even with positive inputs, computing q_ab = (r_ab / c) * pi_b, with c = pi^T r pi,
+  // can overflow or round a rate to zero.  In the latter case the mean rate may still
+  // round to one, even if a state has lost all of its outgoing transitions.  Check the
+  // actual matrix so that positive subnormal rates remain valid.
+  auto evo = derive_site_evo_model();
+  for (auto a : k_all_real_seq_letters) {
+    for (auto b : k_all_real_seq_letters) {
+      if (a != b && not (evo.q_ab[a][b] > 0.0 && std::isfinite(evo.q_ab[a][b]))) {
+        auto smallest = pi_a[a];
+        for (auto x : k_all_real_seq_letters) { smallest = std::min(smallest, pi_a[x]); }
+        auto smallest_s = exchangeability(0);
+        auto largest_s = exchangeability(0);
+        for (auto i = 1; i != k_num_exchangeabilities; ++i) {
+          smallest_s = std::min(smallest_s, exchangeability(i));
+          largest_s = std::max(largest_s, exchangeability(i));
+        }
+        throw std::invalid_argument(absl::StrFormat(
+            "The rate from %c to %c of the model code %s works out to %g, which is not a finite "
+            "positive number.  The parameters are too extreme for the mean rate normalization.  "
+            "The smallest frequency is %g, and the exchangeabilities run from %g to %g.  "
+            "Check the frequencies and relative rates.  Rescaling all exchangeabilities together "
+            "cannot fix this because only the ratios of the exchangeabilities matter.",
+            to_char(a), to_char(b), grouping.code(), evo.q_ab[a][b], smallest, smallest_s,
+            largest_s));
+      }
+    }
+  }
+  auto mean_rate = 0.0;
+  for (auto a : k_all_real_seq_letters) { mean_rate -= pi_a[a] * evo.q_ab[a][a]; }
+  if (not std::isfinite(mean_rate) || std::abs(mean_rate - 1.0) > 1e-9) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The rate matrix of the model code %s has mean substitution rate %.12g instead of 1; the "
+        "parameters are too extreme for the normalization to hold",
+        grouping.code(), mean_rate));
   }
 }
 
@@ -243,6 +304,22 @@ auto derive_site_evo_model_from_exchangeabilities(
     const Seq_matrix<double>& r_ab,
     const Seq_vector<double>& pi_a)
     -> Site_evo_model {
+
+  // The mean rate normalization below divides by pi^T r pi, which only counts the substitutions it
+  // is meant to count if the diagonal of r is zero: a non-zero r_aa adds pi_a^2 r_aa to the scale
+  // factor while contributing no rate, and the mean substitution rate comes out below one (e.g.
+  // 0.70588 for r_AA = 5 with equal frequencies and all other exchangeabilities one).  The diagonal
+  // cannot simply be skipped here, because the scale factor is computed as a matrix product whose
+  // summation order is what makes an HKY exchangeability matrix reproduce the historical matrix bit
+  // for bit.  So the precondition is checked instead.
+  for (auto a : k_all_real_seq_letters) {
+    if (r_ab[a][a] != 0.0) {
+      throw std::invalid_argument(absl::StrFormat(
+          "The exchangeability of %c with itself is %g; the diagonal of an exchangeability matrix "
+          "must be zero, since a state does not substitute for itself",
+          to_char(a), r_ab[a][a]));
+    }
+  }
 
   auto r = Eigen::Matrix4d{
       { r_ab[A][A], r_ab[A][C], r_ab[A][G], r_ab[A][T] },
@@ -297,6 +374,16 @@ auto find_subst_model_alias(std::string_view name) -> const Subst_model_alias* {
 
 auto subst_model_summary(const Subst_model& model) -> std::string {
   const auto& grouping = model.grouping;
+  // Both paths below index `class_rate` by class, so a vector that does not match the grouping would
+  // be read out of bounds; the HKY shortcut in particular reads the class of A-G without ever
+  // visiting class 0 first.  Progress output must not be the one place that trusts the pairing.
+  if (std::ssize(model.class_rate) != grouping.num_classes()) {
+    throw std::invalid_argument(absl::StrFormat(
+        "The model code %s has %d exchangeability classes, so summarizing it needs %d relative rates, "
+        "but %d were given",
+        grouping.code(), grouping.num_classes(), grouping.num_classes(),
+        std::ssize(model.class_rate)));
+  }
   if (grouping == Exchangeability_grouping::from_code("010010")) {
     return absl::StrFormat("kappa = %.3g, ", model.class_rate[grouping.class_of(1)]);
   }

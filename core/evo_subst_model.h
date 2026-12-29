@@ -113,13 +113,20 @@ struct Subst_model {
   auto reset_class_rates() -> void;
 
   // Throws std::invalid_argument if the rates or the frequencies are out of their support, if the
-  // reference class is not held at one, or if the number of rates does not match the grouping.
+  // reference class is not held at one, if the number of rates does not match the grouping, or if
+  // the frequency mode is `equal` while the frequencies are not exactly (1/4, 1/4, 1/4, 1/4).  It
+  // also rejects parameters that pass those checks one at a time but cannot be used together: a
+  // model that validates has a rate matrix whose off-diagonal entries are all finite and strictly
+  // positive, and whose mean substitution rate is one to within 1e-9.  A zero off-diagonal
+  // rate removes a direct transition and can make the chain reducible.
   auto validate() const -> void;
 };
 
 // Builds the rate matrix from a symmetric exchangeability matrix with zero diagonal.  The arithmetic
 // is the one `Hky_model::derive_site_evo_model` has always used, so an HKY exchangeability matrix
-// reproduces the historical matrix bit for bit.
+// reproduces the historical matrix bit for bit.  Throws std::invalid_argument if the diagonal of
+// `r_ab` is not zero, which would silently scale the mean substitution rate away from one.  The
+// symmetry of `r_ab` is a precondition that is not checked.
 auto derive_site_evo_model_from_exchangeabilities(
     double mu,
     const Seq_matrix<double>& r_ab,
@@ -145,7 +152,8 @@ auto find_subst_model_alias(std::string_view name) -> const Subst_model_alias*;
 auto parse_subst_model(std::string_view spec) -> Subst_model;
 
 // A one-line summary of the free relative exchangeabilities for progress output, e.g.
-// "kappa = 3.21, " for HKY85 or "rate(AG) = 3.21, rate(CT) = 2.90, " for TN93.
+// "kappa = 3.21, " for HKY85 or "rate(AG) = 3.21, rate(CT) = 2.90, " for TN93.  Throws
+// std::invalid_argument if the number of rates does not match the grouping.
 auto subst_model_summary(const Subst_model& model) -> std::string;
 
 // The names of the aliases that denote `grouping` with `mode`, for reporting; empty if none does.
