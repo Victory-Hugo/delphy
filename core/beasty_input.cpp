@@ -1569,8 +1569,8 @@ static auto export_beast_X_10_5_0_input(
   // Tree model and basic statistics
   os << absl::StreamFormat("  <!-- Generate a tree model                                                   -->\n")
      << absl::StreamFormat("  <treeModel id=\"treeModel\">\n")
-     << absl::StreamFormat(fixed_topology ? "    <newick idref=\"startingTree\"/>\n"
-                                          : "    <coalescentTree idref=\"startingTree\"/>\n")
+     << (fixed_topology ? "    <newick idref=\"startingTree\"/>\n"
+                        : "    <coalescentTree idref=\"startingTree\"/>\n")
      << absl::StreamFormat("    <rootHeight>\n")
      << absl::StreamFormat("      <parameter id=\"treeModel.rootHeight\"/>\n")
      << absl::StreamFormat("    </rootHeight>\n")
