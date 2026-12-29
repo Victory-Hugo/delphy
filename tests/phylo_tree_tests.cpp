@@ -802,17 +802,17 @@ TEST(Phylo_tree_test, assert_phylo_tree_matches_tip_descs_checks_every_site_that
   {  // a mismatch only at a site where the two references differ
     auto tips = make_tips();
     tips[0].seq_deltas.clear();
-    EXPECT_DEATH(assert_phylo_tree_matches_tip_descs(make_tree(), orig_ref, tips, true), "site 3");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_matches_tip_descs(make_tree(), orig_ref, tips, true), "site 3");
   }
   {  // a mismatch only at a site of the input's deltas
     auto tips = make_tips();
     tips[0].seq_deltas.insert(tips[0].seq_deltas.begin(), Seq_delta{0, rA, rT});
-    EXPECT_DEATH(assert_phylo_tree_matches_tip_descs(make_tree(), orig_ref, tips, true), "site 0");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_matches_tip_descs(make_tree(), orig_ref, tips, true), "site 0");
   }
   {  // a mismatch only at a site of the tree's mutations
     auto tree = make_tree();
     tree.at(0).mutations = {Mutation{rA, 2, rG, -5.0}};
-    EXPECT_DEATH(assert_phylo_tree_matches_tip_descs(tree, orig_ref, make_tips(), true), "site 2");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_matches_tip_descs(tree, orig_ref, make_tips(), true), "site 2");
   }
 #endif
   {  // the same mismatch at a site that is missing in that tip is not a mismatch
@@ -1026,18 +1026,18 @@ TEST(Phylo_tree_time_bounds_test, recent_slack_is_not_enlarged) {
   tree.at(1).t = 74.019999;
   assert_phylo_tree_integrity(tree, true);
   tree.at(1).t = 74.020001;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
   tree.at(1).t = 73.979999;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 TEST(Phylo_tree_time_bounds_test, adjacent_floats_outside_the_old_tolerance_are_rejected) {
   auto tree = make_dateable_tree(400000.0, 10.0);
   // At this magnitude floats are 0.03125 days apart.
   tree.at(1).t = 400000.03125;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
   tree.at(1).t = 399999.96875;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 TEST(Phylo_tree_time_bounds_test, rounding_is_directional_at_a_power_of_two) {
@@ -1048,7 +1048,7 @@ TEST(Phylo_tree_time_bounds_test, rounding_is_directional_at_a_power_of_two) {
   assert_phylo_tree_integrity(tree, true);
   tree.at(1).t = 1048576.0 - 0.05;
   ASSERT_NE(static_cast<float>(tree.at(1).t), tree.at(1).t_min);
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 TEST(Phylo_tree_time_bounds_test, recent_tip_rounded_to_float_is_legal) {
@@ -1100,11 +1100,11 @@ TEST(Phylo_tree_time_bounds_test, deep_times_must_round_back_to_the_bound) {
     tree.at(1).t = -3164848.0 + sign * 0.124;
     assert_phylo_tree_integrity(tree, true);
     tree.at(1).t = -3164848.0 + sign * 0.126;
-    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
     tree.at(1).t = -3164848.0 + sign * 0.144;
-    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
     tree.at(1).t = -3164848.0 + sign * 0.146;
-    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
   }
 }
 
@@ -1123,7 +1123,7 @@ TEST(Phylo_tree_time_bounds_test, midpoint_between_two_floats_follows_round_to_n
   for (double sign : {-1.0, 1.0}) {
     odd.at(1).t = -3164847.75 + sign * 0.125;
     ASSERT_NE(static_cast<float>(odd.at(1).t), odd.at(1).t_max);
-    EXPECT_DEATH(assert_phylo_tree_integrity(odd, true), "Check failed");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(odd, true), "Check failed");
   }
 }
 
@@ -1131,13 +1131,13 @@ TEST(Phylo_tree_time_bounds_test, non_finite_tip_time_is_reported) {
   // A time that cannot be rounded to a float is never within its bounds
   auto tree = make_dateable_tree(74.0, 10.0);
   tree.at(1).t = std::numeric_limits<double>::quiet_NaN();
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 
   tree.at(1).t = +std::numeric_limits<double>::infinity();
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 
   tree.at(1).t = -std::numeric_limits<double>::infinity();
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 TEST(Phylo_tree_time_bounds_test, non_finite_inner_node_time_is_reported) {
@@ -1147,7 +1147,7 @@ TEST(Phylo_tree_time_bounds_test, non_finite_inner_node_time_is_reported) {
                    -std::numeric_limits<double>::infinity()}) {
     auto tree = make_dateable_tree(74.0, 10.0);
     tree.at(0).t = t;
-    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+    EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
   }
 }
 
@@ -1167,10 +1167,10 @@ TEST(Phylo_tree_time_bounds_test, unbounded_inner_node_bounds_accept_any_finite_
 TEST(Phylo_tree_time_bounds_test, obvious_deep_violation_is_still_reported) {
   auto tree = make_dateable_tree(-3164848.0, 100.0);
   tree.at(1).t = -3164848.0 + 100.0;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 
   tree.at(1).t = -3164848.0 - 100.0;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 TEST(Phylo_tree_time_bounds_test, recent_violation_is_still_reported) {
@@ -1178,7 +1178,7 @@ TEST(Phylo_tree_time_bounds_test, recent_violation_is_still_reported) {
   auto tree = make_dateable_tree(74.3, 10.0);
   tree.at(1).t_min = 74.0f;
   tree.at(1).t_max = 74.0f;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 TEST(Phylo_tree_time_bounds_test, deep_parent_child_inversion_is_still_reported) {
@@ -1186,7 +1186,7 @@ TEST(Phylo_tree_time_bounds_test, deep_parent_child_inversion_is_still_reported)
   // older than its parent is reported even at deep time scales
   auto tree = make_dateable_tree(-3164848.0, 100.0);
   tree.at(0).t = -3164846.0;
-  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  EXPECT_DEATH_IF_SUPPORTED(assert_phylo_tree_integrity(tree, true), "Check failed");
 }
 
 }  // namespace delphy
