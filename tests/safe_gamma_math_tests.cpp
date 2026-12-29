@@ -390,6 +390,14 @@ TEST(SafeGammaMathTest, SafeSampleTruncatedGammaWhereQIsSubnormal) {
     SCOPED_TRACE(alpha);
     auto lo = y_lo / beta;
     auto Q = boost::math::gamma_q(alpha, beta * lo);
+    if (not std::isfinite(Q)) {
+      // Only the reference value is missing, not the behaviour under test: Boost's incomplete gamma
+      // returns NaN for these parameters where long double is no wider than double, as it is under
+      // Emscripten, so the case cannot be confirmed to be the subnormal one it is chosen for.  The
+      // assertions below are left as they are, to keep their force wherever the reference exists.
+      GTEST_LOG_(INFO) << "skipping alpha " << alpha << ": the reference Q is not finite here";
+      continue;
+    }
     ASSERT_GT(Q, 0.0);
     ASSERT_LT(Q, std::numeric_limits<double>::min());
     constexpr auto n = 40000;
