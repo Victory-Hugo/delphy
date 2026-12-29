@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
 
 #include "absl/log/check.h"
 #include "absl/random/random.h"
@@ -3146,14 +3147,29 @@ auto process_args(int argc, char** argv) -> Processed_cmd_line {
     // Output BEAST input XML if needed
     if (opts.count("v0-out-beast-xml")) {
       auto beast_xml_filename = opts["v0-out-beast-xml"].as<std::string>();
+
+      // The XML is built in memory first, so that a configuration BEAST cannot express leaves any
+      // existing file untouched instead of truncating it to a half-written one.
+      auto beast_xml = std::ostringstream{};
+      try {
+        // Very rough rule of thumb: 10 Delphy steps = 1 BEAST2 step
+        export_beast_input(*run, beast_version, beast_xml, steps / 10, std::max(1L, log_every / 10),
+                           std::max(1L, tree_every / 10));
+      } catch (const Beast_export_error& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        std::exit(EXIT_FAILURE);
+      }
+
       auto beast_xml_os = std::ofstream{beast_xml_filename};
       if (not beast_xml_os) {
         std::cerr << "ERROR: Could not write BEAST XML input file \'" << beast_xml_filename << "\'" << "\n";
         std::exit(EXIT_FAILURE);
       }
-
-      // Very rough rule of thumb: 10 Delphy steps = 1 BEAST2 step
-      export_beast_input(*run, beast_version, beast_xml_os, steps / 10, std::max(1L, log_every / 10), std::max(1L, tree_every / 10));
+      beast_xml_os << std::move(beast_xml).str();  // Move the document out instead of copying it
+      if (not beast_xml_os) {
+        std::cerr << "ERROR: Could not write BEAST XML input file \'" << beast_xml_filename << "\'" << "\n";
+        std::exit(EXIT_FAILURE);
+      }
     }
 
     // Run configuration

@@ -2,9 +2,17 @@
 
 #include <absl/log/check.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
+
+#include "calibration.h"
 #include "dates.h"
 #include "newick.h"
 #include "phylo_tree_calc.h"
@@ -269,6 +277,56 @@ static auto output_beast2_sequences(const Run& run, std::ostream& os) -> void {
   }
 }
 
+namespace {
+
+// The BEAST2 templates below are fixed BEAUti2 output: HKY85 with a sampled kappa and sampled
+// frequencies, a free topology, and no node age calibrations.  Nothing in them is derived from the
+// run's substitution model or calibrations, so a run configured differently would get an XML file
+// describing a different model.  Rather than emit that file, the two BEAST2 exporters refuse; the
+// BEAST X exporter does read the configuration (see export_beast_X_10_5_0_input).
+auto check_beast_2_supports(const Run& run, std::string_view version) -> void {
+  auto problems = std::vector<std::string>{};
+  const auto& model = run.subst_model();
+
+  if (model.grouping != Exchangeability_grouping::from_code("010010")) {
+    problems.push_back(absl::StrFormat(
+        "the BEAST2 %s template writes HKY85 (code 010010), but the run uses the code %s",
+        version, model.grouping.code()));
+  }
+  if (model.frequency_mode != Frequency_mode::estimated) {
+    problems.push_back(absl::StrFormat(
+        "the BEAST2 %s template samples the stationary frequencies, but the run holds them (%s)",
+        version, to_string(model.frequency_mode)));
+  }
+  if (not run.subst_exchangeability_move_enabled()) {
+    problems.push_back(absl::StrFormat(
+        "the BEAST2 %s template samples kappa, but the run holds the exchangeabilities fixed", version));
+  }
+  if (not run.subst_frequencies_move_enabled()) {
+    problems.push_back(absl::StrFormat(
+        "the BEAST2 %s template samples the frequencies, but the run holds them fixed", version));
+  }
+  if (not run.topology_moves_enabled()) {
+    problems.push_back(absl::StrFormat(
+        "the BEAST2 %s template samples the topology, but the run holds it fixed", version));
+  }
+  if (run.has_calibrations()) {
+    problems.push_back(absl::StrFormat(
+        "the BEAST2 %s template carries no node age calibrations, but the run has %d",
+        version, run.calibrations().size()));
+  }
+
+  if (not problems.empty()) {
+    throw Beast_export_error(absl::StrFormat(
+        "The run cannot be expressed as a BEAST2 %s input file:\n  - %s\nExport to BEAST X instead "
+        "with --v0-out-beast-version X-10.5.0, which does follow the run's substitution model, "
+        "topology setting and calibrations.",
+        version, absl::StrJoin(problems, "\n  - ")));
+  }
+}
+
+}  // namespace
+
 static auto export_beast_2_6_2_input(
     const Run& run,
     std::ostream& os,
@@ -280,10 +338,10 @@ static auto export_beast_2_6_2_input(
   const auto& tree = run.tree();
 
   if (run.mpox_hack_enabled()) {
-    std::cerr << "ERROR: BEAST2 input XML generation not currently supported when enabling APOBEC3 treatment (mpox)\n";
-    os << "ERROR: BEAST2 input XML generation not currently supported when enabling APOBEC3 treatment (mpox)\n";
-    return;
+    throw Beast_export_error(
+        "BEAST2 input XML generation is not supported when the APOBEC3 treatment (mpox) is enabled");
   }
+  check_beast_2_supports(run, "2.6.2");
   
   os << absl::StreamFormat("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n")
      << absl::StreamFormat("\n")
@@ -412,14 +470,14 @@ static auto export_beast_2_6_2_input(
     
   } else if (typeid(pop_model) == typeid(Skygrid_pop_model)) {
     // Make invalid XML tag on purpose to stop this BEAST2 XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: BEAST2 doesn't implement a Skygrid model!\n";
-    os << absl::StreamFormat("<ERROR>BEAST2 doesn't implement a Skygrid model</ERROR>");
+    throw Beast_export_error(
+        "BEAST2 does not implement a Skygrid model, so a Skygrid run has no BEAST2 input file.  "
+        "Export to BEAST X instead with --v0-out-beast-version X-10.5.0");
     
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST2 XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>",
-                             typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST2 input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
   
   os << absl::StreamFormat("        <treeIntervals id=\"TreeIntervals.t:input_alignment\" spec=\"TreeIntervals\" tree=\"@Tree.t:input_alignment\"/>\n")
@@ -668,10 +726,10 @@ static auto export_beast_2_7_7_input(
   const auto& tree = run.tree();
 
   if (run.mpox_hack_enabled()) {
-    std::cerr << "ERROR: BEAST2 input XML generation not currently supported when enabling APOBEC3 treatment (mpox)\n";
-    os << "ERROR: BEAST2 input XML generation not currently supported when enabling APOBEC3 treatment (mpox)\n";
-    return;
+    throw Beast_export_error(
+        "BEAST2 input XML generation is not supported when the APOBEC3 treatment (mpox) is enabled");
   }
+  check_beast_2_supports(run, "2.7.7");
   
   os << absl::StreamFormat("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n")
      << absl::StreamFormat("\n")
@@ -806,14 +864,14 @@ static auto export_beast_2_7_7_input(
     
   } else if (typeid(pop_model) == typeid(Skygrid_pop_model)) {
     // Make invalid XML tag on purpose to stop this BEAST2 XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: BEAST2 doesn't implement a Skygrid model!\n";
-    os << absl::StreamFormat("<ERROR>BEAST2 doesn't implement a Skygrid model</ERROR>");
+    throw Beast_export_error(
+        "BEAST2 does not implement a Skygrid model, so a Skygrid run has no BEAST2 input file.  "
+        "Export to BEAST X instead with --v0-out-beast-version X-10.5.0");
     
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST2 XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>",
-                             typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST2 input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
   
   os << absl::StreamFormat("        <treeIntervals id=\"TreeIntervals.t:input_alignment\" spec=\"beast.base.evolution.tree.TreeIntervals\" tree=\"@Tree.t:input_alignment\"/>\n")
@@ -1169,6 +1227,182 @@ static auto output_sequences_X_10_5(const Run& run, std::ostream& os) -> void {
   os << absl::StreamFormat("  </alignment>\n");
 }
 
+namespace {
+
+// What the BEAST X substitution model section is built from.  Delphy's substitution model is a
+// constrained reversible model (core/evo_subst_model.h): a partition of the six exchangeabilities into
+// equality classes, with the class of G-T held at one, together with a frequency mode.  BEAST X has
+// native elements only for the unconstrained model (`gtrModel`) and for the transition / transversion
+// grouping (`HKYModel`); the other 201 groupings have no equivalent, and approximating one of them by
+// a neighbouring model would change the likelihood, so they are refused instead.
+enum class Beast_subst_model_kind { hky, gtr };
+
+struct Beast_subst_model {
+  Beast_subst_model_kind kind;
+  // Element and parameter ids, so that the operator, prior and logger sections do not repeat them
+  const char* model_element;  // "HKYModel" or "gtrModel"
+  const char* model_id;       // "hky" or "gtr"
+};
+
+// The exchangeabilities, in the order A-C, A-G, A-T, C-G, C-T, G-T of the six-digit codes, that each
+// BEAST X element names.  G-T carries the relative scale in both conventions and so has no element.
+constexpr auto k_gtr_rate_elements = std::array<const char*, 5>{
+    "rateAC", "rateAG", "rateAT", "rateCG", "rateCT"};
+constexpr auto k_gtr_rate_ids = std::array<const char*, 5>{"ac", "ag", "at", "cg", "ct"};
+
+auto identify_beast_subst_model(const Subst_model& model) -> Beast_subst_model {
+  const auto hky = Exchangeability_grouping::from_code("010010");
+  const auto gtr = Exchangeability_grouping::from_code("012345");
+  if (model.grouping == hky) { return {Beast_subst_model_kind::hky, "HKYModel", "hky"}; }
+  if (model.grouping == gtr) { return {Beast_subst_model_kind::gtr, "gtrModel", "gtr"}; }
+
+  auto names = subst_model_names_of(model.grouping, model.frequency_mode);
+  throw Beast_export_error(absl::StrFormat(
+      "BEAST X has no element for the substitution model of the code %s%s.  Of the 203 exchangeability "
+      "groupings it expresses only 010010 (HKY85, K80 and their aliases) with <HKYModel> and 012345 "
+      "(GTR, SYM) with <gtrModel>.  Rerun with --v0-subst-model HKY85 or GTR to export a BEAST X input "
+      "file, or drop --v0-out-beast-xml to run this model in Delphy only.  Delphy will not write an XML "
+      "file for a different model than the run.",
+      model.grouping.code(),
+      names.empty() ? std::string{} : absl::StrFormat(" (%s)", absl::StrJoin(names, ", "))));
+}
+
+// The stationary frequencies in BEAST's A, C, G, T order.
+auto beast_frequencies(const Subst_model& model) -> std::string {
+  using enum Real_seq_letter;
+  return absl::StrFormat("%.10g %.10g %.10g %.10g",
+                         model.pi_a[A], model.pi_a[C], model.pi_a[G], model.pi_a[T]);
+}
+
+// Internal node age calibrations (core/calibration.h) as BEAST X priors on the height of the MRCA of a
+// taxon set.
+//
+// Delphy measures a calibrated age in years back from the calibration's own reference instant, while
+// BEAST measures a node height in years up from the most recent sample, so the two differ by the
+// constant
+//
+//   offset = (t of the most recent sample - reference_t) / 365 years,
+//
+// and age = height - offset.  Both sides count a year as exactly 365 days here: Delphy's calibrations
+// do so by definition (Calibration::k_days_per_year), and BEAST's time unit is the one the exported
+// clock rate is in, which is run.mu() * 365.  Shifting a density by a constant is exact for all three
+// supported shapes, so each becomes the same density on the height:
+//
+//   normal(mean, stddev)       -> normalPrior(mean + offset, stddev)
+//   uniform[youngest, oldest]  -> uniformPrior(youngest + offset, oldest + offset)
+//   lognormal(median, sigma)   -> logNormalPrior(mu = log(median), sigma, offset = offset)
+//
+// The Jacobian of the shift is one, so the exported posterior differs from Delphy's only by the
+// normalization constant that BEAST's truncation adds, which cancels in every acceptance ratio.
+struct Beast_calibration {
+  const Calibration* calibration;
+  std::string taxa_id;       // id of the <taxa> block listing the sample set
+  std::string statistic_id;  // id of the <tmrcaStatistic> on that set
+  std::vector<std::string> taxa;  // the sample ids, expanded for `taxa all`
+  double offset_years;
+  bool constrain_monophyly;
+};
+
+// Ages in Delphy's convention are not negative, and the reference instant of a calibration is normally
+// older than every sample, which is what keeps the offset non-negative.  A reference instant younger
+// than the most recent sample would need a negative offset, which BEAST's logNormalPrior does not take,
+// so it is refused rather than clamped.
+auto build_beast_calibrations(const Run& run, double beast_t0) -> std::vector<Beast_calibration> {
+  const auto& tree = run.tree();
+  const auto& set = run.calibrations();
+  auto result = std::vector<Beast_calibration>{};
+  auto problems = std::vector<std::string>{};
+
+  auto all_tip_names = std::vector<std::string>{};
+  for (const auto& node : index_order_traversal(tree)) {
+    if (tree.at(node).is_tip()) { all_tip_names.push_back(tree.at(node).name); }
+  }
+
+  for (const auto& calibration : set.calibrations) {
+    auto offset_years = (beast_t0 - calibration.reference_t) / Calibration::k_days_per_year;
+    if (not (offset_years >= 0.0)) {
+      problems.push_back(absl::StrFormat(
+          "calibration '%s' measures ages back from an instant %g years younger than the most recent "
+          "sample, so its prior would need a negative offset on the node height, which BEAST X does not "
+          "accept.  Move the calibration's reference year to an instant at or before the most recent "
+          "sample",
+          calibration.name, -offset_years));
+      continue;
+    }
+
+    const auto& prior = calibration.prior;
+    // The truncation the user asked for, not the support: a log-normal is defined only above the
+    // calibration's reference instant, but that floor is not a truncation, and BEAST's
+    // <logNormalPrior offset="..."> has the same one-sided support without any bound being stated.
+    auto bounded_below = std::isfinite(prior.youngest_age);
+    auto bounded_above = std::isfinite(prior.oldest_age);
+    if (prior.distribution == Calibration_distribution::uniform) {
+      if (not (bounded_below && bounded_above)) {
+        problems.push_back(absl::StrFormat(
+            "calibration '%s' is uniform over an unbounded range of ages (youngest %g, oldest %g "
+            "years).  A <uniformPrior> needs both a lower and an upper bound, so this has no "
+            "equivalent in BEAST X.  Give both bounds",
+            calibration.name, prior.youngest_age, prior.oldest_age));
+        continue;
+      }
+    } else if (bounded_below != bounded_above) {
+      problems.push_back(absl::StrFormat(
+          "calibration '%s' truncates its %s prior on only one side (youngest %g, oldest %g years).  "
+          "BEAST X expresses a hard bound as a <uniformPrior>, which needs both a lower and an upper "
+          "bound, so a one-sided truncation has no equivalent.  Give the other bound as well, or drop "
+          "the one that is set",
+          calibration.name, to_string(prior.distribution),
+          prior.youngest_age, prior.oldest_age));
+      continue;
+    }
+
+    result.push_back({
+        .calibration = &calibration,
+        .taxa_id = absl::StrFormat("calibration(%s)", calibration.name),
+        // Not "age(...)": this statistic is the height of the node above the most recent sample,
+        // which is the age Delphy's own calAge(...) column reports shifted by `offset_years`.  The id
+        // "age(root)" is also already taken by the whole tree's tMRCA statistic.
+        .statistic_id = absl::StrFormat("calHeight(%s)", calibration.name),
+        .taxa = calibration.all_tips ? all_tip_names : calibration.taxa,
+        .offset_years = offset_years,
+        // Monophyly of every sample is true of any tree, so constraining it would only cost time.
+        .constrain_monophyly = calibration.require_monophyly && not calibration.all_tips,
+    });
+  }
+
+  if (not problems.empty()) { throw Beast_export_error(absl::StrJoin(problems, "\n")); }
+  return result;
+}
+
+// The run's tree as Newick, with taxon names and branch lengths in years, for a fixed-topology export.
+// BEAST's starting tree is otherwise a random coalescent simulation, and holding the topology of a
+// random tree fixed is not the model Delphy ran.
+// Written through one traversal, as api_export_mcc_tree() does, rather than by assembling a string per
+// subtree: a ladder-shaped tree of many tips would otherwise copy its whole prefix at every level.
+auto write_fixed_topology_newick(const Phylo_tree& tree, std::ostream& os) -> void {
+  for (const auto& [node, children_so_far] : traversal(tree)) {
+    const auto& n = tree.at(node);
+    if (children_so_far == 0 && n.is_inner_node()) { os << "("; }
+    if (0 < children_so_far && children_so_far < std::ssize(n.children)) { os << ","; }
+    if (children_so_far == std::ssize(n.children)) {
+      if (n.is_inner_node()) {
+        os << ")";
+      } else {
+        // Quoted where it has to be, so that a name holding a delimiter still parses back to the name
+        // BEAST matches against the <taxon> ids.
+        os << newick_label(n.name);
+      }
+      if (node != tree.root) {
+        os << absl::StreamFormat(
+            ":%.10g", (n.t - tree.at_parent_of(node).t) / Calibration::k_days_per_year);
+      }
+    }
+  }
+  os << ";";
+}
+
+}  // namespace
+
 static auto export_beast_X_10_5_0_input(
     const Run& run,
     std::ostream& os,
@@ -1176,18 +1410,17 @@ static auto export_beast_X_10_5_0_input(
     int64_t log_every,
     int64_t tree_every)
     -> void {
-  
+
   const auto& tree = run.tree();
 
   if (run.mpox_hack_enabled()) {
-    std::cerr << "ERROR: BEAST input XML generation not currently supported when enabling APOBEC3 treatment (mpox)\n";
-    os << "ERROR: BEAST input XML generation not currently supported when enabling APOBEC3 treatment (mpox)\n";
-    return;
+    throw Beast_export_error(
+        "BEAST input XML generation is not supported when the APOBEC3 treatment (mpox) is enabled");
   }
-  
+
   // Gather basic info about tree
   auto num_tips = Node_index{(tree.size() + 1) / 2};
-  
+
   auto beast_t0 = -std::numeric_limits<double>::max();  // t0 = time of latest tip
   for (const auto& node : index_order_traversal(tree)) {
     if (tree.at(node).is_tip()) {
@@ -1195,7 +1428,17 @@ static auto export_beast_X_10_5_0_input(
     }
   }
   const auto& pop_model = run.pop_model();
-  
+
+  // Everything that can make the configuration inexpressible is settled before a single tag is
+  // written, so that a refusal never leaves a half-written file behind.
+  const auto& subst_model = run.subst_model();
+  auto beast_subst = identify_beast_subst_model(subst_model);
+  auto calibrations = build_beast_calibrations(run, beast_t0);
+  auto fixed_topology = not run.topology_moves_enabled();
+  auto estimate_exchangeabilities = run.subst_exchangeability_move_enabled();
+  auto estimate_frequencies = run.subst_frequencies_move_enabled()
+      && subst_model.frequency_mode == Frequency_mode::estimated;
+
   auto has_tip_uncertainty = false;
   for (const auto& node : index_order_traversal(tree)) {
     if (tree.at(node).is_tip() && tree.at(node).t_min != tree.at(node).t_max) {
@@ -1219,7 +1462,8 @@ static auto export_beast_X_10_5_0_input(
      << absl::StreamFormat("<!-- This template is essentially what comes out of BEAUti X after loading\n")
      << absl::StreamFormat("     the input FASTA file and choosing the appropriate:\n")
      << absl::StreamFormat("     * date format (yyyy-M-dd, after last '|')\n")
-     << absl::StreamFormat("     * site model (Gamma site model with 0 or 4 gamma categories, HKY subst model)\n")
+     << absl::StreamFormat("     * site model (Gamma site model with 0 or 4 gamma categories, %s subst model)\n",
+                           beast_subst.kind == Beast_subst_model_kind::hky ? "HKY" : "GTR")
      << absl::StreamFormat("     * clock model (strict)\n")
      << absl::StreamFormat("     * population prior (Coalescent: Exponential Population or Coalescent: Hamiltonian Monte Carlo SkyGrid)\n")
      << absl::StreamFormat("     [leaving all parameters in their default settings] -->\n")
@@ -1241,6 +1485,44 @@ static auto export_beast_X_10_5_0_input(
      << absl::StreamFormat("  </patterns>\n")
      << absl::StreamFormat("\n")
      << absl::StreamFormat("\n");
+
+  // The taxon sets the age calibrations are defined on.  A calibration names a stable set of sample
+  // ids, never a node index, so the set is what crosses over to BEAST.
+  if (not calibrations.empty()) {
+    os << absl::StreamFormat("  <!-- The sample sets of the age calibrations                                -->\n");
+    for (const auto& c : calibrations) {
+      os << absl::StreamFormat("  <taxa id=\"%s\">\n", c.taxa_id);
+      for (const auto& name : c.taxa) {
+        os << absl::StreamFormat("    <taxon idref=\"%s\"/>\n", name);
+      }
+      os << absl::StreamFormat("  </taxa>\n");
+    }
+    os << absl::StreamFormat("\n")
+       << absl::StreamFormat("\n");
+  }
+
+  // With the topology held fixed, the starting tree has to be the tree Delphy ran: BEAST's coalescent
+  // simulator draws a random topology, and never changing a random topology is a different model.  The
+  // node times still move; see the operator section.  The demographic model below is written either
+  // way, because the coalescent likelihood refers to it.
+  auto write_starting_tree = [&](const char* demographic_element, const char* demographic_id) {
+    if (fixed_topology) {
+      os << absl::StreamFormat("  <!-- The rooted topology of the Delphy run, held fixed below                 -->\n")
+         << absl::StreamFormat("  <newick id=\"startingTree\" usingDates=\"true\" units=\"years\">\n")
+         << absl::StreamFormat("    ");
+      write_fixed_topology_newick(tree, os);
+      os << absl::StreamFormat("\n")
+         << absl::StreamFormat("  </newick>\n");
+    } else {
+      os << absl::StreamFormat("  <!-- Generate a random starting tree under the coalescent process            -->\n")
+         << absl::StreamFormat("  <coalescentSimulator id=\"startingTree\">\n")
+         << absl::StreamFormat("    <taxa idref=\"taxa\"/>\n")
+         << absl::StreamFormat("    <%s idref=\"%s\"/>\n", demographic_element, demographic_id)
+         << absl::StreamFormat("  </coalescentSimulator>\n");
+    }
+    os << absl::StreamFormat("\n")
+       << absl::StreamFormat("\n");
+  };
 
   // Starting tree initialized from a random coalescent simulation with constant-size or exponentially growing population
   if (typeid(pop_model) == typeid(Exp_pop_model)) {
@@ -1268,14 +1550,8 @@ static auto export_beast_X_10_5_0_input(
        << absl::StreamFormat("    </growthRate>\n")
        << absl::StreamFormat("  </exponentialGrowth>\n")
        << absl::StreamFormat("\n")
-       << absl::StreamFormat("\n")
-       << absl::StreamFormat("  <!-- Generate a random starting tree under the coalescent process            -->\n")
-       << absl::StreamFormat("  <coalescentSimulator id=\"startingTree\">\n")
-       << absl::StreamFormat("    <taxa idref=\"taxa\"/>\n")
-       << absl::StreamFormat("    <exponentialGrowth idref=\"exponential\"/>\n")
-       << absl::StreamFormat("  </coalescentSimulator>\n")
-       << absl::StreamFormat("\n")
        << absl::StreamFormat("\n");
+    write_starting_tree("exponentialGrowth", "exponential");
 
   } else {
     os << absl::StreamFormat("  <!-- This is a simple constant population size coalescent model              -->\n")
@@ -1286,20 +1562,15 @@ static auto export_beast_X_10_5_0_input(
        << absl::StreamFormat("    </populationSize>\n")
        << absl::StreamFormat("  </constantSize>\n")
        << absl::StreamFormat("\n")
-       << absl::StreamFormat("\n")
-       << absl::StreamFormat("  <!-- Generate a random starting tree under the coalescent process            -->\n")
-       << absl::StreamFormat("  <coalescentSimulator id=\"startingTree\">\n")
-       << absl::StreamFormat("    <taxa idref=\"taxa\"/>\n")
-       << absl::StreamFormat("    <constantSize idref=\"initialDemo\"/>\n")
-       << absl::StreamFormat("  </coalescentSimulator>\n")
-       << absl::StreamFormat("\n")
        << absl::StreamFormat("\n");
+    write_starting_tree("constantSize", "initialDemo");
   }
 
   // Tree model and basic statistics
   os << absl::StreamFormat("  <!-- Generate a tree model                                                   -->\n")
      << absl::StreamFormat("  <treeModel id=\"treeModel\">\n")
-     << absl::StreamFormat("    <coalescentTree idref=\"startingTree\"/>\n")
+     << absl::StreamFormat(fixed_topology ? "    <newick idref=\"startingTree\"/>\n"
+                                          : "    <coalescentTree idref=\"startingTree\"/>\n")
      << absl::StreamFormat("    <rootHeight>\n")
      << absl::StreamFormat("      <parameter id=\"treeModel.rootHeight\"/>\n")
      << absl::StreamFormat("    </rootHeight>\n")
@@ -1343,8 +1614,31 @@ static auto export_beast_X_10_5_0_input(
      << absl::StreamFormat("  <tmrcaStatistic id=\"age(root)\" absolute=\"true\">\n")
      << absl::StreamFormat("    <treeModel idref=\"treeModel\"/>\n")
      << absl::StreamFormat("  </tmrcaStatistic>\n")
-     << absl::StreamFormat("\n")
-     << absl::StreamFormat("\n")
+     << absl::StreamFormat("\n");
+
+  // The age of each calibrated node.  `absolute="false"` makes the statistic the height of the MRCA
+  // above the most recent sample, in years, which is what the priors below are shifted onto.
+  for (const auto& c : calibrations) {
+    os << absl::StreamFormat("  <!-- Age of the MRCA of the sample set of calibration '%s' -->\n",
+                             c.calibration->name)
+       << absl::StreamFormat("  <tmrcaStatistic id=\"%s\" absolute=\"false\">\n", c.statistic_id)
+       << absl::StreamFormat("    <mrca>\n")
+       << absl::StreamFormat("      <taxa idref=\"%s\"/>\n", c.taxa_id)
+       << absl::StreamFormat("    </mrca>\n")
+       << absl::StreamFormat("    <treeModel idref=\"treeModel\"/>\n")
+       << absl::StreamFormat("  </tmrcaStatistic>\n");
+    if (c.constrain_monophyly) {
+      os << absl::StreamFormat("  <monophylyStatistic id=\"monophyly(%s)\">\n", c.calibration->name)
+         << absl::StreamFormat("    <mrca>\n")
+         << absl::StreamFormat("      <taxa idref=\"%s\"/>\n", c.taxa_id)
+         << absl::StreamFormat("    </mrca>\n")
+         << absl::StreamFormat("    <treeModel idref=\"treeModel\"/>\n")
+         << absl::StreamFormat("  </monophylyStatistic>\n");
+    }
+    os << absl::StreamFormat("\n");
+  }
+
+  os << absl::StreamFormat("\n")
      << absl::StreamFormat("\n");
 
   // Skygrid flexible population curve
@@ -1432,9 +1726,9 @@ static auto export_beast_X_10_5_0_input(
        << absl::StreamFormat("\n");
       
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST X XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>", typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
 
   // Mutation rates
@@ -1455,28 +1749,54 @@ static auto export_beast_X_10_5_0_input(
      << absl::StreamFormat("\n")
      << absl::StreamFormat("\n");
 
-  // Substitution model
-  os << absl::StreamFormat("  <!-- The HKY substitution model (Hasegawa, Kishino & Yano, 1985)             -->\n")
-     << absl::StreamFormat("  <HKYModel id=\"hky\">\n")
-     << absl::StreamFormat("    <frequencies>\n")
-     << absl::StreamFormat("      <frequencyModel dataType=\"nucleotide\">\n")
-     << absl::StreamFormat("        <frequencies>\n")
-     << absl::StreamFormat("          <parameter id=\"frequencies\" value=\"0.25 0.25 0.25 0.25\"/>\n")
-     << absl::StreamFormat("        </frequencies>\n")
-     << absl::StreamFormat("      </frequencyModel>\n")
-     << absl::StreamFormat("    </frequencies>\n")
-     << absl::StreamFormat("    <kappa>\n")
-     << absl::StreamFormat("      <parameter id=\"kappa\" value=\"2.0\" lower=\"0.0\"/>\n")
-     << absl::StreamFormat("    </kappa>\n")
-     << absl::StreamFormat("  </HKYModel>\n")
-     << absl::StreamFormat("\n");
+  // Substitution model, as the run is actually configured: the grouping decides the element, the
+  // relative exchangeabilities and the frequencies are the run's own values, and whether each of them
+  // is sampled or held is what decides the operators and priors below.
+  if (beast_subst.kind == Beast_subst_model_kind::hky) {
+    os << absl::StreamFormat("  <!-- The HKY substitution model (Hasegawa, Kishino & Yano, 1985)             -->\n")
+       << absl::StreamFormat("  <HKYModel id=\"hky\">\n")
+       << absl::StreamFormat("    <frequencies>\n")
+       << absl::StreamFormat("      <frequencyModel dataType=\"nucleotide\">\n")
+       << absl::StreamFormat("        <frequencies>\n")
+       << absl::StreamFormat("          <parameter id=\"frequencies\" value=\"%s\"/>\n",
+                             beast_frequencies(subst_model))
+       << absl::StreamFormat("        </frequencies>\n")
+       << absl::StreamFormat("      </frequencyModel>\n")
+       << absl::StreamFormat("    </frequencies>\n")
+       << absl::StreamFormat("    <kappa>\n")
+       << absl::StreamFormat("      <parameter id=\"kappa\" value=\"%.10g\" lower=\"0.0\"/>\n",
+                             subst_model.exchangeability(1))  // A-G, the transition class
+       << absl::StreamFormat("    </kappa>\n")
+       << absl::StreamFormat("  </HKYModel>\n")
+       << absl::StreamFormat("\n");
+  } else {
+    os << absl::StreamFormat("  <!-- The general time reversible substitution model, with the rate of G-T    -->\n")
+       << absl::StreamFormat("  <!-- carrying the relative scale, as in Delphy                               -->\n")
+       << absl::StreamFormat("  <gtrModel id=\"gtr\">\n")
+       << absl::StreamFormat("    <frequencies>\n")
+       << absl::StreamFormat("      <frequencyModel dataType=\"nucleotide\">\n")
+       << absl::StreamFormat("        <frequencies>\n")
+       << absl::StreamFormat("          <parameter id=\"frequencies\" value=\"%s\"/>\n",
+                             beast_frequencies(subst_model))
+       << absl::StreamFormat("        </frequencies>\n")
+       << absl::StreamFormat("      </frequencyModel>\n")
+       << absl::StreamFormat("    </frequencies>\n");
+    for (auto i = 0; i != std::ssize(k_gtr_rate_elements); ++i) {
+      os << absl::StreamFormat("    <%s>\n", k_gtr_rate_elements[i])
+         << absl::StreamFormat("      <parameter id=\"%s\" value=\"%.10g\" lower=\"0.0\"/>\n",
+                               k_gtr_rate_ids[i], subst_model.exchangeability(i))
+         << absl::StreamFormat("    </%s>\n", k_gtr_rate_elements[i]);
+    }
+    os << absl::StreamFormat("  </gtrModel>\n")
+       << absl::StreamFormat("\n");
+  }
 
 
   // Site model
   os << absl::StreamFormat("  <!-- site model                                                              -->\n")
      << absl::StreamFormat("  <siteModel id=\"siteModel\">\n")
      << absl::StreamFormat("    <substitutionModel>\n")
-     << absl::StreamFormat("      <HKYModel idref=\"hky\"/>\n")
+     << absl::StreamFormat("      <%s idref=\"%s\"/>\n", beast_subst.model_element, beast_subst.model_id)
      << absl::StreamFormat("    </substitutionModel>\n");
 
   if (run.alpha_move_enabled()) {
@@ -1513,13 +1833,28 @@ static auto export_beast_X_10_5_0_input(
   
   // Operators
   os << absl::StreamFormat("  <!-- Define operators                                                        -->\n")
-     << absl::StreamFormat("  <operators id=\"operators\" optimizationSchedule=\"log\">\n")
-     << absl::StreamFormat("    <scaleOperator scaleFactor=\"0.75\" weight=\"1\">\n")
-     << absl::StreamFormat("      <parameter idref=\"kappa\"/>\n")
-     << absl::StreamFormat("    </scaleOperator>\n")
-     << absl::StreamFormat("    <deltaExchange delta=\"0.01\" weight=\"1\">\n")
-     << absl::StreamFormat("      <parameter idref=\"frequencies\"/>\n")
-     << absl::StreamFormat("    </deltaExchange>\n");
+     << absl::StreamFormat("  <operators id=\"operators\" optimizationSchedule=\"log\">\n");
+
+  // Only the parameters the run actually samples get an operator; one on a parameter the run holds
+  // fixed would sample a model Delphy did not run.
+  if (estimate_exchangeabilities) {
+    if (beast_subst.kind == Beast_subst_model_kind::hky) {
+      os << absl::StreamFormat("    <scaleOperator scaleFactor=\"0.75\" weight=\"1\">\n")
+         << absl::StreamFormat("      <parameter idref=\"kappa\"/>\n")
+         << absl::StreamFormat("    </scaleOperator>\n");
+    } else {
+      for (const auto* id : k_gtr_rate_ids) {
+        os << absl::StreamFormat("    <scaleOperator scaleFactor=\"0.75\" weight=\"1\">\n")
+           << absl::StreamFormat("      <parameter idref=\"%s\"/>\n", id)
+           << absl::StreamFormat("    </scaleOperator>\n");
+      }
+    }
+  }
+  if (estimate_frequencies) {
+    os << absl::StreamFormat("    <deltaExchange delta=\"0.01\" weight=\"1\">\n")
+       << absl::StreamFormat("      <parameter idref=\"frequencies\"/>\n")
+       << absl::StreamFormat("    </deltaExchange>\n");
+  }
 
   if (run.alpha_move_enabled()) {
     os << absl::StreamFormat("    <scaleOperator scaleFactor=\"0.75\" weight=\"1\">\n")
@@ -1540,14 +1875,28 @@ static auto export_beast_X_10_5_0_input(
        << absl::StreamFormat("    </upDownOperator>\n");
   }
   
-  os << absl::StreamFormat("    <subtreeLeap size=\"1.0\" weight=\"%d\">\n",
-                           num_tips)
-     << absl::StreamFormat("      <treeModel idref=\"treeModel\"/>\n")
-     << absl::StreamFormat("    </subtreeLeap>\n")
-     << absl::StreamFormat("    <fixedHeightSubtreePruneRegraft weight=\"%g\">\n",
-                           num_tips / 10.0)
-     << absl::StreamFormat("      <treeModel idref=\"treeModel\"/>\n")
-     << absl::StreamFormat("    </fixedHeightSubtreePruneRegraft>\n");
+  if (fixed_topology) {
+    // subtreeLeap and fixedHeightSubtreePruneRegraft both change the rooted topology, so neither may
+    // appear here.  What is left has to still move every node time, or the chain would not sample the
+    // node ages that Delphy samples: the root height is scaled, and the remaining internal node heights
+    // are drawn uniformly between their neighbours, which is what BEAUti generates for a fixed topology.
+    os << absl::StreamFormat("    <!-- The topology is fixed: only node times and model parameters move      -->\n")
+       << absl::StreamFormat("    <scaleOperator scaleFactor=\"0.75\" weight=\"3\">\n")
+       << absl::StreamFormat("      <parameter idref=\"treeModel.rootHeight\"/>\n")
+       << absl::StreamFormat("    </scaleOperator>\n")
+       << absl::StreamFormat("    <uniformOperator weight=\"%d\">\n", num_tips)
+       << absl::StreamFormat("      <parameter idref=\"treeModel.internalNodeHeights\"/>\n")
+       << absl::StreamFormat("    </uniformOperator>\n");
+  } else {
+    os << absl::StreamFormat("    <subtreeLeap size=\"1.0\" weight=\"%d\">\n",
+                             num_tips)
+       << absl::StreamFormat("      <treeModel idref=\"treeModel\"/>\n")
+       << absl::StreamFormat("    </subtreeLeap>\n")
+       << absl::StreamFormat("    <fixedHeightSubtreePruneRegraft weight=\"%g\">\n",
+                             num_tips / 10.0)
+       << absl::StreamFormat("      <treeModel idref=\"treeModel\"/>\n")
+       << absl::StreamFormat("    </fixedHeightSubtreePruneRegraft>\n");
+  }
 
   if (typeid(pop_model) == typeid(Exp_pop_model)) {
     if (run.final_pop_size_move_enabled()) {
@@ -1573,9 +1922,9 @@ static auto export_beast_X_10_5_0_input(
     os << absl::StreamFormat("    </hamiltonianMonteCarloOperator>\n");
     
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST X XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>", typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
 
   if (has_tip_uncertainty) {
@@ -1600,16 +1949,79 @@ static auto export_beast_X_10_5_0_input(
      << absl::StreamFormat("    <joint id=\"joint\">\n")
      << absl::StreamFormat("      <prior id=\"prior\">\n");
   
-  auto log_kappa_mu = 1.0;  // these defaults come from BEAUti2
-  auto log_kappa_sigma = 1.25;  // these defaults come from BEAUti2
-  os << absl::StreamFormat("        <logNormalPrior mu=\"%g\" sigma=\"%g\" offset=\"0.0\">\n",
-                           log_kappa_mu, log_kappa_sigma)
-     << absl::StreamFormat("          <parameter idref=\"kappa\"/>\n")
-     << absl::StreamFormat("        </logNormalPrior>\n");
-  
-  os << absl::StreamFormat("        <dirichletPrior alpha=\"1.0\" sumsTo=\"1.0\">\n")
-     << absl::StreamFormat("          <parameter idref=\"frequencies\"/>\n")
-     << absl::StreamFormat("        </dirichletPrior>\n");
+  // The log-normal prior on every free relative exchangeability, with the run's own parameters (the
+  // defaults reproduce the prior Delphy has always put on HKY85's kappa).  A held exchangeability has
+  // no prior here, because it is not a parameter of the exported chain.
+  if (estimate_exchangeabilities) {
+    auto sigma = run.subst_exchangeability_prior_sd();
+    if (beast_subst.kind == Beast_subst_model_kind::hky) {
+      os << absl::StreamFormat("        <logNormalPrior mu=\"%.10g\" sigma=\"%.10g\" offset=\"0.0\">\n",
+                               run.subst_exchangeability_prior_log_mean_of(
+                                   subst_model.grouping.class_of(1)),
+                               sigma)
+         << absl::StreamFormat("          <parameter idref=\"kappa\"/>\n")
+         << absl::StreamFormat("        </logNormalPrior>\n");
+    } else {
+      for (auto i = 0; i != std::ssize(k_gtr_rate_ids); ++i) {
+        os << absl::StreamFormat("        <logNormalPrior mu=\"%.10g\" sigma=\"%.10g\" offset=\"0.0\">\n",
+                                 run.subst_exchangeability_prior_log_mean_of(
+                                     subst_model.grouping.class_of(i)),
+                                 sigma)
+           << absl::StreamFormat("          <parameter idref=\"%s\"/>\n", k_gtr_rate_ids[i])
+           << absl::StreamFormat("        </logNormalPrior>\n");
+      }
+    }
+  }
+
+  if (estimate_frequencies) {
+    os << absl::StreamFormat("        <dirichletPrior alpha=\"1.0\" sumsTo=\"1.0\">\n")
+       << absl::StreamFormat("          <parameter idref=\"frequencies\"/>\n")
+       << absl::StreamFormat("        </dirichletPrior>\n");
+  }
+
+  // The age calibrations, as priors on the height statistics declared above.  See Beast_calibration
+  // for the shift from Delphy's age convention onto BEAST's node height.
+  for (const auto& c : calibrations) {
+    const auto& prior = c.calibration->prior;
+    auto shift = c.offset_years;
+    os << absl::StreamFormat("        <!-- calibration '%s': %s on the age in years before %s -->\n",
+                             c.calibration->name, to_string(prior.distribution),
+                             to_iso_date(c.calibration->reference_t));
+    switch (prior.distribution) {
+      case Calibration_distribution::normal:
+        os << absl::StreamFormat("        <normalPrior mean=\"%.10g\" stdev=\"%.10g\">\n",
+                                 prior.mean + shift, prior.stddev)
+           << absl::StreamFormat("          <statistic idref=\"%s\"/>\n", c.statistic_id)
+           << absl::StreamFormat("        </normalPrior>\n");
+        break;
+      case Calibration_distribution::lognormal:
+        // `mu` is the mean of the log, as in the prior on kappa above, so the median is exp(mu).
+        os << absl::StreamFormat(
+                  "        <logNormalPrior mu=\"%.10g\" sigma=\"%.10g\" offset=\"%.10g\">\n",
+                  std::log(prior.median), prior.sigma, shift)
+           << absl::StreamFormat("          <statistic idref=\"%s\"/>\n", c.statistic_id)
+           << absl::StreamFormat("        </logNormalPrior>\n");
+        break;
+      case Calibration_distribution::uniform:
+        break;  // the hard bounds below are the whole density
+    }
+    // Delphy truncates a normal or log-normal prior at its hard bounds without renormalizing, and the
+    // support of a uniform prior is those same bounds.  A <uniformPrior> on the same statistic is the
+    // same factor, up to the state-independent constant log(upper - lower) that cancels in every
+    // acceptance ratio.
+    if (std::isfinite(prior.youngest_age) && std::isfinite(prior.oldest_age)) {
+      os << absl::StreamFormat("        <uniformPrior lower=\"%.10g\" upper=\"%.10g\">\n",
+                               prior.youngest_age + shift, prior.oldest_age + shift)
+         << absl::StreamFormat("          <statistic idref=\"%s\"/>\n", c.statistic_id)
+         << absl::StreamFormat("        </uniformPrior>\n");
+    }
+    if (c.constrain_monophyly) {
+      os << absl::StreamFormat("        <booleanLikelihood>\n")
+         << absl::StreamFormat("          <monophylyStatistic idref=\"monophyly(%s)\"/>\n",
+                               c.calibration->name)
+         << absl::StreamFormat("        </booleanLikelihood>\n");
+    }
+  }
 
   if (run.alpha_move_enabled()) {
     auto alpha_mean = 1.0;
@@ -1670,9 +2082,9 @@ static auto export_beast_X_10_5_0_input(
     }
 
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST X XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>", typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
 
   os << absl::StreamFormat("        <strictClockBranchRates idref=\"branchRates\"/>\n")
@@ -1734,13 +2146,23 @@ static auto export_beast_X_10_5_0_input(
        << absl::StreamFormat("      <parameter idref=\"skygrid.cutOff\"/>\n");
     
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST X XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>", typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
   
-  os << absl::StreamFormat("      <parameter idref=\"kappa\"/>\n")
-     << absl::StreamFormat("      <parameter idref=\"frequencies\"/>\n");
+  if (beast_subst.kind == Beast_subst_model_kind::hky) {
+    os << absl::StreamFormat("      <parameter idref=\"kappa\"/>\n");
+  } else {
+    for (const auto* id : k_gtr_rate_ids) {
+      os << absl::StreamFormat("      <parameter idref=\"%s\"/>\n", id);
+    }
+  }
+  os << absl::StreamFormat("      <parameter idref=\"frequencies\"/>\n");
+
+  for (const auto& c : calibrations) {
+    os << absl::StreamFormat("      <tmrcaStatistic idref=\"%s\"/>\n", c.statistic_id);
+  }
 
   if (run.alpha_move_enabled()) {
     os << absl::StreamFormat("      <parameter idref=\"alpha\"/>\n");
@@ -1774,9 +2196,9 @@ static auto export_beast_X_10_5_0_input(
     os << absl::StreamFormat("      <gmrfSkyGridLikelihood idref=\"skygrid\"/>\n");
     
   } else {
-    // Make invalid XML tag on purpose to stop this BEAST X XML file from running (with God knows what population model...)
-    std::cerr << "ERROR: Unrecognized population model type " << typeid(pop_model).name() << '\n';
-    os << absl::StreamFormat("<ERROR>UNRECOGNIZED POPULATION MODEL TYPE: %s</ERROR>", typeid(pop_model).name());
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST input XML generation is not supported for the population model '%s'",
+        typeid(pop_model).name()));
   }
   
   os << absl::StreamFormat("    </log>\n")
@@ -1825,8 +2247,10 @@ auto export_beast_input(
   } else if (beast_version == "X-10.5.0") {
     export_beast_X_10_5_0_input(run, os, chain_length, log_every, tree_every);
   } else {
-    std::cerr << "ERROR: BEAST input XML generation not currently supported for BEAST version '" << beast_version << "'\n";
-    os << "ERROR: BEAST input XML generation not currently supported for BEAST version '" << beast_version << "'\n";
+    throw Beast_export_error(absl::StrFormat(
+        "BEAST input XML generation is not supported for BEAST version '%s'; the supported versions are "
+        "2.6.2, 2.7.7 and X-10.5.0",
+        beast_version));
   }
 }
 

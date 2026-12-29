@@ -5,6 +5,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,14 @@
 #include "run.h"
 
 namespace delphy {
+
+// Thrown when a run's configuration has no equivalent in the requested BEAST input format.  An XML
+// file that quietly describes a different model than the run is worse than no file at all, so the
+// exporters below refuse instead of approximating, and callers are expected to report what() and fail.
+// what() lists every problem found, one per line.
+struct Beast_export_error : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
 // Reads a BEAST-format posterior trees file one tree at a time, so that a summary of a long run does
 // not need every tree in memory at once.  The header (taxa block and translate table) is parsed by the

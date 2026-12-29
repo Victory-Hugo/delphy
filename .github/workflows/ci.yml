@@ -140,6 +140,7 @@ jobs:
           for s in run_external_tree_cli_tests run_calibration_cli_tests run_coalescent_cli_tests \
                    run_exact_correction_cli_tests run_observation_cli_tests \
                    run_site_partition_cli_tests run_subst_model_cli_tests \
+                   run_beast_xml_cli_tests \
                    run_history_gibbs_cli_tests run_cli_scale_tests; do
             bash "tests/cli/$s.sh" build/release/delphy "$work/$s" > "$work/$s.out" 2>&1 \
               || true

@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include <emscripten/emscripten.h>
+#include "absl/strings/str_format.h"
 #include <boost/iostreams/stream.hpp>
 
 #include "version.h"
@@ -1367,7 +1368,13 @@ auto delphy_run_export_beast_input(
     const char* beast_version)  // null-terminated, please!
     -> std::string* {
   auto ss = std::ostringstream{};
-  export_beast_input(run, std::string_view{beast_version}, ss);
+  try {
+    export_beast_input(run, std::string_view{beast_version}, ss);
+  } catch (const Beast_export_error& e) {
+    // This entry point cannot throw across the C boundary, so the refusal is returned as its text,
+    // which is what the caller used to receive in the stream itself.
+    return new std::string{absl::StrFormat("ERROR: %s\n", e.what())};
+  }
   return new std::string{std::move(ss).str()};  // Idiom to move string out of ss instead of copying it
 }
 

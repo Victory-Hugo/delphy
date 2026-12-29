@@ -1,5 +1,7 @@
 #include <chrono>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 
 #include "absl/log/initialize.h"
 #include "SDL.h"
@@ -1073,11 +1075,19 @@ auto keyboard_func(char key) -> void {
     case 'i':
     case 'I': {
       std::cerr << "*** EXPORTING ANALOGOUS BEAST INPUT FILE FOR BEAST VERSION " << cmd->beast_version << " ('beast.xml') ***" << std::endl;
-      auto os = std::ofstream("beast2.xml");
-      if (os) {
-        export_beast_input(*ui_run, cmd->beast_version, os);
+      try {
+        auto ss = std::ostringstream{};
+        export_beast_input(*ui_run, cmd->beast_version, ss);
+        auto os = std::ofstream("beast2.xml");
+        os << std::move(ss).str();  // Move the document out instead of copying it
+        if (os) {
+          std::cerr << "*** EXPORT COMPLETE ***" << std::endl;
+        } else {
+          std::cerr << "*** EXPORT FAILED: could not write beast2.xml ***" << std::endl;
+        }
+      } catch (const Beast_export_error& e) {
+        std::cerr << "*** EXPORT FAILED: " << e.what() << " ***" << std::endl;
       }
-      std::cerr << "*** EXPORT COMPLETE ***" << std::endl;
       break;
     }
     case 'o':
