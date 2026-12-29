@@ -657,7 +657,8 @@ auto draw_branch_mutation_times(
   // occur: the states of that site then pass through the same sequence as before, at new times.
   auto new_site_mut_times = Scratch_vector<double>{};
   new_site_mut_times.reserve(num_mutations);
-  for (auto label = 0; label != num_labels; ++label) {
+  // Keep the seeded site order of the original hash set when a site has multiple events.
+  for (auto [site, label] : label_of_site) {
     auto first = first_of_label[label];
     if (next_at_site[first] < 0) {
       new_mutations[first].t = absl::Uniform(absl::IntervalOpenClosed, bitgen, t_P, t_X);
